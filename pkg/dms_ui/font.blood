@@ -215,6 +215,16 @@ pub extern service FontNative {
         dy_phys: f32,
         alpha: f32,
     ) = "dms_ui_blit_scale_alpha";
+    fn blit_transform_alpha_c(
+        mut dst: [u32],
+        src: [u32],
+        pw: u32,
+        ph: u32,
+        scale: f32,
+        dy_phys: f32,
+        pivot_y_norm: f32,
+        alpha: f32,
+    ) = "dms_ui_blit_transform_alpha";
     fn wallpaper_reveal_c(
         mut dst: [u32],
         old_px: [u32],
@@ -581,6 +591,28 @@ pub fn Pixmap.blit_scale_alpha(mut pm: Pixmap, src: Pixmap, scale: f32, dy_logic
         pm.phys_h,
         scale,
         dy_logical * pm.dpr,
+        alpha,
+    )
+}
+
+pub fn Pixmap.blit_transform_alpha(
+    mut pm: Pixmap,
+    src: Pixmap,
+    scale: f32,
+    dy_logical: f32,
+    pivot_y_norm: f32,
+    alpha: f32,
+) needs { FontNative } {
+    if pm.phys_w != src.phys_w || pm.phys_h != src.phys_h || pm.pixels.is_empty() { return }
+    let total = pm.pixels.len()
+    FontNative.blit_transform_alpha_c(
+        mut pm.pixels.slice_mut(0, total),
+        src.pixels.view_of(),
+        pm.phys_w,
+        pm.phys_h,
+        scale,
+        dy_logical * pm.dpr,
+        pivot_y_norm,
         alpha,
     )
 }

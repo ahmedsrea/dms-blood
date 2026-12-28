@@ -1040,9 +1040,10 @@ static void buf_release(void *data, struct wl_buffer *buf) {
     ShmBuf *sb = (ShmBuf *)data;
     if (!sb) return;
     sb->busy = 0;
-    /* Reclaim huge (>= 4 MiB) SHM buffers (full-screen wallpaper / lock) the instant
-     * the compositor releases them so RssShmem never bloats by 8-16 MB at idle. */
-    if (sb->bytes >= 4u * 1024u * 1024u) {
+    /* Reclaim huge (>= 8 MiB) SHM buffers (full-screen 1440p/4K wallpaper & lock) immediately on release,
+     * while letting 2x DPI animating popouts (~5.6 MiB) reuse double buffers without memfd_create churn.
+     * Idle popout buffers are still reclaimed cleanly by dms_wl_trim_all_idle_shm(). */
+    if (sb->bytes >= 8u * 1024u * 1024u) {
         shm_buf_destroy(sb);
     }
 }

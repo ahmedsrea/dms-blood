@@ -49,6 +49,36 @@ pub fn AnimationPreset.from_str(s: str) -> Option<AnimationPreset> {
 }
 
 @derive(Copy, Eq, Show)
+pub enum PopoutAnimStyle {
+    Spring
+    Slide
+    Zoom
+    Fade
+    None
+}
+
+pub fn PopoutAnimStyle.as_str(s: PopoutAnimStyle) -> str {
+    match s {
+        .Spring => "spring"
+        .Slide => "slide"
+        .Zoom => "zoom"
+        .Fade => "fade"
+        .None => "none"
+    }
+}
+
+pub fn PopoutAnimStyle.from_str(s: str) -> Option<PopoutAnimStyle> {
+    match s {
+        "spring" | "elastic" | "bloom" => .Some(.Spring)
+        "slide" | "glide" => .Some(.Slide)
+        "zoom" | "scale" => .Some(.Zoom)
+        "fade" | "dissolve" => .Some(.Fade)
+        "none" | "instant" | "off" => .Some(.None)
+        _ => .None
+    }
+}
+
+@derive(Copy, Eq, Show)
 pub enum BarPosition {
     Top
     Bottom
@@ -380,6 +410,7 @@ pub fn ThemeConfig.default_with_dirs(move dirs: Vec<str>) -> ThemeConfig {
 pub struct AnimationConfig {
     pub enabled: bool = true
     pub preset: AnimationPreset = .Balanced
+    pub popout_style: PopoutAnimStyle = .Spring
     pub stiffness: f32 = 560.0
     pub damping: f32 = 44.0
     pub mass: f32 = 1.0
@@ -921,6 +952,7 @@ pub fn DmsConfig.to_toml(config: DmsConfig) -> str {
     out.push_str("\n[animations]\n")
     push_kv_bool(mut out, "enabled", config.animations.enabled)
     push_kv_str(mut out, "preset", config.animations.preset.as_str())
+    push_kv_str(mut out, "popout_style", config.animations.popout_style.as_str())
     push_kv_f32(mut out, "stiffness", config.animations.stiffness)
     push_kv_f32(mut out, "damping", config.animations.damping)
     push_kv_f32(mut out, "mass", config.animations.mass)
@@ -1165,6 +1197,13 @@ pub fn DmsConfig.from_toml_with_base(text: str, move base: DmsConfig) -> DmsConf
                 fail ConfigParseError { line: 0, message: "animations.preset: unknown value '${s}'" }
             }
             cfg.animations.apply_preset(p)
+        }
+        if a.get("popout_style") is .Some(v) {
+            let s = expect_str(v, "animations.popout_style")?
+            let .Some(ps) = PopoutAnimStyle.from_str(s) else {
+                fail ConfigParseError { line: 0, message: "animations.popout_style: unknown value '${s}'" }
+            }
+            cfg.animations.popout_style = ps
         }
         if a.get("enabled") is .Some(v) { cfg.animations.enabled = expect_bool(v, "animations.enabled")? }
         if a.get("stiffness") is .Some(v) { cfg.animations.stiffness = expect_f32(v, "animations.stiffness")? }

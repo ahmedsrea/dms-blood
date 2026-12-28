@@ -229,7 +229,7 @@ priv fn panel_card_bg(sh: DmsShell, pal: dms.core.ThemePalette, t: f32) -> dms.c
         tinted_card
     }
     let base = if sh.cfg.theme.panel_style is .LiquidGlass {
-        card_rgb.with_alpha(if pal.is_light { 0.84 } else { 0.78 })
+        card_rgb.with_alpha(if pal.is_light { 0.58 } else { 0.52 })
     } else if sh.cfg.theme.panel_style is .Frosted {
         card_rgb.with_alpha(if pal.is_light { 0.84 } else { 0.76 })
     } else {
@@ -308,20 +308,17 @@ pub fn render_bar(
             pm.fill_rect_native(r, bg)
         }
         .Docked => {
-            pm.draw_soft_shadow_native(r, 12.0, 10.0, 2.0, shadow_a)
-            pm.fill_rounded_rect_native(r, 12.0, bg)
-            pm.stroke_rounded_rect_native(r, 12.0, 1.0, pal.glass_border)
+            if sh.cfg.theme.panel_shadow { pm.draw_soft_shadow_native(r, 12.0, 10.0, 2.0, shadow_a) }
+            draw_panel_auto(mut pm, sh, r, 12.0, pal, sh.cfg.bar.opacity)
         }
         .Floating => {
             let rad = std.f32.min(sh.cfg.theme.corner_radius, bar_h * 0.5)
-            pm.draw_soft_shadow_native(r, rad, 12.0, 3.0, shadow_a)
-            pm.fill_rounded_rect_native(r, rad, bg)
-            pm.stroke_rounded_rect_native(r, rad, 1.0, pal.glass_border)
+            if sh.cfg.theme.panel_shadow { pm.draw_soft_shadow_native(r, rad, 12.0, 3.0, shadow_a) }
+            draw_panel_auto(mut pm, sh, r, rad, pal, sh.cfg.bar.opacity)
         }
         .Pill => {
-            pm.draw_soft_shadow_native(r, bar_h * 0.5, 12.0, 3.0, shadow_a)
-            pm.fill_rounded_rect_native(r, bar_h * 0.5, bg)
-            pm.stroke_rounded_rect_native(r, bar_h * 0.5, 1.0, pal.glass_border)
+            if sh.cfg.theme.panel_shadow { pm.draw_soft_shadow_native(r, bar_h * 0.5, 12.0, 3.0, shadow_a) }
+            draw_panel_auto(mut pm, sh, r, bar_h * 0.5, pal, sh.cfg.bar.opacity)
         }
     }
 
@@ -2910,12 +2907,44 @@ pub fn render_settings(
             }
         }
         .InterfaceStyle => {
-            pm.draw_text_ft("SURFACE MATERIAL", dms.ui.Rect.new(cx + 6.0, y, cw, 16.0), 10.5, true, pal.primary, .Left)
-            y += 18.0
+            // Live Optical Material Preview (renders real sample_existing Solid / Frosted / Liquid Glass over wallpaper!)
+            let live_r = dms.ui.Rect.new(cx, y, cw, 82.0)
+            let drawn_live_wp = if sh.cfg.theme.wallpaper_path is .Some(wp) && !wp.is_empty() {
+                pm.draw_wallpaper_thumb(wp, live_r, 16.0, 1.0)
+            } else {
+                false
+            }
+            if !drawn_live_wp {
+                pm.fill_rounded_rect_native(live_r, 16.0, if pal.is_light { dms.core.Color.rgb(54, 96, 178) } else { dms.core.Color.rgb(24, 34, 62) })
+                pm.fill_circle_native(live_r.x + 86.0, live_r.y + 22.0, 46.0, dms.core.Color.rgba(56, 189, 248, 210))
+                pm.fill_circle_native(live_r.right() - 90.0, live_r.bottom() - 18.0, 48.0, dms.core.Color.rgba(251, 113, 133, 195))
+                pm.fill_circle_native(live_r.center_x(), live_r.center_y() + 10.0, 38.0, dms.core.Color.rgba(167, 139, 250, 185))
+            }
+            let pv_rad = std.f32.clamp(sh.cfg.theme.corner_radius, 6.0, 22.0)
+            let pv_pill = dms.ui.Rect.new(live_r.x + 16.0, live_r.y + 14.0, (live_r.w - 44.0) * 0.56, 54.0)
+            let pv_card = dms.ui.Rect.new(pv_pill.right() + 12.0, live_r.y + 14.0, live_r.right() - pv_pill.right() - 28.0, 54.0)
+            let pv_opts1 = glass_opts(sh, 1.0, pv_pill.x, pv_pill.y, pm.width.to_f32(), pm.height.to_f32(), true)
+            let pv_opts2 = glass_opts(sh, 1.0, pv_card.x, pv_card.y, pm.width.to_f32(), pm.height.to_f32(), true)
+            dms.ui.draw_panel_surface(mut pm, pv_pill, pv_rad, pal, pv_opts1)
+            dms.ui.draw_panel_surface(mut pm, pv_card, pv_rad, pal, pv_opts2)
+            let pv_lbl = match sh.cfg.theme.panel_style {
+                .Solid => "Solid Surface"
+                .Frosted => "Frosted Glass"
+                .LiquidGlass => "Liquid Glass"
+            }
+            pm.draw_text_ft(pv_lbl, dms.ui.Rect.new(pv_pill.x + 14.0, pv_pill.y + 10.0, pv_pill.w - 28.0, 18.0), 12.5, true, pal.on_surface, .Left)
+            pm.draw_text_ft("Live optical preview", dms.ui.Rect.new(pv_pill.x + 14.0, pv_pill.y + 29.0, pv_pill.w - 28.0, 15.0), 10.5, false, pal.on_surface_variant, .Left)
+            pm.draw_text_mono("${std.f32.round(sh.cfg.theme.glass_opacity * 100.0).to_u32()}%", dms.ui.Rect.new(pv_card.x + 10.0, pv_card.y + 11.0, pv_card.w - 20.0, 17.0), 12.5, true, pal.on_surface, .Center)
+            pm.draw_text_ft("Rim ${std.f32.round(sh.cfg.theme.glass_rim_opacity * 100.0).to_u32()}%", dms.ui.Rect.new(pv_card.x + 10.0, pv_card.y + 30.0, pv_card.w - 20.0, 14.0), 10.0, false, pal.on_surface_variant, .Center)
+            pm.stroke_rounded_rect_native(live_r, 16.0, 1.0, sep_col)
+            y += 92.0
 
-            let mat_card = dms.ui.Rect.new(cx, y, cw, 118.0)
-            pm.fill_rounded_rect_native(mat_card, 18.0, card_bg)
-            pm.stroke_rounded_rect_native(mat_card, 18.0, 1.0, sep_col)
+            pm.draw_text_ft("SURFACE MATERIAL", dms.ui.Rect.new(cx + 6.0, y, cw, 15.0), 10.0, true, pal.primary, .Left)
+            y += 17.0
+
+            let mat_card = dms.ui.Rect.new(cx, y, cw, 100.0)
+            pm.fill_rounded_rect_native(mat_card, 16.0, card_bg)
+            pm.stroke_rounded_rect_native(mat_card, 16.0, 1.0, sep_col)
             let mat_opts: [(dms.core.PanelStyle, str, str, str); 3] = [
                 (.Solid, "Solid", "Crisp opaque M3", "settings:panel_style:solid"),
                 (.Frosted, "Frosted", "Architectural frost", "settings:panel_style:frosted"),
@@ -2925,73 +2954,73 @@ pub fn render_settings(
             let mw = (cw - 28.0 - mg * 2.0) / 3.0
             for i in 0..3u64 {
                 let (ms, ml, msub, mid) = mat_opts[i]
-                let mr = dms.ui.Rect.new(cx + 14.0 + i.to_f32() * (mw + mg), y + 11.0, mw, 96.0)
+                let mr = dms.ui.Rect.new(cx + 14.0 + i.to_f32() * (mw + mg), y + 9.0, mw, 82.0)
                 let act = sh.cfg.theme.panel_style == ms
                 let hov = is_hovered(sh, mid)
-                pm.fill_rounded_rect_native(mr, 14.0, if act { pal.primary_container } else if hov { pal.surface_container_highest } else { pal.surface_container_high })
-                pm.stroke_rounded_rect_native(mr, 14.0, if act { 1.6 } else { 1.0 }, if act { pal.primary } else if hov { pal.primary.mul_alpha(0.55) } else { sep_col })
+                pm.fill_rounded_rect_native(mr, 13.0, if act { pal.primary_container } else if hov { pal.surface_container_highest } else { pal.surface_container_high })
+                pm.stroke_rounded_rect_native(mr, 13.0, if act { 1.6 } else { 1.0 }, if act { pal.primary } else if hov { pal.primary.mul_alpha(0.55) } else { sep_col })
 
-                let sw_r = dms.ui.Rect.new(mr.x + 12.0, mr.y + 10.0, mr.w - 24.0, 34.0)
+                let sw_r = dms.ui.Rect.new(mr.x + 12.0, mr.y + 8.0, mr.w - 24.0, 28.0)
                 if ms is .Solid {
-                    pm.fill_rounded_rect_native(sw_r, 8.0, pal.surface)
-                    pm.stroke_rounded_rect_native(sw_r, 8.0, 1.0, pal.outline_variant.mul_alpha(0.5))
-                    pm.fill_rounded_rect_native(dms.ui.Rect.new(sw_r.x + 10.0, sw_r.center_y() - 3.5, sw_r.w - 20.0, 7.0), 3.5, pal.primary.mul_alpha(0.8))
+                    pm.fill_rounded_rect_native(sw_r, 7.0, pal.surface)
+                    pm.stroke_rounded_rect_native(sw_r, 7.0, 1.0, pal.outline_variant.mul_alpha(0.5))
+                    pm.fill_rounded_rect_native(dms.ui.Rect.new(sw_r.x + 10.0, sw_r.center_y() - 3.0, sw_r.w - 20.0, 6.0), 3.0, pal.primary.mul_alpha(0.8))
                 } else if ms is .Frosted {
                     let f_base = if pal.is_light { dms.core.Color.rgb(244, 246, 250) } else { dms.core.Color.rgb(34, 36, 42) }
-                    pm.fill_rounded_rect_native(sw_r, 8.0, f_base)
-                    pm.fill_circle_native(sw_r.x + 22.0, sw_r.center_y(), 9.0, pal.outline.mul_alpha(0.22))
-                    pm.fill_rounded_rect_native(sw_r.inset(3.0), 6.0, if pal.is_light { dms.core.Color.rgba(255, 255, 255, 195) } else { dms.core.Color.rgba(24, 25, 30, 185) })
-                    pm.stroke_rounded_rect_native(sw_r, 8.0, 1.0, pal.outline.mul_alpha(0.35))
+                    pm.fill_rounded_rect_native(sw_r, 7.0, f_base)
+                    pm.fill_circle_native(sw_r.x + 22.0, sw_r.center_y(), 8.0, pal.outline.mul_alpha(0.22))
+                    pm.fill_rounded_rect_native(sw_r.inset(3.0), 5.0, if pal.is_light { dms.core.Color.rgba(255, 255, 255, 195) } else { dms.core.Color.rgba(24, 25, 30, 185) })
+                    pm.stroke_rounded_rect_native(sw_r, 7.0, 1.0, pal.outline.mul_alpha(0.35))
                 } else {
-                    let l_base = if pal.is_light { dms.core.Color.rgb(238, 241, 246) } else { dms.core.Color.rgb(28, 30, 36) }
-                    pm.fill_rounded_rect_native(sw_r, 8.0, l_base)
-                    pm.fill_circle_native(sw_r.x + 24.0, sw_r.y + 12.0, 11.0, dms.core.COLOR_WHITE.with_alpha(if pal.is_light { 0.72 } else { 0.22 }))
-                    pm.fill_circle_native(sw_r.right() - 24.0, sw_r.bottom() - 10.0, 9.0, pal.primary.mul_alpha(0.22))
-                    pm.fill_rounded_rect_native(sw_r.inset(2.0), 7.0, if pal.is_light { dms.core.Color.rgba(255, 255, 255, 130) } else { dms.core.Color.rgba(22, 24, 28, 130) })
-                    pm.stroke_rounded_rect_native(sw_r, 8.0, 1.2, dms.core.COLOR_WHITE.with_alpha(0.55))
+                    let l_base = if pal.is_light { dms.core.Color.rgb(228, 240, 252) } else { dms.core.Color.rgb(24, 30, 42) }
+                    pm.fill_rounded_rect_native(sw_r, 7.0, l_base)
+                    pm.fill_circle_native(sw_r.x + 22.0, sw_r.y + 10.0, 10.0, dms.core.Color.rgba(56, 189, 248, 170))
+                    pm.fill_circle_native(sw_r.right() - 22.0, sw_r.bottom() - 8.0, 9.0, dms.core.Color.rgba(251, 113, 133, 155))
+                    pm.fill_rounded_rect_native(sw_r.inset(2.0), 6.0, if pal.is_light { dms.core.Color.rgba(255, 255, 255, 115) } else { dms.core.Color.rgba(22, 26, 34, 115) })
+                    pm.stroke_rounded_rect_native(sw_r, 7.0, 1.3, dms.core.COLOR_WHITE.with_alpha(0.75))
                 }
 
-                pm.draw_text_ft(ml, dms.ui.Rect.new(mr.x + 8.0, mr.y + 50.0, mr.w - 16.0, 19.0), 12.5, true, if act { pal.on_primary_container } else { pal.on_surface }, .Center)
-                pm.draw_text_ft(msub, dms.ui.Rect.new(mr.x + 6.0, mr.y + 70.0, mr.w - 12.0, 16.0), 10.0, false, if act { pal.on_primary_container.mul_alpha(0.82) } else { pal.on_surface_variant }, .Center)
+                pm.draw_text_ft(ml, dms.ui.Rect.new(mr.x + 8.0, mr.y + 41.0, mr.w - 16.0, 18.0), 12.0, true, if act { pal.on_primary_container } else { pal.on_surface }, .Center)
+                pm.draw_text_ft(msub, dms.ui.Rect.new(mr.x + 6.0, mr.y + 59.0, mr.w - 12.0, 15.0), 9.5, false, if act { pal.on_primary_container.mul_alpha(0.82) } else { pal.on_surface_variant }, .Center)
                 hits.push(mid.clone(), mr)
             }
-            y += 128.0
+            y += 108.0
 
-            pm.draw_text_ft("GEOMETRY & TRANSPARENCY", dms.ui.Rect.new(cx + 6.0, y, cw, 16.0), 10.5, true, pal.primary, .Left)
-            y += 18.0
-            let geo_card = dms.ui.Rect.new(cx, y, cw, 128.0)
+            pm.draw_text_ft("GEOMETRY & TRANSPARENCY", dms.ui.Rect.new(cx + 6.0, y, cw, 15.0), 10.0, true, pal.primary, .Left)
+            y += 17.0
+            let geo_card = dms.ui.Rect.new(cx, y, cw, 112.0)
             pm.fill_rounded_rect_native(geo_card, 16.0, card_bg)
             pm.stroke_rounded_rect_native(geo_card, 16.0, 1.0, sep_col)
 
             // Panel Opacity slider
-            pm.draw_text_ft("Panel opacity", dms.ui.Rect.new(cx + 16.0, y + 10.0, 220.0, 18.0), 12.5, true, pal.on_surface, .Left)
-            let op_badge = dms.ui.Rect.new(cx + cw - 68.0, y + 9.0, 52.0, 20.0)
-            pm.fill_rounded_rect_native(op_badge, 10.0, pal.primary_container.mul_alpha(0.7))
-            pm.draw_text_mono("${std.f32.round(sh.cfg.theme.glass_opacity * 100.0).to_u32()}%", op_badge, 11.0, true, pal.on_primary_container, .Center)
-            let go_tr = dms.ui.Rect.new(cx + 16.0, y + 34.0, cw - 32.0, 18.0)
+            pm.draw_text_ft("Panel opacity", dms.ui.Rect.new(cx + 16.0, y + 8.0, 220.0, 16.0), 12.0, true, pal.on_surface, .Left)
+            let op_badge = dms.ui.Rect.new(cx + cw - 68.0, y + 7.0, 52.0, 18.0)
+            pm.fill_rounded_rect_native(op_badge, 9.0, pal.primary_container.mul_alpha(0.7))
+            pm.draw_text_mono("${std.f32.round(sh.cfg.theme.glass_opacity * 100.0).to_u32()}%", op_badge, 10.5, true, pal.on_primary_container, .Center)
+            let go_tr = dms.ui.Rect.new(cx + 16.0, y + 29.0, cw - 32.0, 18.0)
             dms.ui.draw_slider(mut pm, go_tr, std.f32.clamp((sh.cfg.theme.glass_opacity - 0.45) / 0.55, 0.0, 1.0), pal)
             hits.push("settings:glass_opacity_slider", go_tr)
-            pm.fill_rect_native(dms.ui.Rect.new(cx + 16.0, y + 63.0, cw - 32.0, 1.0), sep_col)
+            pm.fill_rect_native(dms.ui.Rect.new(cx + 16.0, y + 55.0, cw - 32.0, 1.0), sep_col)
 
             // Corner Radius slider
-            pm.draw_text_ft("Corner radius", dms.ui.Rect.new(cx + 16.0, y + 73.0, 220.0, 18.0), 12.5, true, pal.on_surface, .Left)
-            let rad_badge = dms.ui.Rect.new(cx + cw - 68.0, y + 72.0, 52.0, 20.0)
-            pm.fill_rounded_rect_native(rad_badge, 10.0, pal.primary_container.mul_alpha(0.7))
-            pm.draw_text_mono("${std.f32.round(sh.cfg.theme.corner_radius).to_u32()}px", rad_badge, 11.0, true, pal.on_primary_container, .Center)
-            let rad_tr = dms.ui.Rect.new(cx + 16.0, y + 97.0, cw - 32.0, 18.0)
+            pm.draw_text_ft("Corner radius", dms.ui.Rect.new(cx + 16.0, y + 63.0, 220.0, 16.0), 12.0, true, pal.on_surface, .Left)
+            let rad_badge = dms.ui.Rect.new(cx + cw - 68.0, y + 62.0, 52.0, 18.0)
+            pm.fill_rounded_rect_native(rad_badge, 9.0, pal.primary_container.mul_alpha(0.7))
+            pm.draw_text_mono("${std.f32.round(sh.cfg.theme.corner_radius).to_u32()}px", rad_badge, 10.5, true, pal.on_primary_container, .Center)
+            let rad_tr = dms.ui.Rect.new(cx + 16.0, y + 85.0, cw - 32.0, 18.0)
             dms.ui.draw_slider(mut pm, rad_tr, std.f32.clamp(sh.cfg.theme.corner_radius / 28.0, 0.0, 1.0), pal)
             hits.push("settings:radius_slider", rad_tr)
-            y += 138.0
+            y += 120.0
 
-            pm.draw_text_ft("GLASS REFINEMENT", dms.ui.Rect.new(cx + 6.0, y, cw, 16.0), 10.5, true, pal.primary, .Left)
-            y += 18.0
+            pm.draw_text_ft("GLASS REFINEMENT", dms.ui.Rect.new(cx + 6.0, y, cw, 15.0), 10.0, true, pal.primary, .Left)
+            y += 17.0
 
             // Top row: Glass Tint (Neutral / Subtle / Accent) + Blur Strength (Soft / Standard / Strong)
             let half_w = (cw - 10.0) * 0.5
-            let tint_card = dms.ui.Rect.new(cx, y, half_w, 56.0)
+            let tint_card = dms.ui.Rect.new(cx, y, half_w, 52.0)
             pm.fill_rounded_rect_native(tint_card, 14.0, card_bg)
             pm.stroke_rounded_rect_native(tint_card, 14.0, 1.0, sep_col)
-            pm.draw_text_ft("Glass tint", dms.ui.Rect.new(tint_card.x + 12.0, tint_card.y + 6.0, 140.0, 15.0), 11.5, true, pal.on_surface, .Left)
+            pm.draw_text_ft("Glass tint", dms.ui.Rect.new(tint_card.x + 12.0, tint_card.y + 5.0, 140.0, 15.0), 11.0, true, pal.on_surface, .Left)
             let tint_opts: [(dms.core.GlassTintMode, str, str); 3] = [
                 (.Neutral, "Neutral", "settings:glass_tint:neutral"),
                 (.Subtle, "Subtle", "settings:glass_tint:subtle"),
@@ -3000,17 +3029,17 @@ pub fn render_settings(
             let tpw = (half_w - 24.0 - 8.0) / 3.0
             for i in 0..3u64 {
                 let (tm, tl, tid) = tint_opts[i]
-                let tr = dms.ui.Rect.new(tint_card.x + 12.0 + i.to_f32() * (tpw + 4.0), tint_card.y + 25.0, tpw, 23.0)
+                let tr = dms.ui.Rect.new(tint_card.x + 12.0 + i.to_f32() * (tpw + 4.0), tint_card.y + 23.0, tpw, 22.0)
                 let act = sh.cfg.theme.glass_tint == tm
                 let hov = is_hovered(sh, tid)
                 dms.ui.draw_pill_ft(mut pm, tr, if act { pal.primary } else if hov { pal.surface_container_highest } else { pal.surface_container_high }, if act || hov { pal.primary } else { sep_col }, tl, if act { pal.on_primary } else { pal.on_surface }, 10.5, act || hov)
                 hits.push(tid.clone(), tr)
             }
 
-            let blur_card = dms.ui.Rect.new(cx + half_w + 10.0, y, half_w, 56.0)
+            let blur_card = dms.ui.Rect.new(cx + half_w + 10.0, y, half_w, 52.0)
             pm.fill_rounded_rect_native(blur_card, 14.0, card_bg)
             pm.stroke_rounded_rect_native(blur_card, 14.0, 1.0, sep_col)
-            pm.draw_text_ft("Blur strength", dms.ui.Rect.new(blur_card.x + 12.0, blur_card.y + 6.0, 140.0, 15.0), 11.5, true, pal.on_surface, .Left)
+            pm.draw_text_ft("Blur strength", dms.ui.Rect.new(blur_card.x + 12.0, blur_card.y + 5.0, 140.0, 15.0), 11.0, true, pal.on_surface, .Left)
             let blur_opts: [(dms.core.GlassBlur, str, str); 3] = [
                 (.Soft, "Soft", "settings:glass_blur:soft"),
                 (.Standard, "Standard", "settings:glass_blur:standard"),
@@ -3018,31 +3047,31 @@ pub fn render_settings(
             ]
             for i in 0..3u64 {
                 let (bm, bl, bid) = blur_opts[i]
-                let br = dms.ui.Rect.new(blur_card.x + 12.0 + i.to_f32() * (tpw + 4.0), blur_card.y + 25.0, tpw, 23.0)
+                let br = dms.ui.Rect.new(blur_card.x + 12.0 + i.to_f32() * (tpw + 4.0), blur_card.y + 23.0, tpw, 22.0)
                 let act = sh.cfg.theme.glass_blur == bm
                 let hov = is_hovered(sh, bid)
                 dms.ui.draw_pill_ft(mut pm, br, if act { pal.primary } else if hov { pal.surface_container_highest } else { pal.surface_container_high }, if act || hov { pal.primary } else { sep_col }, bl, if act { pal.on_primary } else { pal.on_surface }, 10.5, act || hov)
                 hits.push(bid.clone(), br)
             }
-            y += 64.0
+            y += 59.0
 
             // Bottom row: Rim Highlight slider + Panel Shadow toggle
             let rim_w = std.f32.round((cw - 10.0) * 0.62)
             let shd_x = cx + rim_w + 10.0
             let shd_w = cw - rim_w - 10.0
 
-            let rim_card = dms.ui.Rect.new(cx, y, rim_w, 56.0)
+            let rim_card = dms.ui.Rect.new(cx, y, rim_w, 52.0)
             pm.fill_rounded_rect_native(rim_card, 14.0, card_bg)
             pm.stroke_rounded_rect_native(rim_card, 14.0, 1.0, sep_col)
-            pm.draw_text_ft("Rim highlight", dms.ui.Rect.new(rim_card.x + 14.0, rim_card.y + 7.0, 140.0, 16.0), 11.5, true, pal.on_surface, .Left)
-            let rim_badge = dms.ui.Rect.new(rim_card.right() - 56.0, rim_card.y + 6.0, 44.0, 18.0)
-            pm.fill_rounded_rect_native(rim_badge, 9.0, pal.primary_container.mul_alpha(0.7))
-            pm.draw_text_mono("${std.f32.round(sh.cfg.theme.glass_rim_opacity * 100.0).to_u32()}%", rim_badge, 10.5, true, pal.on_primary_container, .Center)
-            let rim_tr = dms.ui.Rect.new(rim_card.x + 14.0, rim_card.y + 30.0, rim_card.w - 28.0, 18.0)
+            pm.draw_text_ft("Rim highlight", dms.ui.Rect.new(rim_card.x + 14.0, rim_card.y + 6.0, 140.0, 15.0), 11.0, true, pal.on_surface, .Left)
+            let rim_badge = dms.ui.Rect.new(rim_card.right() - 56.0, rim_card.y + 5.0, 44.0, 17.0)
+            pm.fill_rounded_rect_native(rim_badge, 8.5, pal.primary_container.mul_alpha(0.7))
+            pm.draw_text_mono("${std.f32.round(sh.cfg.theme.glass_rim_opacity * 100.0).to_u32()}%", rim_badge, 10.0, true, pal.on_primary_container, .Center)
+            let rim_tr = dms.ui.Rect.new(rim_card.x + 14.0, rim_card.y + 27.0, rim_card.w - 28.0, 18.0)
             dms.ui.draw_slider(mut pm, rim_tr, std.f32.clamp(sh.cfg.theme.glass_rim_opacity, 0.0, 1.0), pal)
             hits.push("settings:rim_slider", rim_tr)
 
-            let shd_card = dms.ui.Rect.new(shd_x, y, shd_w, 56.0)
+            let shd_card = dms.ui.Rect.new(shd_x, y, shd_w, 52.0)
             pm.fill_rounded_rect_native(shd_card, 14.0, card_bg)
             pm.stroke_rounded_rect_native(shd_card, 14.0, 1.0, sep_col)
             draw_dux_grouped_row(mut pm, mut hits, sh, pal, shd_card, "Shadows", "Soft depth", sh.cfg.theme.panel_shadow, "settings:panel_shadow", false)
@@ -3487,8 +3516,55 @@ pub fn render_settings(
             draw_dux_grouped_row(mut pm, mut hits, sh, pal, dms.ui.Rect.new(cx + tw, y + 168.0, tw, 56.0), "Clipboard mode", "Search clipboard items", sh.cfg.launcher.show_clipboard, "settings:toggle_launcher_clipboard", false)
         }
         .Motion => {
-            pm.draw_text_ft("ANIMATIONS & FEEDBACK", dms.ui.Rect.new(cx + 6.0, y, cw, 16.0), 10.5, true, pal.primary, .Left)
-            y += 20.0
+            pm.draw_text_ft("POPOUT OPENING ANIMATION", dms.ui.Rect.new(cx + 6.0, y, cw, 16.0), 10.5, true, pal.primary, .Left)
+            y += 18.0
+
+            let style_card = dms.ui.Rect.new(cx, y, cw, 74.0)
+            pm.fill_rounded_rect_native(style_card, 16.0, card_bg)
+            pm.stroke_rounded_rect_native(style_card, 16.0, 1.0, sep_col)
+            pm.draw_text_ft("Opening style", dms.ui.Rect.new(cx + 16.0, y + 9.0, 200.0, 17.0), 12.0, true, pal.on_surface, .Left)
+            pm.draw_text_ft("Applies to bar popouts, launcher & wallpaper gallery", dms.ui.Rect.new(cx + 170.0, y + 10.0, cw - 186.0, 15.0), 10.0, false, pal.on_surface_variant, .Right)
+            let style_opts: [(dms.core.PopoutAnimStyle, str, str); 5] = [
+                (.Spring, "Spring", "settings:anim_style:spring"),
+                (.Slide, "Slide", "settings:anim_style:slide"),
+                (.Zoom, "Zoom", "settings:anim_style:zoom"),
+                (.Fade, "Fade", "settings:anim_style:fade"),
+                (.None, "None", "settings:anim_style:none"),
+            ]
+            let sp_w = (cw - 32.0 - 24.0) / 5.0
+            for i in 0..5u64 {
+                let (st, sl, sid) = style_opts[i]
+                let sr = dms.ui.Rect.new(cx + 16.0 + i.to_f32() * (sp_w + 6.0), y + 34.0, sp_w, 28.0)
+                let act = sh.cfg.animations.popout_style == st
+                let hov = is_hovered(sh, sid)
+                dms.ui.draw_pill_ft(mut pm, sr, if act { pal.primary } else if hov { pal.surface_container_highest } else { pal.surface_container_high }, if act || hov { pal.primary } else { sep_col }, sl, if act { pal.on_primary } else { pal.on_surface }, 11.0, act || hov)
+                hits.push(sid.clone(), sr)
+            }
+            y += 84.0
+
+            let feel_card = dms.ui.Rect.new(cx, y, cw, 74.0)
+            pm.fill_rounded_rect_native(feel_card, 16.0, card_bg)
+            pm.stroke_rounded_rect_native(feel_card, 16.0, 1.0, sep_col)
+            pm.draw_text_ft("Motion feel", dms.ui.Rect.new(cx + 16.0, y + 9.0, 200.0, 17.0), 12.0, true, pal.on_surface, .Left)
+            pm.draw_text_ft("Spring stiffness & bounce", dms.ui.Rect.new(cx + 170.0, y + 10.0, cw - 186.0, 15.0), 10.0, false, pal.on_surface_variant, .Right)
+            let feel_opts: [(dms.core.AnimationPreset, str, str); 3] = [
+                (.Snappy, "Snappy", "settings:anim_preset:snappy"),
+                (.Balanced, "Balanced", "settings:anim_preset:balanced"),
+                (.Expressive, "Expressive (Bouncy)", "settings:anim_preset:expressive"),
+            ]
+            let fp_w = (cw - 32.0 - 16.0) / 3.0
+            for i in 0..3u64 {
+                let (ap, al, aid) = feel_opts[i]
+                let fr = dms.ui.Rect.new(cx + 16.0 + i.to_f32() * (fp_w + 8.0), y + 34.0, fp_w, 28.0)
+                let act = sh.cfg.animations.preset == ap
+                let hov = is_hovered(sh, aid)
+                dms.ui.draw_pill_ft(mut pm, fr, if act { pal.primary } else if hov { pal.surface_container_highest } else { pal.surface_container_high }, if act || hov { pal.primary } else { sep_col }, al, if act { pal.on_primary } else { pal.on_surface }, 11.0, act || hov)
+                hits.push(aid.clone(), fr)
+            }
+            y += 88.0
+
+            pm.draw_text_ft("SYSTEM FEEDBACK", dms.ui.Rect.new(cx + 6.0, y, cw, 16.0), 10.5, true, pal.primary, .Left)
+            y += 18.0
             let m_card = dms.ui.Rect.new(cx, y, cw, 168.0)
             pm.fill_rounded_rect_native(m_card, 18.0, card_bg)
             pm.stroke_rounded_rect_native(m_card, 18.0, 1.0, sep_col)

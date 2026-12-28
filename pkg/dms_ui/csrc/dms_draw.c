@@ -467,21 +467,26 @@ void dms_ui_blit_alpha_offset(
     }
 }
 
-/* Ultra-fast (~1.2ms on 1075x735!) centered scale + vertical slide + alpha compositor for 60fps open animations! */
-void dms_ui_blit_scale_alpha(
+/* Ultra-fast SWAR 2x2 bilinear scale + directional slide + anchor-pivot + alpha compositor for 60-120fps popouts! */
+void dms_ui_blit_transform_alpha(
     uint32_t *dst, size_t dst_len,
     const uint32_t *src, size_t src_len,
     uint32_t pw, uint32_t ph,
-    float scale, float dy_phys, float alpha
+    float scale, float dy_phys, float pivot_y_norm, float alpha
 ) {
     if (!dst || !src || pw == 0 || ph == 0) return;
     size_t total = (size_t)pw * (size_t)ph;
     if (total > dst_len || total > src_len) return;
-    if (scale >= 0.998f && fabsf(dy_phys) < 0.5f) {
-        dms_ui_blit_alpha_offset(dst, dst_len, src, src_len, pw, ph, 0, alpha);
+    /* Pure slide or fade (scale == 1.0): bypass bilinear completely and use memcpy/1-tap fast path! */
+    if (fabsf(scale - 1.0f) < 0.002f) {
+        dms_ui_blit_alpha_offset(dst, dst_len, src, src_len, pw, ph, (int32_t)lroundf(dy_phys), alpha);
         return;
     }
     if (scale < 0.25f) scale = 0.25f;
+    if (scale > 1.25f) scale = 1.25f;
+    if (pivot_y_norm < 0.0f) pivot_y_norm = 0.0f;
+    else if (pivot_y_norm > 1.0f) pivot_y_norm = 1.0f;
+
     uint32_t a_scale = (uint32_t)lroundf(clampf(alpha, 0.0f, 1.0f) * 256.0f);
     if (a_scale == 0u) {
         memset(dst, 0, total * sizeof(uint32_t));
@@ -490,19 +495,25 @@ void dms_ui_blit_scale_alpha(
 
     float inv_s = 1.0f / scale;
     float cx = (float)pw * 0.5f;
-    float cy = (float)ph * 0.5f;
+    float cy = (float)ph * pivot_y_norm;
     int32_t step_fp = (int32_t)lroundf(inv_s * 65536.0f);
     int32_t max_sx = (int32_t)pw - 1;
     int32_t max_sy = (int32_t)ph - 1;
-    int32_t sx_start_fp = (int32_t)lroundf(((0.5f - cx) * inv_s + cx) * 65536.0f);
+    int32_t sx_start_fp = (int32_t)lroundf(((0.5f - cx) * inv_s + cx - 0.5f) * 65536.0f);
 
-    /* Compute horizontal active span [x_first, x_last) once so inner loop has ZERO branch checks! */
+    /* Compute active horizontal span [x_first, x_last) and interior branchless span [x_in0, x_in1) once. */
     uint32_t x_first = 0;
     uint32_t x_last = pw;
     int32_t sx_tmp = sx_start_fp;
-    while (x_first < pw && (sx_tmp >> 16) < 0) { x_first++; sx_tmp += step_fp; }
+    while (x_first < pw && (sx_tmp >> 16) < -1) { x_first++; sx_tmp += step_fp; }
     int32_t sx_active_start = sx_tmp;
     while (x_last > x_first && ((sx_start_fp + (int32_t)(x_last - 1) * step_fp) >> 16) > max_sx) { x_last--; }
+
+    uint32_t x_in0 = x_first;
+    int32_t sx_in_tmp = sx_active_start;
+    while (x_in0 < x_last && (sx_in_tmp >> 16) < 0) { x_in0++; sx_in_tmp += step_fp; }
+    uint32_t x_in1 = x_last;
+    while (x_in1 > x_in0 && ((sx_start_fp + (int32_t)(x_in1 - 1) * step_fp) >> 16) >= max_sx) { x_in1--; }
 
     for (uint32_t y = 0; y < ph; y++) {
         uint32_t *drow = dst + (size_t)y * pw;
@@ -516,6 +527,9 @@ void dms_ui_blit_scale_alpha(
         uint32_t wy = (uint32_t)lroundf((sy_f - (float)sy0) * 256.0f);
         if (wy > 256u) wy = 256u;
         uint32_t iwy = 256u - wy;
+        /* Pre-fold global alpha into vertical weights (0..256) to remove per-pixel alpha multiply! */
+        uint32_t wy_a = (wy * a_scale + 128u) >> 8;
+        uint32_t iwy_a = (iwy * a_scale + 128u) >> 8;
         if (sy0 < 0) sy0 = 0;
         if (sy1 > max_sy) sy1 = max_sy;
 
@@ -524,46 +538,70 @@ void dms_ui_blit_scale_alpha(
 
         const uint32_t *srow0 = src + (size_t)sy0 * pw;
         const uint32_t *srow1 = src + (size_t)sy1 * pw;
-        int32_t sx_fp = sx_active_start - 32768;
-        for (uint32_t x = x_first; x < x_last; x++, sx_fp += step_fp) {
+        int32_t sx_fp = sx_active_start;
+
+        /* Left clamped border (at most 1-2 px) */
+        for (uint32_t x = x_first; x < x_in0; x++, sx_fp += step_fp) {
             int32_t sx0 = sx_fp >> 16;
             uint32_t wx = (uint32_t)((sx_fp >> 8) & 255);
             uint32_t iwx = 256u - wx;
             int32_t sx1 = sx0 + 1;
             if (sx0 < 0) sx0 = 0;
             if (sx1 > max_sx) sx1 = max_sx;
+            uint32_t p00 = srow0[sx0], p10 = srow0[sx1];
+            uint32_t p01 = srow1[sx0], p11 = srow1[sx1];
+            if ((p00 | p10 | p01 | p11) == 0u) { drow[x] = 0u; continue; }
+            uint32_t w00 = (iwx * iwy_a) >> 8, w10 = (wx * iwy_a) >> 8;
+            uint32_t w01 = (iwx * wy_a)  >> 8, w11 = (wx * wy_a)  >> 8;
+            uint32_t rb = ((p00 & 0x00FF00FFu) * w00 + (p10 & 0x00FF00FFu) * w10 + (p01 & 0x00FF00FFu) * w01 + (p11 & 0x00FF00FFu) * w11) >> 8;
+            uint32_t ag = (((p00 >> 8) & 0x00FF00FFu) * w00 + ((p10 >> 8) & 0x00FF00FFu) * w10 + ((p01 >> 8) & 0x00FF00FFu) * w01 + ((p11 >> 8) & 0x00FF00FFu) * w11) >> 8;
+            drow[x] = (rb & 0x00FF00FFu) | ((ag & 0x00FF00FFu) << 8);
+        }
 
-            uint32_t p00 = srow0[sx0];
-            uint32_t p10 = srow0[sx1];
-            uint32_t p01 = srow1[sx0];
-            uint32_t p11 = srow1[sx1];
-            if ((p00 | p10 | p01 | p11) == 0u) {
-                drow[x] = 0u;
-                continue;
-            }
-            uint32_t w00 = (iwx * iwy) >> 8;
-            uint32_t w10 = (wx  * iwy) >> 8;
-            uint32_t w01 = (iwx * wy)  >> 8;
-            uint32_t w11 = (wx  * wy)  >> 8;
+        /* Main branchless SWAR bilinear interior span (99%+ of pixels): 2 paired-channel ops instead of 4 scalar! */
+        for (uint32_t x = x_in0; x < x_in1; x++, sx_fp += step_fp) {
+            int32_t sx0 = sx_fp >> 16;
+            uint32_t p00 = srow0[sx0], p10 = srow0[sx0 + 1];
+            uint32_t p01 = srow1[sx0], p11 = srow1[sx0 + 1];
+            if ((p00 | p10 | p01 | p11) == 0u) { drow[x] = 0u; continue; }
+            uint32_t wx = (uint32_t)((sx_fp >> 8) & 255);
+            uint32_t iwx = 256u - wx;
+            uint32_t w00 = (iwx * iwy_a) >> 8;
+            uint32_t w10 = (wx  * iwy_a) >> 8;
+            uint32_t w01 = (iwx * wy_a)  >> 8;
+            uint32_t w11 = (wx  * wy_a)  >> 8;
+            uint32_t rb = ((p00 & 0x00FF00FFu) * w00 + (p10 & 0x00FF00FFu) * w10 + (p01 & 0x00FF00FFu) * w01 + (p11 & 0x00FF00FFu) * w11) >> 8;
+            uint32_t ag = (((p00 >> 8) & 0x00FF00FFu) * w00 + ((p10 >> 8) & 0x00FF00FFu) * w10 + ((p01 >> 8) & 0x00FF00FFu) * w01 + ((p11 >> 8) & 0x00FF00FFu) * w11) >> 8;
+            drow[x] = (rb & 0x00FF00FFu) | ((ag & 0x00FF00FFu) << 8);
+        }
 
-            uint32_t pa = ((p00 >> 24) * w00 + (p10 >> 24) * w10 + (p01 >> 24) * w01 + (p11 >> 24) * w11) >> 8;
-            uint32_t pr = (((p00 >> 16) & 255u) * w00 + ((p10 >> 16) & 255u) * w10 + ((p01 >> 16) & 255u) * w01 + ((p11 >> 16) & 255u) * w11) >> 8;
-            uint32_t pg = (((p00 >> 8) & 255u) * w00 + ((p10 >> 8) & 255u) * w10 + ((p01 >> 8) & 255u) * w01 + ((p11 >> 8) & 255u) * w11) >> 8;
-            uint32_t pb = ((p00 & 255u) * w00 + (p10 & 255u) * w10 + (p01 & 255u) * w01 + (p11 & 255u) * w11) >> 8;
-
-            if (a_scale < 256u) {
-                pa = (pa * a_scale) >> 8;
-                pr = (pr * a_scale) >> 8;
-                pg = (pg * a_scale) >> 8;
-                pb = (pb * a_scale) >> 8;
-            }
-            if (pa > 255u) pa = 255u;
-            if (pr > 255u) pr = 255u;
-            if (pg > 255u) pg = 255u;
-            if (pb > 255u) pb = 255u;
-            drow[x] = (pa << 24) | (pr << 16) | (pg << 8) | pb;
+        /* Right clamped border (at most 1-2 px) */
+        for (uint32_t x = x_in1; x < x_last; x++, sx_fp += step_fp) {
+            int32_t sx0 = sx_fp >> 16;
+            uint32_t wx = (uint32_t)((sx_fp >> 8) & 255);
+            uint32_t iwx = 256u - wx;
+            int32_t sx1 = sx0 + 1;
+            if (sx0 < 0) sx0 = 0;
+            if (sx1 > max_sx) sx1 = max_sx;
+            uint32_t p00 = srow0[sx0], p10 = srow0[sx1];
+            uint32_t p01 = srow1[sx0], p11 = srow1[sx1];
+            if ((p00 | p10 | p01 | p11) == 0u) { drow[x] = 0u; continue; }
+            uint32_t w00 = (iwx * iwy_a) >> 8, w10 = (wx * iwy_a) >> 8;
+            uint32_t w01 = (iwx * wy_a)  >> 8, w11 = (wx * wy_a)  >> 8;
+            uint32_t rb = ((p00 & 0x00FF00FFu) * w00 + (p10 & 0x00FF00FFu) * w10 + (p01 & 0x00FF00FFu) * w01 + (p11 & 0x00FF00FFu) * w11) >> 8;
+            uint32_t ag = (((p00 >> 8) & 0x00FF00FFu) * w00 + ((p10 >> 8) & 0x00FF00FFu) * w10 + ((p01 >> 8) & 0x00FF00FFu) * w01 + ((p11 >> 8) & 0x00FF00FFu) * w11) >> 8;
+            drow[x] = (rb & 0x00FF00FFu) | ((ag & 0x00FF00FFu) << 8);
         }
     }
+}
+
+void dms_ui_blit_scale_alpha(
+    uint32_t *dst, size_t dst_len,
+    const uint32_t *src, size_t src_len,
+    uint32_t pw, uint32_t ph,
+    float scale, float dy_phys, float alpha
+) {
+    dms_ui_blit_transform_alpha(dst, dst_len, src, src_len, pw, ph, scale, dy_phys, 0.5f, alpha);
 }
 
 /* Blazing-fast (<1.5ms @ 1080p) Noctalia-style expanding radial circle reveal wallpaper transition!

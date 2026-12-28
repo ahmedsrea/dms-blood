@@ -863,6 +863,8 @@ priv fn run_live_wayland_shell(
     let pop_cache_valid = false
     let settings_floated_win_id: u64 = 0
     let last_settings_win_id: u64 = 0
+    let settings_centered_on_configure = false
+    let pop_configured_seen = false
     let thumbs_warm = false
     let osd_pm = dms.ui.Pixmap.new(0, 0)
     let toast_pm = dms.ui.Pixmap.new(0, 0)
@@ -1193,7 +1195,14 @@ priv fn run_live_wayland_shell(
             dms.ui.trim_heap_memory()
         }
 
+        let hold_pop_spring = use_layer && pop_slot >= 0 && !pop_configured_seen && !(pop_kind is .Settings)
+        let saved_pop_val = sh.popout_spring.value
+        let saved_pop_vel = sh.popout_spring.velocity
         let tick = sh.tick_with_elapsed(dt_sec, elapsed_ms)
+        if hold_pop_spring {
+            sh.popout_spring.value = saved_pop_val
+            sh.popout_spring.velocity = saved_pop_vel
+        }
         if tick.any_animating() {
             last_active_ns = now_ns
             if use_layer {
@@ -1233,7 +1242,9 @@ priv fn run_live_wayland_shell(
                         last_settings_win_id = settings_floated_win_id
                     }
                     settings_floated_win_id = 0
+                    settings_centered_on_configure = false
                 }
+                pop_configured_seen = false
                 if pop_slot >= 0 {
                     dms.wayland.NativeWl.close_slot(pop_slot)
                     pop_slot = -1
@@ -1350,6 +1361,7 @@ priv fn run_live_wayland_shell(
                             pop_cache_valid = true
                             dirty_pop = false
                             dirty_pop_anim = true
+                            last_ns = std.perf.now_ns()
                         } else {
                             dirty_pop = true
                             pop_cache_valid = false
@@ -1607,11 +1619,13 @@ priv fn run_live_wayland_shell(
                 pop_pm.resize_scaled(pop_w, pop_h, dpr)
                 let pad_f = pop_pad.to_f32()
                 let inner = dms.ui.Rect.new(pad_f, pad_f, (pop_w - pop_pad * 2).to_f32(), (pop_h - pop_pad * 2).to_f32())
-                let sp_t = std.f32.clamp(sh.popout_spring.value, 0.0, 1.0)
+                let pop_animating = sh.popout_spring.is_active() && sh.cfg.animations.enabled && !(sh.cfg.animations.popout_style is .None) && !(pop_kind is .Settings)
+                let sp_raw = sh.popout_spring.value
+                let sp_a = std.f32.clamp(sp_raw, 0.0, 1.0)
                 if dirty_pop {
                     pop_cache_valid = false
                 }
-                if tick.any_animating() && !(pop_kind is .Settings) {
+                if pop_animating {
                     if !pop_cache_valid {
                         let saved_sp = sh.popout_spring.value
                         sh.popout_spring.value = 1.0
@@ -1622,12 +1636,39 @@ priv fn run_live_wayland_shell(
                         sh.popout_spring.value = saved_sp
                         pop_cache_valid = true
                     }
-                    // Silky 60fps bilinear zoom (96% -> 100%) + strictly bounded upward settle (zero edge clipping!)
-                    let anim_scale = 0.96 + 0.04 * sp_t
-                    let max_dy = std.f32.min(6.0, pop_h.to_f32() * 0.018)
-                    let anim_dy = (1.0 - sp_t) * max_dy
-                    let anim_alpha = 0.12 + 0.88 * sp_t
-                    pop_pm.blit_scale_alpha(pop_cache_pm, anim_scale, anim_dy, anim_alpha)
+                    let is_centered_overlay = pop_kind is .Launcher || pop_kind is .WallpaperPicker
+                        || pop_kind is .Clipboard || pop_kind is .PowerMenu
+                        || pop_kind is .WindowSwitcher || pop_kind is .PolkitDialog
+                    let is_top_bar = sh.cfg.bar.position is .Top
+                    let pivot_y: f32 = if is_centered_overlay { 0.45 } else if is_top_bar { 0.08 } else { 0.92 }
+                    let slide_dir: f32 = if is_centered_overlay { 1.0 } else if is_top_bar { -1.0 } else { 1.0 }
+                    let (anim_scale, anim_dy, anim_alpha): (f32, f32, f32) = match sh.cfg.animations.popout_style {
+                        .Spring => {
+                            // Elastic bloom from bar/anchor with real spring overshoot & smooth directional glide!
+                            let sc = std.f32.clamp(0.88 + 0.12 * sp_raw, 0.85, 1.03)
+                            let dy = (1.0 - sp_raw) * 14.0 * slide_dir
+                            let al = std.f32.clamp(sp_a * 1.15, 0.0, 1.0)
+                            (sc, dy, al)
+                        }
+                        .Slide => {
+                            // Crisp directional glide on the 1-tap fast memcpy path (scale == 1.0)!
+                            let dy = (1.0 - sp_raw) * 26.0 * slide_dir
+                            let al = std.f32.clamp(sp_a * 1.25, 0.0, 1.0)
+                            (1.0, dy, al)
+                        }
+                        .Zoom => {
+                            // Pure macOS/iOS optical bloom from anchor with zero vertical slide!
+                            let sc = std.f32.clamp(0.84 + 0.16 * sp_raw, 0.82, 1.03)
+                            let al = std.f32.clamp(sp_a * 1.15, 0.0, 1.0)
+                            (sc, 0.0, al)
+                        }
+                        .Fade => {
+                            // Minimalist dissolve on the ultra-fast memcpy path!
+                            (1.0, 0.0, sp_a)
+                        }
+                        .None => (1.0, 0.0, 1.0)
+                    }
+                    pop_pm.blit_transform_alpha(pop_cache_pm, anim_scale, anim_dy, pivot_y, anim_alpha)
                 } else if pop_cache_valid && !dirty_pop {
                     pop_pm.blit_alpha_offset(pop_cache_pm, 0.0, 1.0)
                     pop_cache_pm.resize(0, 0)
@@ -1642,7 +1683,7 @@ priv fn run_live_wayland_shell(
                     render_popout_into_rect(mut pop_pm, mut pop_hits, mut sh, inner, now)
                 }
                 let t_pop1 = std.perf.now_ns()
-                let wf: i32 = if tick.any_animating() { 1 } else { 0 }
+                let wf: i32 = if pop_animating { 1 } else { 0 }
                 if dms.wayland.NativeWl.commit_pixels_scaled(pop_slot, pop_pm.pixels.view_of(), pop_pm.phys_w, pop_pm.phys_h, pop_pm.width, pop_pm.height, wf) == 0 {
                     dirty_pop = false
                     dirty_pop_anim = false
@@ -1785,7 +1826,7 @@ priv fn run_live_wayland_shell(
         // Tray & system probes wake instantaneously via kernel eventfds in `poll_multi5`!
         let timeout: i32 = now.ms_until_next_minute()
         if anim_now {
-            timeout = 16
+            timeout = 8
         } else {
             if sh.pam_gen > 0 {
                 if 12 < timeout { timeout = 12 }
@@ -1929,9 +1970,7 @@ priv fn run_live_wayland_shell(
                             send_niri_logged(dms.services.action_move_window_to_floating(newest_id))
                             send_niri_logged(dms.services.action_set_window_width(newest_id, 860u32))
                             send_niri_logged(dms.services.action_set_window_height(newest_id, 588u32))
-                            let target_x = if out_w > 860u32 { ((out_w - 860u32) / 2u32).to_f32() } else { 0.0f32 }
-                            let target_y = if out_h > 588u32 { ((out_h - 588u32) / 2u32).to_f32() } else { 0.0f32 }
-                            send_niri_logged(dms.services.action_move_floating_window(newest_id, target_x, target_y))
+                            send_niri_logged(dms.services.action_center_window(newest_id))
                         }
                     }
                     if !sh.locked {
@@ -1983,8 +2022,16 @@ priv fn run_live_wayland_shell(
                             dirty_main = true
                         } else if slot == pop_slot {
                             let size_changed = width != pop_w || height != pop_h
+                            if !pop_configured_seen {
+                                pop_configured_seen = true
+                                last_ns = std.perf.now_ns()
+                            }
                             pop_w = width
                             pop_h = height
+                            if pop_kind is .Settings && settings_floated_win_id != 0 && !settings_centered_on_configure && width == 860u32 && height == 588u32 {
+                                settings_centered_on_configure = true
+                                send_niri_logged(dms.services.action_center_window(settings_floated_win_id))
+                            }
                             if !(pop_kind is .Settings) && width > pop_pad * 2 && height > pop_pad * 2 {
                                 dms.wayland.NativeWl.set_input_region(pop_slot, pop_pad.to_i32(), pop_pad.to_i32(), (width - pop_pad * 2).to_i32(), (height - pop_pad * 2).to_i32())
                             }

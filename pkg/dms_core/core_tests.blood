@@ -179,6 +179,7 @@ test "config toml presets, literal strings, base defaults, and invalid enum erro
 test "config roundtrips liquid glass, transparent bar, and noctalia-clear preset" {
     let cfg = DmsConfig.default_pure()
     cfg.theme.panel_style = .LiquidGlass
+    cfg.animations.popout_style = .Slide
     cfg.bar.apply_preset(.NoctaliaClear)
     assert cfg.bar.style == .Transparent
     assert cfg.bar.opacity == 0.0
@@ -194,6 +195,7 @@ test "config roundtrips liquid glass, transparent bar, and noctalia-clear preset
     let parsed = DmsConfig.from_toml(raw)?
     assert parsed == cfg
     assert parsed.theme.panel_style == .LiquidGlass
+    assert parsed.animations.popout_style == .Slide
     assert parsed.bar.style == .Transparent
     assert parsed.bar.preset == .NoctaliaClear
     assert parsed.bar.opacity == 0.0

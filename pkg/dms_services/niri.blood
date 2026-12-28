@@ -147,6 +147,10 @@ pub fn action_move_floating_window(id: u64, x: f32, y: f32) -> str {
     "{\"Action\":{\"MoveFloatingWindow\":{\"id\":${id},\"x\":{\"SetFixed\":${x}},\"y\":{\"SetFixed\":${y}}}}}"
 }
 
+pub fn action_center_window(id: u64) -> str {
+    "{\"Action\":{\"CenterWindow\":{\"id\":${id}}}}"
+}
+
 /// Send a single fire-and-forget Niri IPC action line over `$NIRI_SOCKET` with monotonic connect & write deadlines.
 pub fn send_niri_action(action_json: str) needs { std.sys.Env, std.sys.Net, SysNative } fails { std.sys.IoError } {
     let .Some(sock) = niri_socket_path() else {

@@ -527,13 +527,14 @@ pub fn DmsShell.open_popout(mut sh: DmsShell, target: ActivePopout) {
     sh.pending_confirm = .None
     sh.tray_kb_active = false
     sh.popout_spring.params = dms.anim.SpringParams.from_config(sh.cfg.animations)
-    if target is .Settings && !sh.preview_mode {
+    let use_anim = sh.cfg.animations.enabled && !(sh.cfg.animations.popout_style is .None)
+    if (target is .Settings && !sh.preview_mode) || !use_anim {
         // Settings runs as a regular xdg-shell window; render at full opacity on frame 1 and let Niri animate it.
         sh.popout_spring.snap(1.0)
     } else {
-        sh.popout_spring.snap(0.18)
-        sh.popout_spring.velocity = 4.5
-        sh.popout_spring.set_target(1.0, sh.cfg.animations.enabled)
+        sh.popout_spring.snap(0.0)
+        sh.popout_spring.velocity = 1.6
+        sh.popout_spring.set_target(1.0, true)
     }
     if target is .NetworkPanel {
         sh.emit(.RequestWifiScan)
@@ -2177,6 +2178,25 @@ pub fn DmsShell.handle_click(mut sh: DmsShell, hits: dms.ui.HitMap, x: f32, y: f
         sh.emit(.PersistConfig)
         sh.emit(.SyncWallpaper { path: sh.cfg.theme.wallpaper_path.clone() })
         return true
+    }
+    if id.starts_with("settings:anim_style:") {
+        let name: view str = id[20..]
+        if dms.core.PopoutAnimStyle.from_str(name) is .Some(st) {
+            sh.cfg.animations.popout_style = st
+            sh.cfg.animations.enabled = !(st is .None)
+            sh.popout_spring.params = dms.anim.SpringParams.from_config(sh.cfg.animations)
+            sh.emit(.PersistConfig)
+            return true
+        }
+    }
+    if id.starts_with("settings:anim_preset:") {
+        let name: view str = id[21..]
+        if dms.core.AnimationPreset.from_str(name) is .Some(ap) {
+            sh.cfg.animations.apply_preset(ap)
+            sh.popout_spring.params = dms.anim.SpringParams.from_config(sh.cfg.animations)
+            sh.emit(.PersistConfig)
+            return true
+        }
     }
 
     // Settings Wi-Fi stats look (`settings:net_style:<name>`)
