@@ -276,7 +276,8 @@ pub fn draw_keycap_ft(
     pm.fill_rounded_rect_native(rect, 6.0, palette.glass_keycap_bg)
     pm.stroke_rounded_rect_native(rect, 6.0, 1.0, palette.glass_border)
     let font_px = std.f32.clamp(rect.h * 0.56, 10.5, 12.0)
-    pm.draw_text_ft(label, rect, font_px, true, palette.on_surface_variant, .Center)
+    let text_r = Rect.new(rect.x + 6.0, rect.y, std.f32.max(rect.w - 12.0, 4.0), rect.h)
+    pm.draw_text_ft(label, text_r, font_px, true, palette.on_surface_variant, .Center)
 }
 
 /// Visual highlight state for a workspace indicator (makes active+urgent priority explicit).

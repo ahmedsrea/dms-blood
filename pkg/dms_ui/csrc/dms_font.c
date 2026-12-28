@@ -1633,22 +1633,17 @@ int32_t dms_ui_render_liquid_glass(
     float rim_scale = rop / 0.55f;
 
     if (!sample_existing_pm) {
-        /* Authentic Apple iOS 26 Optical Liquid Glass over Wayland compositor blur:
-         * 1. Ultra-clear low-opacity optical center so desktop & wallpaper shine vividly through
-         * 2. Glossy curved top dome catch + subtle bottom caustic bounce
-         * 3. Sculpted 22px 3D bezel with distinct outer 1.6px specular lip, inner optical thickness groove,
-         *    and visible cyan/coral chromatic dispersion arc that is NEVER washed out to flat white! */
-        float base_a = (gop * (is_light ? 0.22f : 0.26f));
-        if (base_a < 0.12f) base_a = 0.12f; else if (base_a > 0.44f) base_a = 0.44f;
+        /* Crisp translucent Liquid Glass body + razor-thin ~1.25px directional specular hairline
+         * (zero thick chalky white halo/fog border!). */
+        float base_a = (gop * (is_light ? 0.24f : 0.30f));
+        if (base_a < 0.14f) base_a = 0.14f; else if (base_a > 0.48f) base_a = 0.48f;
         base_a *= alpha_scale;
-        float sheen_r = 255.0f;
-        float sheen_g = 255.0f;
-        float sheen_b = 255.0f;
-        float bevel_w = 22.0f;
-        int mid_x0 = (int)ceilf(rx + r + bevel_w);
-        int mid_x1 = (int)floorf(rx + rw - r - bevel_w);
-        int mid_y0 = (int)ceilf(ry + r + bevel_w);
-        int mid_y1 = (int)floorf(ry + rh - r - bevel_w);
+
+        float rim_band = 2.0f; /* Inner fast-path fills everything > 2px from the rounded edge! */
+        int mid_x0 = (int)ceilf(rx + r + rim_band);
+        int mid_x1 = (int)floorf(rx + rw - r - rim_band);
+        int mid_y0 = (int)ceilf(ry + r + rim_band);
+        int mid_y1 = (int)floorf(ry + rh - r - rim_band);
         if (mid_x0 < x0) mid_x0 = x0;
         if (mid_x1 > x1) mid_x1 = x1;
         if (mid_y0 < y0) mid_y0 = y0;
@@ -1660,25 +1655,19 @@ int32_t dms_ui_render_liquid_glass(
             float vnorm = (fy_c - ry) / rh;
             if (vnorm < 0.0f) vnorm = 0.0f; else if (vnorm > 1.0f) vnorm = 1.0f;
 
-            /* Glossy curved top dome light catch */
-            float dome = vnorm < 0.38f ? (1.0f - vnorm / 0.38f) : 0.0f;
-            float dome_k = dome * dome * (is_light ? 0.32f : 0.19f) * (0.45f + 0.55f * rop);
-            /* Soft bottom internal bounce caustic */
-            float bot_bounce = vnorm > 0.74f ? ((vnorm - 0.74f) / 0.26f) : 0.0f;
-            float bounce_k = bot_bounce * bot_bounce * (is_light ? 0.14f : 0.10f) * (0.45f + 0.55f * rop);
-            float br_c = 240.0f * (1.0f - ts) + (float)ar * ts;
-            float bg_c = 246.0f * (1.0f - ts) + (float)ag * ts;
-            float bb_c = 255.0f * (1.0f - ts) + (float)ab * ts;
+            /* Subtle top glass sheen (no milky white slab) */
+            float dome = vnorm < 0.28f ? (1.0f - vnorm / 0.28f) : 0.0f;
+            float dome_k = dome * dome * (is_light ? 0.07f : 0.05f) * (0.45f + 0.55f * rop);
 
-            float base_r = (float)tr * (1.0f - dome_k) + sheen_r * dome_k + br_c * bounce_k * (0.14f + 0.24f * ts);
-            float base_g = (float)tg * (1.0f - dome_k) + sheen_g * dome_k + bg_c * bounce_k * (0.14f + 0.24f * ts);
-            float base_b = (float)tb * (1.0f - dome_k) + sheen_b * dome_k + bb_c * bounce_k * (0.16f + 0.24f * ts);
+            float base_r = (float)tr * (1.0f - dome_k) + 255.0f * dome_k;
+            float base_g = (float)tg * (1.0f - dome_k) + 255.0f * dome_k;
+            float base_b = (float)tb * (1.0f - dome_k) + 255.0f * dome_k;
             if (base_r > 255.0f) base_r = 255.0f;
             if (base_g > 255.0f) base_g = 255.0f;
             if (base_b > 255.0f) base_b = 255.0f;
 
-            float row_a = base_a + dome_k * (is_light ? 0.20f : 0.13f) + bounce_k * 0.08f;
-            if (row_a > 0.94f) row_a = 0.94f;
+            float row_a = base_a + dome_k * 0.04f;
+            if (row_a > 0.65f) row_a = 0.65f;
             uint32_t ba = (uint32_t)(row_a * 255.0f + 0.5f);
             uint32_t solid_px = (ba << 24)
                 | (((uint32_t)base_r * ba + 127u) / 255u << 16)
@@ -1705,62 +1694,23 @@ int32_t dms_ui_render_liquid_glass(
                 float sr = base_r, sg = base_g, sb = base_b;
                 float pa = row_a;
 
-                if (edge_dist >= 0.0f && edge_dist < bevel_w) {
+                if (edge_dist >= 0.0f && edge_dist < 1.35f) {
                     float gx_n = sd_rbox(fx_c + 1.0f, fy_c, cx, cy, hx, hy, r) - sd_rbox(fx_c - 1.0f, fy_c, cx, cy, hx, hy, r);
                     float gy_n = sd_rbox(fx_c, fy_c + 1.0f, cx, cy, hx, hy, r) - sd_rbox(fx_c, fy_c - 1.0f, cx, cy, hx, hy, r);
                     float glen = sqrtf(gx_n * gx_n + gy_n * gy_n);
                     if (glen > 0.001f) { gx_n /= glen; gy_n /= glen; }
 
-                    float k = 1.0f - edge_dist / bevel_w;
                     float ndl = -(gx_n * 0.60f + gy_n * 0.80f);
-                    float fresnel = k * k * sqrtf(k); /* k^2.5: thicker, richer sculpted glass lens curve */
+                    float dir_k = 0.35f + 0.65f * (ndl > 0.0f ? ndl : (-ndl * 0.45f));
+                    float hairline = 1.0f - edge_dist / 1.35f;
+                    float spec = hairline * dir_k * (is_light ? 0.48f : 0.32f) * rim_scale;
+                    if (spec > 0.58f) spec = 0.58f;
 
-                    /* Dual specular Fresnel arcs (bright top-left + luminous bottom-right rim reflection) */
-                    float top_arc = ndl > 0.0f ? ndl * fresnel * (is_light ? 0.78f : 0.70f) : 0.0f;
-                    float bot_arc = ndl < 0.0f ? (-ndl) * fresnel * (is_light ? 0.52f : 0.42f) : 0.0f;
-                    /* Crisp 1.6px outer specular glass lip */
-                    float thin_rim = edge_dist < 1.6f ? (1.0f - edge_dist / 1.6f) * (is_light ? 0.94f : 0.80f) : 0.0f;
-                    /* Inner optical glass-thickness groove right inside the lip (edge_dist 2.0..6.0px) */
-                    float groove = (edge_dist >= 2.0f && edge_dist < 6.0f)
-                        ? (1.0f - fabsf(edge_dist - 3.8f) / 2.0f) * (is_light ? 0.22f : 0.30f)
-                        : 0.0f;
-                    if (groove < 0.0f) groove = 0.0f;
-
-                    /* Chromatic dispersion band sits just inside the outer white lip (edge_dist 1.4..14px)
-                     * so cool cyan-blue (top-left) and warm rose-amber (bottom-right) dispersion is clearly
-                     * visible instead of being clipped to flat white! */
-                    float disp_band = (edge_dist >= 1.2f && edge_dist < 14.0f)
-                        ? (1.0f - fabsf(edge_dist - 4.5f) / 9.5f)
-                        : 0.0f;
-                    if (disp_band < 0.0f) disp_band = 0.0f;
-                    float disp_w = disp_band * fresnel * (0.55f + 0.45f * rop) * (is_light ? 0.42f : 0.52f);
-                    float prism_r = ndl >= 0.0f ? 155.0f : 255.0f;
-                    float prism_g = ndl >= 0.0f ? 228.0f : 196.0f;
-                    float prism_b = ndl >= 0.0f ? 255.0f : 172.0f;
-
-                    /* Apply inner groove darkening, then chromatic band, then specular rim */
-                    float g_fac = 1.0f - groove * rim_scale * 0.78f;
-                    sr *= g_fac; sg *= g_fac; sb *= g_fac;
-
-                    sr = sr * (1.0f - disp_w) + prism_r * disp_w;
-                    sg = sg * (1.0f - disp_w) + prism_g * disp_w;
-                    sb = sb * (1.0f - disp_w) + prism_b * disp_w;
-
-                    float arc_rim = (top_arc + bot_arc) * rim_scale;
-                    if (arc_rim > 0.72f) arc_rim = 0.72f;
-                    float lip_rim = thin_rim * rim_scale;
-                    if (lip_rim > 0.94f) lip_rim = 0.94f;
-                    float total_rim = arc_rim + (1.0f - arc_rim) * lip_rim;
-
-                    sr = sr * (1.0f - total_rim) + sheen_r * total_rim;
-                    sg = sg * (1.0f - total_rim) + sheen_g * total_rim;
-                    sb = sb * (1.0f - total_rim) + sheen_b * total_rim;
-
-                    pa += (1.0f - pa) * (total_rim * 0.92f + disp_w * 0.55f + groove * rim_scale * 0.35f);
-                    if (sr > 255.0f) sr = 255.0f;
-                    if (sg > 255.0f) sg = 255.0f;
-                    if (sb > 255.0f) sb = 255.0f;
-                    if (pa > 0.98f) pa = 0.98f;
+                    sr = sr * (1.0f - spec) + 255.0f * spec;
+                    sg = sg * (1.0f - spec) + 255.0f * spec;
+                    sb = sb * (1.0f - spec) + 255.0f * spec;
+                    pa += (1.0f - pa) * (spec * 0.50f);
+                    if (pa > 0.70f) pa = 0.70f;
                 }
 
                 uint32_t out_a = (uint32_t)(cov * pa * 255.0f + 0.5f);
@@ -1833,8 +1783,8 @@ int32_t dms_ui_render_liquid_glass(
     if (veil_alpha < 0.16f) veil_alpha = 0.16f;
     if (veil_alpha > 0.48f) veil_alpha = 0.48f;
 
-    float bevel_w = 22.0f;
-    float refract_px = 20.0f;
+    float bevel_w = 10.0f;
+    float refract_px = 10.0f;
     float sheen_r = is_light ? 255.0f : 235.0f;
     float sheen_g = is_light ? 255.0f : 242.0f;
     float sheen_b = is_light ? 255.0f : 255.0f;
@@ -1877,14 +1827,13 @@ int32_t dms_ui_render_liquid_glass(
                 sg = (float)((pg_rgb >> 8) & 255u);
                 sb = (float)(pb_rgb & 255u);
 
-                /* Dual Fresnel specular rim (bright top-left sun arc + softer bottom-right caustic) */
-                float ndl = -(gx_n * 0.62f + gy_n * 0.78f);
-                float fresnel = k * k * k;
-                float top_arc = ndl > 0.0f ? ndl * fresnel * (is_light ? 0.82f : 0.42f) : 0.0f;
-                float bot_arc = ndl < 0.0f ? (-ndl) * fresnel * (is_light ? 0.35f : 0.16f) : 0.0f;
-                float thin_rim = edge_dist < 1.5f ? (1.0f - edge_dist / 1.5f) * (is_light ? 0.58f : 0.28f) : 0.0f;
-                rim_spec = (top_arc + bot_arc + thin_rim) * rim_scale;
-                if (rim_spec > 0.90f) rim_spec = 0.90f;
+                /* Crisp 1.25px directional specular hairline (zero chalky white halo) */
+                if (edge_dist < 1.25f) {
+                    float ndl = -(gx_n * 0.62f + gy_n * 0.78f);
+                    float dir_k = 0.30f + 0.70f * (ndl > 0.0f ? ndl : (-ndl * 0.40f));
+                    rim_spec = (1.0f - edge_dist / 1.25f) * dir_k * (is_light ? 0.48f : 0.28f) * rim_scale;
+                    if (rim_spec > 0.56f) rim_spec = 0.56f;
+                }
             } else {
                 uint32_t p_rgb = sample_roi_rgb(g_glass_roi_a, bw, bh, bx, by);
                 sr = (float)((p_rgb >> 16) & 255u);
