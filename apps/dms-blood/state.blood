@@ -170,6 +170,7 @@ pub struct DmsShell {
     pub tray_items: Vec<TrayMenuEntry> = []
     pub tray_path: Vec<i32> = []
     pub tray_selected: u64 = 0
+    pub tray_kb_active: bool = false
     pub tray_menu_anchor_x: f32 = -1.0
     pub launcher_query: str = ""
     pub launcher_mode: LauncherMode = .Apps
@@ -436,8 +437,8 @@ pub fn popout_dimensions(sh: DmsShell, p: ActivePopout) -> (u32, u32) {
         .Clipboard => (560, 440)
         .ControlCenter => (384, 412)
         .AudioPanel => (368, 336)
-        .NetworkPanel => (420, 520)
-        .BatteryPanel => (348, 324)
+        .NetworkPanel => (420, 556)
+        .BatteryPanel => (348, 340)
         .Notifications => (384, 420)
         .Calendar => (340, 368)
         .WallpaperPicker => (760, 470)
@@ -485,6 +486,7 @@ pub fn DmsShell.close_popout(mut sh: DmsShell) {
     }
     sh.dragging_slider = .None
     sh.pending_confirm = .None
+    sh.tray_kb_active = false
     sh.list_scroll = 0
     sh.popout_spring.params = dms.anim.SPRING_POPOUT_CLOSE
     // Immediately unmount on close so compositor backdrop blur (Frosted / Liquid Glass)
@@ -522,6 +524,7 @@ pub fn DmsShell.open_popout(mut sh: DmsShell, target: ActivePopout) {
     sh.list_scroll = 0
     sh.dragging_slider = .None
     sh.pending_confirm = .None
+    sh.tray_kb_active = false
     sh.popout_spring.params = dms.anim.SpringParams.from_config(sh.cfg.animations)
     sh.popout_spring.snap(0.0)
     sh.popout_spring.set_target(1.0, sh.cfg.animations.enabled)
@@ -675,6 +678,7 @@ priv fn tray_menu_move_selection(mut sh: DmsShell, delta: i32) -> bool {
         let item = sh.tray_items[active[idx]]
         if !item.is_separator && item.enabled {
             sh.tray_selected = idx
+            sh.tray_kb_active = true
             tray_menu_ensure_selection_visible(mut sh)
             return true
         }
@@ -720,6 +724,7 @@ pub fn DmsShell.open_tray_menu(mut sh: DmsShell, move items: Vec<TrayMenuEntry>)
     sh.tray_items = move items
     sh.tray_path.clear()
     sh.tray_selected = 0
+    sh.tray_kb_active = false
     sh.list_scroll = 0
     if sh.active_popout is .TrayMenu && sh.popout_spring.target > 0.5 {
         return
@@ -1878,6 +1883,9 @@ pub fn DmsShell.handle_pointer_motion(mut sh: DmsShell, hits: dms.ui.HitMap, x: 
     }
     match hits.hit_test(x, y) {
         .Some(v) => {
+            if v.starts_with("tray:") {
+                sh.tray_kb_active = false
+            }
             if sh.hovered is .Some(prev) && prev == v {
                 return false
             }

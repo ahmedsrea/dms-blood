@@ -269,7 +269,10 @@ pub fn draw_toggle_switch(
     let track_bg = palette.surface_container_highest.lerp(palette.primary, t)
     let r = rect.h * 0.5
     pm.fill_rounded_rect_native(rect, r, track_bg)
-    let thumb_r = rect.h * 0.36
+    if t < 0.99 {
+        pm.stroke_rounded_rect_native(rect, r, 1.4, palette.outline.mul_alpha((1.0 - t) * 0.75))
+    }
+    let thumb_r = rect.h * (0.32 + 0.06 * t)
     let travel = std.f32.max(rect.w - rect.h, 0.0)
     let cx = rect.x + r + travel * t
     let cy = rect.center_y()
@@ -303,5 +306,7 @@ pub fn draw_slider(
     }
 
     let knob_x = track_x + track_w * v
+    pm.fill_circle_native(knob_x, rect.center_y(), knob_r + 2.5, palette.primary.with_alpha(0.22))
     pm.fill_circle_native(knob_x, rect.center_y(), knob_r, palette.on_surface)
+    pm.fill_circle_native(knob_x, rect.center_y(), std.f32.max(knob_r - 2.2, 2.0), palette.primary)
 }

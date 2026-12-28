@@ -2847,8 +2847,10 @@ pub fn render_tray_menu(
         if y + 32.0 > max_y { return }
         let back_row = dms.ui.Rect.new(r.x + 8.0, y, r.w - 16.0, 30.0)
         let back_rid = "tray:back"
-        if is_hovered(sh, back_rid) {
+        let back_hov = is_hovered(sh, back_rid)
+        if back_hov {
             pm.fill_rounded_rect_native(back_row, 10.0, pal.glass_row_selected)
+            pm.stroke_rounded_rect_native(back_row, 10.0, 1.0, pal.primary.mul_alpha(0.32))
         }
         dms.ui.draw_icon(mut pm, .ChevronLeft, dms.ui.Rect.new(back_row.x + 6.0, back_row.center_y() - 7.0, 14.0, 14.0), pal.primary)
         pm.draw_text_ft("Back", dms.ui.Rect.new(back_row.x + 26.0, back_row.y, back_row.w - 32.0, back_row.h), 12.5, true, pal.primary, .Left)
@@ -2867,25 +2869,32 @@ pub fn render_tray_menu(
         let item = sh.tray_items[row_idx]
         if item.is_separator {
             if y + 9.0 > max_y { break }
-            pm.fill_rect_native(dms.ui.Rect.new(r.x + 12.0, y + 4.0, r.w - 24.0, 1.0), pal.outline_variant.mul_alpha(0.35))
+            pm.fill_rect_native(dms.ui.Rect.new(r.x + 14.0, y + 4.0, r.w - 28.0, 1.0), pal.outline_variant.mul_alpha(0.32))
             y += 9.0
             continue
         }
         if y + 32.0 > max_y { break }
         let row = dms.ui.Rect.new(r.x + 8.0, y, r.w - 16.0, 30.0)
         let rid = "tray:row:${row_idx}"
-        let hov = is_hovered(sh, rid) || (!hover_in_menu && p == sh.tray_selected)
+        let hov = is_hovered(sh, rid) || (sh.tray_kb_active && !hover_in_menu && p == sh.tray_selected)
         if hov && item.enabled {
             pm.fill_rounded_rect_native(row, 10.0, pal.glass_row_selected)
+            pm.stroke_rounded_rect_native(row, 10.0, 1.0, pal.primary.mul_alpha(0.28))
         }
-        let fg = if item.enabled { pal.on_surface } else { pal.on_surface_variant.mul_alpha(0.45) }
+        let fg = if !item.enabled {
+            pal.on_surface_variant.mul_alpha(0.42)
+        } else if hov {
+            pal.on_surface
+        } else {
+            pal.on_surface.mul_alpha(0.92)
+        }
         let text_x = row.x + 12.0
         if item.has_toggle {
             if item.is_radio {
                 let cx = row.x + 15.0
                 let cy = row.center_y()
                 let ring = if item.checked { pal.primary } else { pal.outline }
-                pm.stroke_circle(cx, cy, 5.5, 1.3, ring)
+                pm.stroke_circle(cx, cy, 5.5, 1.4, ring)
                 if item.checked {
                     pm.fill_circle_native(cx, cy, 3.0, pal.primary)
                 }
@@ -2896,9 +2905,9 @@ pub fn render_tray_menu(
         }
         let has_sub = item.has_children
         let label_w = std.f32.max(row.x + row.w - text_x - if has_sub { 24.0 } else { 10.0 }, 10.0)
-        pm.draw_text_ft(item.label, dms.ui.Rect.new(text_x, row.y, label_w, row.h), 12.5, false, fg, .Left)
+        pm.draw_text_ft(item.label, dms.ui.Rect.new(text_x, row.y, label_w, row.h), 12.5, hov && item.enabled, fg, .Left)
         if has_sub {
-            dms.ui.draw_icon(mut pm, .ChevronRight, dms.ui.Rect.new(row.x + row.w - 20.0, row.center_y() - 6.5, 13.0, 13.0), pal.on_surface_variant)
+            dms.ui.draw_icon(mut pm, .ChevronRight, dms.ui.Rect.new(row.x + row.w - 20.0, row.center_y() - 6.5, 13.0, 13.0), if hov { pal.primary } else { pal.on_surface_variant })
         }
         if item.enabled {
             hits.push(move rid, row)
@@ -3050,8 +3059,8 @@ pub fn render_preview_frame_cached(
         }
         .ControlCenter => .Some(dms.ui.Rect.new(w - 404.0, 56.0, 384.0, 412.0))
         .AudioPanel => .Some(dms.ui.Rect.new(w - 388.0, 56.0, 368.0, 336.0))
-        .NetworkPanel => .Some(dms.ui.Rect.new(w - 440.0, 56.0, 420.0, 520.0))
-        .BatteryPanel => .Some(dms.ui.Rect.new(w - 368.0, 56.0, 348.0, 324.0))
+        .NetworkPanel => .Some(dms.ui.Rect.new(w - 440.0, 56.0, 420.0, 556.0))
+        .BatteryPanel => .Some(dms.ui.Rect.new(w - 368.0, 56.0, 348.0, 340.0))
         .Notifications => .Some(dms.ui.Rect.new(w - 404.0, 56.0, 384.0, 420.0))
         .Calendar => .Some(dms.ui.Rect.new((w - 340.0) * 0.5, 56.0, 340.0, 368.0))
         .Clipboard => .Some(dms.ui.Rect.new((w - 560.0) * 0.5, 84.0, 560.0, 440.0))
