@@ -5,6 +5,8 @@
 #include <string.h>
 #include <stdio.h>
 #include <unistd.h>
+#include <fcntl.h>
+#include <errno.h>
 #include <math.h>
 #include <malloc.h>
 #include <setjmp.h>
@@ -2178,19 +2180,68 @@ int32_t dms_ui_draw_wallpaper_thumb(
     return 1;
 }
 
-/* Lightweight append-only performance & frame-timing logger to /tmp/dms-blood-perf.log (auto-capped at 256 KiB). */
+/* Lightweight append-only performance & frame-timing logger in user-private runtime/cache dir (auto-capped at 256 KiB). */
 void dms_ui_perf_log(const uint8_t *msg, size_t len) {
     if (!msg || len == 0) return;
-    const char *path = "/tmp/dms-blood-perf.log";
-    FILE *fp = fopen(path, "ab");
-    if (!fp) return;
-    long pos = ftell(fp);
-    if (pos > 262144L) {
-        fclose(fp);
-        fp = fopen(path, "wb");
-        if (!fp) return;
+
+    char dir[4096];
+    char path[4096];
+    const char *xdg_rt = getenv("XDG_RUNTIME_DIR");
+    const char *xdg_cache = getenv("XDG_CACHE_HOME");
+    const char *home = getenv("HOME");
+    int dn = 0;
+
+    if (xdg_rt && xdg_rt[0] == '/') {
+        dn = snprintf(dir, sizeof(dir), "%s/dms-blood", xdg_rt);
+    } else if (xdg_cache && xdg_cache[0] == '/') {
+        dn = snprintf(dir, sizeof(dir), "%s/dms-blood", xdg_cache);
+    } else if (home && home[0] == '/') {
+        char cache_dir[4096];
+        int cn = snprintf(cache_dir, sizeof(cache_dir), "%s/.cache", home);
+        if (cn <= 0 || (size_t)cn >= sizeof(cache_dir)) return;
+        (void)mkdir(cache_dir, 0700);
+        dn = snprintf(dir, sizeof(dir), "%s/.cache/dms-blood", home);
+    } else {
+        return;
     }
-    fwrite(msg, 1, len, fp);
-    fputc('\n', fp);
-    fclose(fp);
+    if (dn <= 0 || (size_t)dn >= sizeof(dir)) return;
+
+    if (mkdir(dir, 0700) != 0 && errno != EEXIST) return;
+    struct stat dst;
+    if (lstat(dir, &dst) != 0 || !S_ISDIR(dst.st_mode) || dst.st_uid != geteuid()) return;
+
+    int pn = snprintf(path, sizeof(path), "%s/perf.log", dir);
+    if (pn <= 0 || (size_t)pn >= sizeof(path)) return;
+
+    int fd = open(path, O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (fd < 0) return;
+
+    struct stat fst;
+    if (fstat(fd, &fst) != 0 || !S_ISREG(fst.st_mode) || fst.st_uid != geteuid()) {
+        close(fd);
+        return;
+    }
+    if (fchmod(fd, 0600) != 0) {
+        close(fd);
+        return;
+    }
+    if (fst.st_size > 262144) {
+        if (ftruncate(fd, 0) == 0) {
+            (void)lseek(fd, 0, SEEK_SET);
+        }
+    }
+
+    size_t off = 0;
+    while (off < len) {
+        ssize_t w = write(fd, msg + off, len - off);
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        off += (size_t)w;
+    }
+    const char nl = '\n';
+    ssize_t wnl = write(fd, &nl, 1);
+    (void)wnl;
+    close(fd);
 }

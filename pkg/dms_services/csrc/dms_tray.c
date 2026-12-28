@@ -47,6 +47,7 @@ typedef struct {
 typedef struct {
     int active;
     char bus_name[192];
+    char unique_owner[192];
     char obj_path[192];
     char menu_path[192];
     char id[128];
@@ -399,7 +400,31 @@ static void on_sni_props_ready(GObject *src, GAsyncResult *res, gpointer user_da
     free(qt);
 }
 
-static int register_sni_item(const char *bus_name, const char *obj_path) {
+static void on_sni_owner_ready(GObject *src, GAsyncResult *res, gpointer user_data) {
+    char *bus_name = (char *)user_data;
+    GError *err = NULL;
+    GVariant *ret = g_dbus_connection_call_finish(G_DBUS_CONNECTION(src), res, &err);
+    if (err) {
+        g_error_free(err);
+    } else if (ret) {
+        const gchar *owner = NULL;
+        g_variant_get(ret, "(&s)", &owner);
+        if (owner && owner[0] && bus_name) {
+            pthread_mutex_lock(&g_tray.mu);
+            for (int i = 0; i < MAX_TRAY_ITEMS; i++) {
+                if (g_tray.items[i].active && strcmp(g_tray.items[i].bus_name, bus_name) == 0
+                    && g_tray.items[i].unique_owner[0] == '\0') {
+                    copy_str(g_tray.items[i].unique_owner, sizeof(g_tray.items[i].unique_owner), owner);
+                }
+            }
+            pthread_mutex_unlock(&g_tray.mu);
+        }
+        g_variant_unref(ret);
+    }
+    free(bus_name);
+}
+
+static int register_sni_item(const char *bus_name, const char *obj_path, const char *unique_owner) {
     if (!bus_name || !bus_name[0]) return 0;
     if (!obj_path || !obj_path[0]) obj_path = "/StatusNotifierItem";
 
@@ -420,10 +445,36 @@ static int register_sni_item(const char *bus_name, const char *obj_path) {
     }
     g_tray.items[idx].active = 1;
     copy_str(g_tray.items[idx].bus_name, sizeof(g_tray.items[idx].bus_name), bus_name);
+    if (unique_owner && unique_owner[0]) {
+        copy_str(g_tray.items[idx].unique_owner, sizeof(g_tray.items[idx].unique_owner), unique_owner);
+    } else if (bus_name[0] == ':') {
+        copy_str(g_tray.items[idx].unique_owner, sizeof(g_tray.items[idx].unique_owner), bus_name);
+    }
+    int need_owner_lookup = (g_tray.items[idx].unique_owner[0] == '\0' && bus_name[0] != ':');
     copy_str(g_tray.items[idx].obj_path, sizeof(g_tray.items[idx].obj_path), obj_path);
     if (!g_tray.items[idx].title[0]) copy_str(g_tray.items[idx].title, sizeof(g_tray.items[idx].title), bus_name);
-    GDBusConnection *conn = g_tray.conn;
+    GDBusConnection *conn = g_tray.conn ? G_DBUS_CONNECTION(g_object_ref(g_tray.conn)) : NULL;
     pthread_mutex_unlock(&g_tray.mu);
+
+    if (conn && need_owner_lookup) {
+        char *bcopy = strdup(bus_name);
+        if (bcopy) {
+            g_dbus_connection_call(
+                conn,
+                "org.freedesktop.DBus",
+                "/org/freedesktop/DBus",
+                "org.freedesktop.DBus",
+                "GetNameOwner",
+                g_variant_new("(s)", bus_name),
+                G_VARIANT_TYPE("(s)"),
+                G_DBUS_CALL_FLAGS_NONE,
+                1000,
+                NULL,
+                on_sni_owner_ready,
+                bcopy
+            );
+        }
+    }
 
     if (conn) {
         SniQueryTarget *qt = (SniQueryTarget *)calloc(1, sizeof(SniQueryTarget));
@@ -445,6 +496,7 @@ static int register_sni_item(const char *bus_name, const char *obj_path) {
                 qt
             );
         }
+        g_object_unref(conn);
     }
     return 1;
 }
@@ -465,9 +517,9 @@ static void handle_watcher_call(
         g_variant_get(params, "(&s)", &svc);
         int ok = 0;
         if (svc && svc[0] == '/') {
-            ok = register_sni_item(sender, svc);
+            ok = register_sni_item(sender, svc, sender);
         } else if (svc && svc[0]) {
-            ok = register_sni_item(svc, "/StatusNotifierItem");
+            ok = register_sni_item(svc, "/StatusNotifierItem", sender);
         }
         if (ok) {
             g_dbus_connection_emit_signal(
@@ -545,7 +597,11 @@ static void on_name_owner_changed(
         int removed = 0;
         pthread_mutex_lock(&g_tray.mu);
         for (int i = 0; i < MAX_TRAY_ITEMS; i++) {
-            if (g_tray.items[i].active && (strcmp(g_tray.items[i].bus_name, name) == 0 || (old_owner && old_owner[0] && strcmp(g_tray.items[i].bus_name, old_owner) == 0))) {
+            if (g_tray.items[i].active && (
+                    strcmp(g_tray.items[i].bus_name, name) == 0
+                    || (g_tray.items[i].unique_owner[0] && strcmp(g_tray.items[i].unique_owner, name) == 0)
+                    || (old_owner && old_owner[0] && (strcmp(g_tray.items[i].bus_name, old_owner) == 0
+                        || (g_tray.items[i].unique_owner[0] && strcmp(g_tray.items[i].unique_owner, old_owner) == 0))))) {
                 memset(&g_tray.items[i], 0, sizeof(g_tray.items[i]));
                 g_tray.seq++;
                 removed = 1;
@@ -554,7 +610,7 @@ static void on_name_owner_changed(
         pthread_mutex_unlock(&g_tray.mu);
         if (removed) tray_signal_ui();
     } else if (strncmp(name, "org.kde.StatusNotifierItem-", 27) == 0 && new_owner && new_owner[0]) {
-        register_sni_item(name, "/StatusNotifierItem");
+        register_sni_item(name, "/StatusNotifierItem", new_owner);
     }
 }
 
@@ -576,18 +632,29 @@ static void on_sni_item_signal(
         && strcmp(sig, "NewToolTip") != 0) {
         return;
     }
-    char found_bus[192] = {0}, found_path[192] = {0};
+    char found_bus[192] = {0}, found_path[192] = {0}, found_owner[192] = {0};
     pthread_mutex_lock(&g_tray.mu);
     for (int i = 0; i < MAX_TRAY_ITEMS; i++) {
-        if (g_tray.items[i].active && (strcmp(g_tray.items[i].bus_name, sender) == 0 || (obj_path && strcmp(g_tray.items[i].obj_path, obj_path) == 0))) {
-            copy_str(found_bus, sizeof(found_bus), g_tray.items[i].bus_name);
-            copy_str(found_path, sizeof(found_path), g_tray.items[i].obj_path);
-            break;
+        if (!g_tray.items[i].active) continue;
+        int owner_match = (strcmp(g_tray.items[i].bus_name, sender) == 0)
+            || (g_tray.items[i].unique_owner[0] && strcmp(g_tray.items[i].unique_owner, sender) == 0);
+        if (!owner_match) continue;
+        if (obj_path && obj_path[0] && strcmp(g_tray.items[i].obj_path, obj_path) != 0) {
+            if (!found_bus[0]) {
+                copy_str(found_bus, sizeof(found_bus), g_tray.items[i].bus_name);
+                copy_str(found_path, sizeof(found_path), g_tray.items[i].obj_path);
+                copy_str(found_owner, sizeof(found_owner), sender);
+            }
+            continue;
         }
+        copy_str(found_bus, sizeof(found_bus), g_tray.items[i].bus_name);
+        copy_str(found_path, sizeof(found_path), g_tray.items[i].obj_path);
+        copy_str(found_owner, sizeof(found_owner), sender);
+        break;
     }
     pthread_mutex_unlock(&g_tray.mu);
     if (found_bus[0]) {
-        register_sni_item(found_bus, found_path);
+        register_sni_item(found_bus, found_path, found_owner);
     }
 }
 
@@ -602,7 +669,7 @@ static void on_list_names_ready(GObject *src, GAsyncResult *res, gpointer user_d
     const gchar *name = NULL;
     while (iter && g_variant_iter_loop(iter, "&s", &name)) {
         if (name && strncmp(name, "org.kde.StatusNotifierItem-", 27) == 0) {
-            register_sni_item(name, "/StatusNotifierItem");
+            register_sni_item(name, "/StatusNotifierItem", NULL);
         }
     }
     if (iter) g_variant_iter_free(iter);
@@ -688,6 +755,12 @@ static void *tray_thread_main(void *arg) {
     if (conn && !already_stopped) {
         g_main_loop_run(loop);
     }
+    pthread_mutex_lock(&g_tray.mu);
+    g_tray.ctx = NULL;
+    g_tray.loop = NULL;
+    g_tray.conn = NULL;
+    pthread_mutex_unlock(&g_tray.mu);
+
     if (conn) {
         if (sni_sub) g_dbus_connection_signal_unsubscribe(conn, sni_sub);
         if (sub_id) g_dbus_connection_signal_unsubscribe(conn, sub_id);
@@ -699,12 +772,6 @@ static void *tray_thread_main(void *arg) {
     g_main_loop_unref(loop);
     g_main_context_pop_thread_default(ctx);
     g_main_context_unref(ctx);
-
-    pthread_mutex_lock(&g_tray.mu);
-    g_tray.ctx = NULL;
-    g_tray.loop = NULL;
-    g_tray.conn = NULL;
-    pthread_mutex_unlock(&g_tray.mu);
     return NULL;
 }
 
@@ -733,7 +800,6 @@ static gboolean tray_activate_on_loop(gpointer data) {
             NULL
         );
     }
-    free(a);
     return G_SOURCE_REMOVE;
 }
 
@@ -822,7 +888,7 @@ int32_t dms_tray_read_item(int32_t index, int32_t field, uint8_t *out, size_t ou
 void dms_tray_activate(int32_t index, int32_t x, int32_t y) {
     if (index < 0) return;
     pthread_mutex_lock(&g_tray.mu);
-    GMainContext *ctx = g_tray.ctx;
+    GMainContext *ctx = g_tray.ctx ? g_main_context_ref(g_tray.ctx) : NULL;
     TrayActivateArg *a = NULL;
     int cur = 0;
     for (int i = 0; i < MAX_TRAY_ITEMS; i++) {
@@ -841,10 +907,11 @@ void dms_tray_activate(int32_t index, int32_t x, int32_t y) {
     }
     pthread_mutex_unlock(&g_tray.mu);
     if (ctx && a) {
-        g_main_context_invoke(ctx, tray_activate_on_loop, a);
+        g_main_context_invoke_full(ctx, G_PRIORITY_DEFAULT, tray_activate_on_loop, a, free);
     } else if (a) {
         free(a);
     }
+    if (ctx) g_main_context_unref(ctx);
 }
 
 static gboolean tray_quit_on_loop(gpointer data) {
@@ -859,7 +926,7 @@ void dms_tray_stop(void) {
         pthread_mutex_unlock(&g_tray.mu);
         return;
     }
-    GMainContext *ctx = g_tray.ctx;
+    GMainContext *ctx = g_tray.ctx ? g_main_context_ref(g_tray.ctx) : NULL;
     g_tray.stop_requested = 1;
     g_tray.started = 0;
     g_tray.pending_menu_valid = 0;
@@ -867,6 +934,7 @@ void dms_tray_stop(void) {
     pthread_mutex_unlock(&g_tray.mu);
     if (ctx) {
         g_main_context_invoke(ctx, tray_quit_on_loop, NULL);
+        g_main_context_unref(ctx);
     }
     pthread_join(g_tray.thread, NULL);
     pthread_mutex_lock(&g_tray.mu);
@@ -1370,14 +1438,13 @@ static gboolean tray_menu_click_on_loop(gpointer data) {
             NULL, G_DBUS_CALL_FLAGS_NONE, 1500, NULL, NULL, NULL
         );
     }
-    free(a);
     return G_SOURCE_REMOVE;
 }
 
 void dms_tray_menu_click(int32_t app_index, int32_t item_id) {
     if (app_index < 0) return;
     pthread_mutex_lock(&g_tray.mu);
-    GMainContext *ctx = g_tray.ctx;
+    GMainContext *ctx = g_tray.ctx ? g_main_context_ref(g_tray.ctx) : NULL;
     TrayMenuClickArg *a = NULL;
     int cur = 0;
     for (int i = 0; i < MAX_TRAY_ITEMS; i++) {
@@ -1397,14 +1464,16 @@ void dms_tray_menu_click(int32_t app_index, int32_t item_id) {
     }
     pthread_mutex_unlock(&g_tray.mu);
     if (ctx && a) {
-        g_main_context_invoke(ctx, tray_menu_click_on_loop, a);
+        g_main_context_invoke_full(ctx, G_PRIORITY_DEFAULT, tray_menu_click_on_loop, a, free);
     } else if (a) {
         free(a);
     }
+    if (ctx) g_main_context_unref(ctx);
 }
 
 /* Native zero-subprocess, non-blocking backlight control via systemd-logind D-Bus! */
 static GDBusConnection *g_sys_bus = NULL;
+static int g_brightness_dbus_failed = 0;
 static pthread_mutex_t g_sys_bus_mu = PTHREAD_MUTEX_INITIALIZER;
 
 typedef struct {
@@ -1412,17 +1481,50 @@ typedef struct {
     uint32_t raw_val;
 } BrightnessReq;
 
+static void on_set_brightness_done(GObject *src, GAsyncResult *res, gpointer user_data) {
+    (void)user_data;
+    GError *err = NULL;
+    GVariant *ret = g_dbus_connection_call_finish(G_DBUS_CONNECTION(src), res, &err);
+    if (err) {
+        pthread_mutex_lock(&g_sys_bus_mu);
+        g_brightness_dbus_failed = 1;
+        pthread_mutex_unlock(&g_sys_bus_mu);
+        g_error_free(err);
+    } else if (ret) {
+        g_variant_unref(ret);
+    }
+}
+
 static gboolean set_brightness_on_loop(gpointer data) {
     BrightnessReq *br = (BrightnessReq *)data;
     if (!br) return G_SOURCE_REMOVE;
     pthread_mutex_lock(&g_sys_bus_mu);
-    if (!g_sys_bus) {
-        GError *berr = NULL;
-        g_sys_bus = g_bus_get_sync(G_BUS_TYPE_SYSTEM, NULL, &berr);
-        if (berr) g_error_free(berr);
-    }
     GDBusConnection *bus = g_sys_bus ? G_DBUS_CONNECTION(g_object_ref(g_sys_bus)) : NULL;
+    int need_connect = (!bus && !g_brightness_dbus_failed);
     pthread_mutex_unlock(&g_sys_bus_mu);
+
+    /* Never hold g_sys_bus_mu across synchronous D-Bus connect: UI callers read the failure flag under it. */
+    if (need_connect) {
+        GError *berr = NULL;
+        GDBusConnection *newbus = g_bus_get_sync(G_BUS_TYPE_SYSTEM, NULL, &berr);
+        if (berr) g_error_free(berr);
+        if (newbus) {
+            pthread_mutex_lock(&g_sys_bus_mu);
+            if (!g_sys_bus) {
+                g_sys_bus = newbus;
+                bus = G_DBUS_CONNECTION(g_object_ref(g_sys_bus));
+            } else {
+                bus = G_DBUS_CONNECTION(g_object_ref(g_sys_bus));
+                g_object_unref(newbus);
+            }
+            pthread_mutex_unlock(&g_sys_bus_mu);
+        } else {
+            pthread_mutex_lock(&g_sys_bus_mu);
+            g_brightness_dbus_failed = 1;
+            pthread_mutex_unlock(&g_sys_bus_mu);
+        }
+    }
+
     if (bus) {
         g_dbus_connection_call(
             bus,
@@ -1435,30 +1537,38 @@ static gboolean set_brightness_on_loop(gpointer data) {
             G_DBUS_CALL_FLAGS_NONE,
             500,
             NULL,
-            NULL,
+            on_set_brightness_done,
             NULL
         );
         g_object_unref(bus);
     }
-    free(br);
     return G_SOURCE_REMOVE;
 }
 
 int32_t dms_sys_set_brightness(const uint8_t *dev_bytes, size_t dev_len, uint32_t raw_val) {
     if (!dev_bytes || dev_len == 0 || dev_len >= 128) return 0;
+
+    pthread_mutex_lock(&g_sys_bus_mu);
+    int failed = g_brightness_dbus_failed;
+    pthread_mutex_unlock(&g_sys_bus_mu);
+    if (failed) return 0;
+
+    pthread_mutex_lock(&g_tray.mu);
+    GMainContext *ctx = g_tray.ctx ? g_main_context_ref(g_tray.ctx) : NULL;
+    pthread_mutex_unlock(&g_tray.mu);
+    /* No tray loop to dispatch the async logind reply: let the Blood layer use its sysfs/brightnessctl fallback. */
+    if (!ctx) return 0;
+
     BrightnessReq *br = (BrightnessReq *)calloc(1, sizeof(BrightnessReq));
-    if (!br) return 0;
+    if (!br) {
+        g_main_context_unref(ctx);
+        return 0;
+    }
     memcpy(br->dev, dev_bytes, dev_len);
     br->dev[dev_len] = '\0';
     br->raw_val = raw_val;
 
-    pthread_mutex_lock(&g_tray.mu);
-    GMainContext *ctx = g_tray.ctx;
-    pthread_mutex_unlock(&g_tray.mu);
-    if (ctx) {
-        g_main_context_invoke(ctx, set_brightness_on_loop, br);
-        return 1;
-    }
-    set_brightness_on_loop(br);
+    g_main_context_invoke_full(ctx, G_PRIORITY_DEFAULT, set_brightness_on_loop, br, free);
+    g_main_context_unref(ctx);
     return 1;
 }

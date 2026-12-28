@@ -175,14 +175,18 @@ static void on_session_completed(PolkitAgentSession *session, gboolean gained_au
         if (g_pk.error_msg[0] == '\0') {
             pk_copy_str(g_pk.error_msg, sizeof(g_pk.error_msg), "Authentication failed. Please try again.");
         }
-        g_pk.state = 1;
+        /* Keep state=2 until the restarted session emits `request` so rapid retries never hit a dead session. */
         g_pk.seq++;
         uint32_t cur_tx = g_pk.tx_id;
-        GMainContext *ctx = g_pk.ctx;
+        GMainContext *ctx = g_pk.ctx ? g_main_context_ref(g_pk.ctx) : NULL;
         pthread_mutex_unlock(&g_pk.mu);
-        /* Defer session unref/restart to next GLib idle tick so we never unref inside `completed` emission! */
+        /* Attach a real idle GSource so session teardown/restart is truly deferred outside `completed` emission! */
         if (ctx) {
-            g_main_context_invoke(ctx, pk_restart_session_idle, (gpointer)(uintptr_t)cur_tx);
+            GSource *src = g_idle_source_new();
+            g_source_set_callback(src, pk_restart_session_idle, (gpointer)(uintptr_t)cur_tx, NULL);
+            g_source_attach(src, ctx);
+            g_source_unref(src);
+            g_main_context_unref(ctx);
         }
         pk_signal_ui();
         return;
@@ -241,8 +245,12 @@ static gboolean pk_cancel_on_loop(gpointer data) {
 static void on_polkit_cancelled(GCancellable *cancellable, gpointer user_data) {
     (void)cancellable;
     uint32_t tx = (uint32_t)(uintptr_t)user_data;
-    if (g_pk.ctx) {
-        g_main_context_invoke(g_pk.ctx, pk_cancel_on_loop, (gpointer)(uintptr_t)tx);
+    pthread_mutex_lock(&g_pk.mu);
+    GMainContext *ctx = g_pk.ctx ? g_main_context_ref(g_pk.ctx) : NULL;
+    pthread_mutex_unlock(&g_pk.mu);
+    if (ctx) {
+        g_main_context_invoke(ctx, pk_cancel_on_loop, (gpointer)(uintptr_t)tx);
+        g_main_context_unref(ctx);
     }
 }
 
@@ -388,16 +396,16 @@ static void *pk_thread_main(void *arg) {
         polkit_agent_listener_unregister(reg);
     }
     pk_cleanup_tx();
-    g_object_unref(listener);
-    g_main_loop_unref(loop);
-    g_main_context_pop_thread_default(ctx);
-    g_main_context_unref(ctx);
-
     pthread_mutex_lock(&g_pk.mu);
     g_pk.ctx = NULL;
     g_pk.loop = NULL;
     g_pk.reg_handle = NULL;
     pthread_mutex_unlock(&g_pk.mu);
+
+    g_object_unref(listener);
+    g_main_loop_unref(loop);
+    g_main_context_pop_thread_default(ctx);
+    g_main_context_unref(ctx);
     return NULL;
 }
 
@@ -422,8 +430,19 @@ static gboolean pk_submit_on_loop(gpointer data) {
     pthread_mutex_lock(&g_pk.mu);
     uint32_t cur_tx = g_pk.tx_id;
     pthread_mutex_unlock(&g_pk.mu);
-    if (g_pk.session && a && a->pw && (a->tx_id == 0 || a->tx_id == cur_tx)) {
-        polkit_agent_session_response(g_pk.session, a->pw);
+    if (a && a->pw && (a->tx_id == 0 || a->tx_id == cur_tx)) {
+        if (g_pk.session) {
+            polkit_agent_session_response(g_pk.session, a->pw);
+        } else {
+            pthread_mutex_lock(&g_pk.mu);
+            if (g_pk.tx_id == cur_tx && g_pk.state == 2) {
+                g_pk.state = 1;
+                pk_copy_str(g_pk.error_msg, sizeof(g_pk.error_msg), "Authentication session busy. Please try again.");
+                g_pk.seq++;
+            }
+            pthread_mutex_unlock(&g_pk.mu);
+            pk_signal_ui();
+        }
     }
     return G_SOURCE_REMOVE;
 }
@@ -527,9 +546,10 @@ int32_t dms_polkit_submit_password(const uint8_t *pw, size_t pw_len) {
     a->len = pw_len;
 
     pthread_mutex_lock(&g_pk.mu);
-    GMainContext *ctx = g_pk.ctx;
+    GMainContext *ctx = g_pk.ctx ? g_main_context_ref(g_pk.ctx) : NULL;
     if (!ctx || g_pk.state != 1) {
         pthread_mutex_unlock(&g_pk.mu);
+        if (ctx) g_main_context_unref(ctx);
         pk_submit_free(a);
         return 0;
     }
@@ -541,20 +561,24 @@ int32_t dms_polkit_submit_password(const uint8_t *pw, size_t pw_len) {
 
     /* GDestroyNotify ensures password is ALWAYS explicit_bzero'd + freed even if loop exits early! */
     g_main_context_invoke_full(ctx, G_PRIORITY_DEFAULT, pk_submit_on_loop, a, pk_submit_free);
+    g_main_context_unref(ctx);
     return 1;
 }
 
 void dms_polkit_cancel(void) {
     pthread_mutex_lock(&g_pk.mu);
-    GMainContext *ctx = g_pk.ctx;
+    GMainContext *ctx = g_pk.ctx ? g_main_context_ref(g_pk.ctx) : NULL;
     uint32_t cancel_tx = g_pk.tx_id;
     if (g_pk.state == 1 || g_pk.state == 2) {
         g_pk.state = 4;
         g_pk.seq++;
     }
     pthread_mutex_unlock(&g_pk.mu);
-    if (ctx && cancel_tx != 0) {
-        g_main_context_invoke(ctx, pk_cancel_on_loop, (gpointer)(uintptr_t)cancel_tx);
+    if (ctx) {
+        if (cancel_tx != 0) {
+            g_main_context_invoke(ctx, pk_cancel_on_loop, (gpointer)(uintptr_t)cancel_tx);
+        }
+        g_main_context_unref(ctx);
     }
 }
 
@@ -578,13 +602,14 @@ void dms_polkit_stop(void) {
         pthread_mutex_unlock(&g_pk.mu);
         return;
     }
-    GMainContext *ctx = g_pk.ctx;
+    GMainContext *ctx = g_pk.ctx ? g_main_context_ref(g_pk.ctx) : NULL;
     g_pk.stop_requested = 1;
     g_pk.started = 0;
     pthread_mutex_unlock(&g_pk.mu);
 
     if (ctx) {
         g_main_context_invoke(ctx, pk_quit_on_loop, NULL);
+        g_main_context_unref(ctx);
     }
     pthread_join(g_pk.thread, NULL);
 

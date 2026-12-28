@@ -238,6 +238,57 @@ int32_t dms_sys_ensure_private_dir(const uint8_t *path_bytes, size_t path_len) {
     return 1;
 }
 
+/* Atomically write a private file (mode 0600, O_NOFOLLOW) inside a 0700 parent directory. */
+int32_t dms_sys_write_private_file(const uint8_t *path_bytes, size_t path_len,
+                                   const uint8_t *data_bytes, size_t data_len) {
+    if (!path_bytes || path_len == 0 || path_len >= 4000) return 0;
+    if (data_len > 0 && !data_bytes) return 0;
+    char path[4096];
+    memcpy(path, path_bytes, path_len);
+    path[path_len] = '\0';
+
+    char *slash = strrchr(path, '/');
+    if (slash && slash > path) {
+        if (!dms_sys_ensure_private_dir((const uint8_t *)path, (size_t)(slash - path))) {
+            return 0;
+        }
+    }
+
+    char tmp[4096];
+    int tn = snprintf(tmp, sizeof(tmp), "%s.tmp.%d", path, (int)getpid());
+    if (tn <= 0 || (size_t)tn >= sizeof(tmp)) return 0;
+
+    unlink(tmp);
+    int fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (fd < 0) return 0;
+
+    size_t off = 0;
+    while (off < data_len) {
+        ssize_t w = write(fd, data_bytes + off, data_len - off);
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            close(fd);
+            unlink(tmp);
+            return 0;
+        }
+        off += (size_t)w;
+    }
+    if (fchmod(fd, 0600) != 0) {
+        close(fd);
+        unlink(tmp);
+        return 0;
+    }
+    if (close(fd) != 0) {
+        unlink(tmp);
+        return 0;
+    }
+    if (rename(tmp, path) != 0) {
+        unlink(tmp);
+        return 0;
+    }
+    return 1;
+}
+
 /* Poll a single raw fd for readability (mode=0) or writability (mode=1) with timeout_ms.
  * Returns 1 if ready, 0 on timeout, -1 on error/HUP. */
 int32_t dms_sys_poll_fd(int32_t fd, int32_t timeout_ms, int32_t for_write) {
@@ -1177,13 +1228,16 @@ int32_t dms_sys_copy_image_file(const uint8_t *path_bytes, size_t path_len) {
         pid_t pid2 = fork();
         if (pid2 == 0) {
             dup2(infd, STDIN_FILENO);
-            close(infd);
+            if (infd != STDIN_FILENO) close(infd);
             int dn = open("/dev/null", O_WRONLY);
             if (dn >= 0) {
                 dup2(dn, STDOUT_FILENO);
                 dup2(dn, STDERR_FILENO);
-                close(dn);
+                if (dn > STDERR_FILENO) close(dn);
             }
+            long max_fd = sysconf(_SC_OPEN_MAX);
+            if (max_fd < 0 || max_fd > 4096) max_fd = 4096;
+            for (int fd = 3; fd < (int)max_fd; fd++) close(fd);
             char *const argv[] = { "wl-copy", "--type", "image/png", NULL };
             execvp("wl-copy", argv);
             _exit(127);
@@ -1258,11 +1312,8 @@ static void *probe_worker_main(void *arg) {
             } else {
                 g_probe.out_nm_wifi[0] = '\0';
             }
-        } else {
-            g_probe.out_nm_wifi[0] = '\0';
+            g_probe.out_wifi_scanned = 1;
         }
-        g_probe.out_wifi_scanned = want_scan ? 1 : 0;
-        g_probe.done = 1;
         if (g_probe.pending_rerun) {
             g_probe.want_wifi_scan = g_probe.pending_wifi_scan;
             g_probe.want_clipboard = g_probe.pending_clipboard;
@@ -1271,11 +1322,14 @@ static void *probe_worker_main(void *arg) {
             g_probe.pending_clipboard = 0;
             rerun = 1;
         } else {
+            g_probe.done = 1;
             g_probe.running = 0;
         }
         pthread_mutex_unlock(&g_probe.mu);
-        probe_signal_ui();
-        if (!rerun) break;
+        if (!rerun) {
+            probe_signal_ui();
+            break;
+        }
     }
     return NULL;
 }
@@ -1314,6 +1368,7 @@ int32_t dms_sys_probe_start(int32_t want_wifi_scan, int32_t want_clipboard) {
     g_probe.want_wifi_scan = want_wifi_scan ? 1 : 0;
     g_probe.want_clipboard = want_clipboard ? 1 : 0;
     g_probe.done = 0;
+    g_probe.out_nm_wifi[0] = '\0';
     g_probe.out_wifi_scanned = 0;
     g_probe.running = 1;
     pthread_mutex_unlock(&g_probe.mu);

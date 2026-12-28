@@ -319,24 +319,48 @@ pub fn clipboard_history_path() -> str needs { std.sys.Env } {
 }
 
 /// Persist clipboard history (text & screenshot paths + timestamps) to disk for 24-hour retention!
-pub fn ClipboardHistory.save_to_disk(hist: ClipboardHistory) -> bool needs { std.sys.Fs, std.sys.Env } {
+pub fn ClipboardHistory.save_to_disk(hist: ClipboardHistory) -> bool needs { std.sys.Fs, std.sys.Env, SysNative } {
     let path = clipboard_history_path()
     let dir = std.path.parent(path) ?? ""
-    if !dir.is_empty() {
-        if (try std.sys.Fs.make_dir_all(dir)).is_err() {
-            return false
-        }
-    }
     let rows: Vec<PersistedClipItem> = Vec.with_capacity<PersistedClipItem>(hist.items.len())
     for item in hist.items {
         rows.push(PersistedClipItem { t: item.timestamp_sec, s: item.text.clone() })
     }
     let encoded = std.json.encode(rows)
-    let tmp = "${path}.tmp"
-    if (try std.sys.write_text(tmp, encoded)).is_err() {
+    if SysNative.write_private_file(path, encoded) == 0 {
         return false
     }
-    (try std.sys.Fs.rename(tmp, path)).is_ok()
+    // Remove orphaned cached clipboard PNGs that are no longer referenced in history.
+    if !dir.is_empty() {
+        if (try std.sys.Fs.list(dir)).ok() is .Some(entries) {
+            for entry in entries {
+                if entry.name.starts_with("clip_") && entry.name.ends_with(".png") {
+                    let full = std.path.join(dir, entry.name)
+                    let tag = "[IMG]${full}"
+                    let name_suffix = "/${entry.name}"
+                    let kept = for item in hist.items {
+                        if item.text == tag {
+                            break true
+                        }
+                        // Also match basename in case XDG_CACHE_HOME changed separator spelling (e.g. trailing '/').
+                        if item.text.starts_with("[IMG]") && item.text.ends_with(name_suffix) {
+                            break true
+                        }
+                    } else {
+                        false
+                    }
+                    if !kept {
+                        try {
+                            std.sys.Fs.remove(full)?
+                        } catch {
+                            std.sys.IoError { .. } => continue
+                        }
+                    }
+                }
+            }
+        }
+    }
+    true
 }
 
 /// Load persisted clipboard history from disk, automatically discarding items older than 24 hours.

@@ -728,6 +728,8 @@ int32_t dms_wl_open_layer_on_output(
 
     s->layer_surf = zwlr_layer_shell_v1_get_layer_surface(g_wl.layer_shell, s->wl_surf, target_out, layer, nbuf);
     if (!s->layer_surf) {
+        if (s->frac_scale) wp_fractional_scale_v1_destroy(s->frac_scale);
+        if (s->viewport) wp_viewport_destroy(s->viewport);
         wl_surface_destroy(s->wl_surf);
         memset(s, 0, sizeof(*s));
         return -1;
@@ -881,6 +883,8 @@ static int create_lock_surface_for_output(int out_idx) {
     attach_slot_scaling(s, slot);
     s->lock_surf = ext_session_lock_v1_get_lock_surface(g_wl.session_lock, s->wl_surf, out->output);
     if (!s->lock_surf) {
+        if (s->frac_scale) wp_fractional_scale_v1_destroy(s->frac_scale);
+        if (s->viewport) wp_viewport_destroy(s->viewport);
         wl_surface_destroy(s->wl_surf);
         memset(s, 0, sizeof(*s));
         return -1;
@@ -1348,6 +1352,31 @@ int32_t dms_wl_send_ctrl_v(void) {
     }
     if (!km) return 0;
 
+    uint32_t ctrl_mask = 4u;
+    xkb_mod_index_t ctrl_idx = xkb_keymap_mod_get_index(km, XKB_MOD_NAME_CTRL);
+    if (ctrl_idx != XKB_MOD_INVALID && ctrl_idx < 32u) {
+        ctrl_mask = (1u << ctrl_idx);
+    }
+
+    uint32_t evdev_v = 47u; /* Fallback: QWERTY KEY_V */
+    xkb_keycode_t min_kc = xkb_keymap_min_keycode(km);
+    xkb_keycode_t max_kc = xkb_keymap_max_keycode(km);
+    int found_v = 0;
+    for (xkb_keycode_t kc = min_kc; kc <= max_kc && !found_v; kc++) {
+        xkb_layout_index_t nlayouts = xkb_keymap_num_layouts_for_key(km, kc);
+        for (xkb_layout_index_t l = 0; l < nlayouts && !found_v; l++) {
+            const xkb_keysym_t *syms = NULL;
+            int nsyms = xkb_keymap_key_get_syms_by_level(km, kc, l, 0, &syms);
+            for (int si = 0; si < nsyms; si++) {
+                if (syms[si] == XKB_KEY_v && kc >= 8u) {
+                    evdev_v = (uint32_t)(kc - 8u);
+                    found_v = 1;
+                    break;
+                }
+            }
+        }
+    }
+
     char *km_str = xkb_keymap_get_as_string(km, XKB_KEYMAP_FORMAT_TEXT_V1);
     if (owned_km) xkb_keymap_unref(owned_km);
     if (!km_str || km_str[0] == '\0') {
@@ -1391,10 +1420,9 @@ int32_t dms_wl_send_ctrl_v(void) {
     struct timespec ts_now;
     clock_gettime(CLOCK_MONOTONIC, &ts_now);
     uint32_t ts = (uint32_t)((uint64_t)ts_now.tv_sec * 1000u + (uint64_t)ts_now.tv_nsec / 1000000u);
-    /* Mod mask bit 2 (value 4) = Control in standard XKB, evdev key 47 = KEY_V */
-    zwp_virtual_keyboard_v1_modifiers(vk, 4u, 0u, 0u, 0u);
-    zwp_virtual_keyboard_v1_key(vk, ts, 47u, WL_KEYBOARD_KEY_STATE_PRESSED);
-    zwp_virtual_keyboard_v1_key(vk, ts + 10u, 47u, WL_KEYBOARD_KEY_STATE_RELEASED);
+    zwp_virtual_keyboard_v1_modifiers(vk, ctrl_mask, 0u, 0u, 0u);
+    zwp_virtual_keyboard_v1_key(vk, ts, evdev_v, WL_KEYBOARD_KEY_STATE_PRESSED);
+    zwp_virtual_keyboard_v1_key(vk, ts + 10u, evdev_v, WL_KEYBOARD_KEY_STATE_RELEASED);
     zwp_virtual_keyboard_v1_modifiers(vk, 0u, 0u, 0u, 0u);
     wl_display_flush(g_wl.display);
     zwp_virtual_keyboard_v1_destroy(vk);
