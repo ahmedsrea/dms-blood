@@ -506,32 +506,62 @@ void dms_ui_blit_scale_alpha(
 
     for (uint32_t y = 0; y < ph; y++) {
         uint32_t *drow = dst + (size_t)y * pw;
-        int32_t sy = (int32_t)floorf(((float)y + 0.5f - dy_phys - cy) * inv_s + cy);
-        if (sy < 0 || sy > max_sy) {
+        float sy_f = ((float)y + 0.5f - dy_phys - cy) * inv_s + cy - 0.5f;
+        int32_t sy0 = (int32_t)floorf(sy_f);
+        if (sy0 < -1 || sy0 > max_sy) {
             memset(drow, 0, (size_t)pw * sizeof(uint32_t));
             continue;
         }
+        int32_t sy1 = sy0 + 1;
+        uint32_t wy = (uint32_t)lroundf((sy_f - (float)sy0) * 256.0f);
+        if (wy > 256u) wy = 256u;
+        uint32_t iwy = 256u - wy;
+        if (sy0 < 0) sy0 = 0;
+        if (sy1 > max_sy) sy1 = max_sy;
+
         if (x_first > 0) memset(drow, 0, (size_t)x_first * sizeof(uint32_t));
         if (x_last < pw) memset(drow + x_last, 0, (size_t)(pw - x_last) * sizeof(uint32_t));
-        const uint32_t *srow = src + (size_t)sy * pw;
-        int32_t sx_fp = sx_active_start;
-        if (a_scale >= 256u) {
-            for (uint32_t x = x_first; x < x_last; x++, sx_fp += step_fp) {
-                drow[x] = srow[sx_fp >> 16];
+
+        const uint32_t *srow0 = src + (size_t)sy0 * pw;
+        const uint32_t *srow1 = src + (size_t)sy1 * pw;
+        int32_t sx_fp = sx_active_start - 32768;
+        for (uint32_t x = x_first; x < x_last; x++, sx_fp += step_fp) {
+            int32_t sx0 = sx_fp >> 16;
+            uint32_t wx = (uint32_t)((sx_fp >> 8) & 255);
+            uint32_t iwx = 256u - wx;
+            int32_t sx1 = sx0 + 1;
+            if (sx0 < 0) sx0 = 0;
+            if (sx1 > max_sx) sx1 = max_sx;
+
+            uint32_t p00 = srow0[sx0];
+            uint32_t p10 = srow0[sx1];
+            uint32_t p01 = srow1[sx0];
+            uint32_t p11 = srow1[sx1];
+            if ((p00 | p10 | p01 | p11) == 0u) {
+                drow[x] = 0u;
+                continue;
             }
-        } else {
-            for (uint32_t x = x_first; x < x_last; x++, sx_fp += step_fp) {
-                uint32_t p = srow[sx_fp >> 16];
-                if (p == 0u) {
-                    drow[x] = 0u;
-                } else {
-                    uint32_t pa = ((p >> 24) * a_scale) >> 8;
-                    uint32_t pr = (((p >> 16) & 0xFFu) * a_scale) >> 8;
-                    uint32_t pg = (((p >> 8) & 0xFFu) * a_scale) >> 8;
-                    uint32_t pb = ((p & 0xFFu) * a_scale) >> 8;
-                    drow[x] = (pa << 24) | (pr << 16) | (pg << 8) | pb;
-                }
+            uint32_t w00 = (iwx * iwy) >> 8;
+            uint32_t w10 = (wx  * iwy) >> 8;
+            uint32_t w01 = (iwx * wy)  >> 8;
+            uint32_t w11 = (wx  * wy)  >> 8;
+
+            uint32_t pa = ((p00 >> 24) * w00 + (p10 >> 24) * w10 + (p01 >> 24) * w01 + (p11 >> 24) * w11) >> 8;
+            uint32_t pr = (((p00 >> 16) & 255u) * w00 + ((p10 >> 16) & 255u) * w10 + ((p01 >> 16) & 255u) * w01 + ((p11 >> 16) & 255u) * w11) >> 8;
+            uint32_t pg = (((p00 >> 8) & 255u) * w00 + ((p10 >> 8) & 255u) * w10 + ((p01 >> 8) & 255u) * w01 + ((p11 >> 8) & 255u) * w11) >> 8;
+            uint32_t pb = ((p00 & 255u) * w00 + (p10 & 255u) * w10 + (p01 & 255u) * w01 + (p11 & 255u) * w11) >> 8;
+
+            if (a_scale < 256u) {
+                pa = (pa * a_scale) >> 8;
+                pr = (pr * a_scale) >> 8;
+                pg = (pg * a_scale) >> 8;
+                pb = (pb * a_scale) >> 8;
             }
+            if (pa > 255u) pa = 255u;
+            if (pr > 255u) pr = 255u;
+            if (pg > 255u) pg = 255u;
+            if (pb > 255u) pb = 255u;
+            drow[x] = (pa << 24) | (pr << 16) | (pg << 8) | pb;
         }
     }
 }

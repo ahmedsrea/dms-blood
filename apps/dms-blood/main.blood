@@ -1622,10 +1622,11 @@ priv fn run_live_wayland_shell(
                         sh.popout_spring.value = saved_sp
                         pop_cache_valid = true
                     }
-                    // Silky 60fps spring zoom (94% -> 100%) + gentle vertical settle + smooth fade!
-                    let anim_scale = 0.94 + 0.06 * sp_t
-                    let anim_dy = (1.0 - sp_t) * -10.0
-                    let anim_alpha = 0.30 + 0.70 * sp_t
+                    // Silky 60fps bilinear zoom (96% -> 100%) + strictly bounded upward settle (zero edge clipping!)
+                    let anim_scale = 0.96 + 0.04 * sp_t
+                    let max_dy = std.f32.min(6.0, pop_h.to_f32() * 0.018)
+                    let anim_dy = (1.0 - sp_t) * max_dy
+                    let anim_alpha = 0.12 + 0.88 * sp_t
                     pop_pm.blit_scale_alpha(pop_cache_pm, anim_scale, anim_dy, anim_alpha)
                 } else if pop_cache_valid && !dirty_pop {
                     pop_pm.blit_alpha_offset(pop_cache_pm, 0.0, 1.0)
@@ -1928,6 +1929,9 @@ priv fn run_live_wayland_shell(
                             send_niri_logged(dms.services.action_move_window_to_floating(newest_id))
                             send_niri_logged(dms.services.action_set_window_width(newest_id, 860u32))
                             send_niri_logged(dms.services.action_set_window_height(newest_id, 588u32))
+                            let target_x = if out_w > 860u32 { ((out_w - 860u32) / 2u32).to_f32() } else { 0.0f32 }
+                            let target_y = if out_h > 588u32 { ((out_h - 588u32) / 2u32).to_f32() } else { 0.0f32 }
+                            send_niri_logged(dms.services.action_move_floating_window(newest_id, target_x, target_y))
                         }
                     }
                     if !sh.locked {

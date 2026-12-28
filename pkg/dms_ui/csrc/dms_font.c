@@ -1633,15 +1633,17 @@ int32_t dms_ui_render_liquid_glass(
     float rim_scale = rop / 0.55f;
 
     if (!sample_existing_pm) {
-        /* Architectural optical Liquid Glass over compositor blur:
-         * Honors user's glass_opacity, tint_strength (0=pure neutral), and rim_opacity! */
-        float base_a = (gop * (is_light ? 0.70f : 0.74f));
-        if (base_a < 0.26f) base_a = 0.26f; else if (base_a > 0.94f) base_a = 0.94f;
+        /* Authentic Apple iOS 26 Optical Liquid Glass over compositor blur:
+         * Crystal-clear low-opacity center so live windows & wallpaper glow through,
+         * surrounded by a 22px sculpted 3D curved glass lens rim with Fresnel specular arcs
+         * and subtle prismatic R/G/B chromatic dispersion! */
+        float base_a = (gop * (is_light ? 0.30f : 0.36f));
+        if (base_a < 0.14f) base_a = 0.14f; else if (base_a > 0.50f) base_a = 0.50f;
         base_a *= alpha_scale;
         float sheen_r = 255.0f;
         float sheen_g = 255.0f;
         float sheen_b = 255.0f;
-        float bevel_w = 14.0f;
+        float bevel_w = 22.0f;
         int mid_x0 = (int)ceilf(rx + r + bevel_w);
         int mid_x1 = (int)floorf(rx + rw - r - bevel_w);
         int mid_y0 = (int)ceilf(ry + r + bevel_w);
@@ -1725,16 +1727,18 @@ int32_t dms_ui_render_liquid_glass(
                     float rim = (top_arc + bot_arc + thin_rim) * rim_scale;
                     if (rim > 0.95f) rim = 0.95f;
 
-                    /* Neutral crisp specular bevel by default; chromatic dispersion scales cleanly with tint_strength */
-                    float prism = fresnel * (is_light ? 20.0f : 26.0f) * ts * rop;
-                    float pr_add = (ndl > 0.0f ? 0.55f : 1.0f) * prism;
-                    float pg_add = 0.72f * prism;
-                    float pb_add = (ndl > 0.0f ? 1.0f : 0.60f) * prism;
+                    /* Signature iOS 26 prismatic RGB chromatic dispersion along the curved glass bezel
+                     * (always subtly active in Liquid Glass, stronger when rim_opacity / tint_strength increase) */
+                    float disp_k = (0.70f + 0.30f * ts) * (0.45f + 0.55f * rop);
+                    float prism = fresnel * (is_light ? 44.0f : 52.0f) * disp_k;
+                    float pr_add = (ndl > 0.0f ? 0.30f : 1.00f) * prism;
+                    float pg_add = 0.62f * prism;
+                    float pb_add = (ndl > 0.0f ? 1.00f : 0.32f) * prism;
 
-                    sr = sr * (1.0f - groove * rim_scale * 0.65f) + (sheen_r - sr) * rim + pr_add * 0.40f;
-                    sg = sg * (1.0f - groove * rim_scale * 0.65f) + (sheen_g - sg) * rim + pg_add * 0.40f;
-                    sb = sb * (1.0f - groove * rim_scale * 0.65f) + (sheen_b - sb) * rim + pb_add * 0.40f;
-                    pa += (1.0f - pa) * (rim * 0.85f + groove * rim_scale * 0.35f);
+                    sr = sr * (1.0f - groove * rim_scale * 0.72f) + (sheen_r - sr) * rim + pr_add * 0.55f;
+                    sg = sg * (1.0f - groove * rim_scale * 0.72f) + (sheen_g - sg) * rim + pg_add * 0.55f;
+                    sb = sb * (1.0f - groove * rim_scale * 0.72f) + (sheen_b - sb) * rim + pb_add * 0.55f;
+                    pa += (1.0f - pa) * (rim * 0.90f + groove * rim_scale * 0.42f);
                     if (sr > 255.0f) sr = 255.0f;
                     if (sg > 255.0f) sg = 255.0f;
                     if (sb > 255.0f) sb = 255.0f;
@@ -1790,27 +1794,29 @@ int32_t dms_ui_render_liquid_glass(
     }
     float avg_lum = (float)(lum_sum / ((double)bcells * 255.0));
 
-    /* 2. Fast O(1) 2-pass separable box blur on half-res ROI scaled by user's blur_level (0=Soft, 1=Standard, 2=Strong). */
-    int rad = (blur_level <= 0) ? 2 : (blur_level >= 2 ? 6 : 4);
+    /* 2. Crystal-clear light optical blur (keeps refracted background luminous like real iOS 26 Liquid Glass!). */
+    int rad = (blur_level <= 0) ? 1 : (blur_level >= 2 ? 4 : 2);
     if (bw > rad * 2 + 2 && bh > rad * 2 + 2) {
         box_blur_h(g_glass_roi_a, g_glass_roi_b, bw, bh, rad);
         box_blur_v(g_glass_roi_b, g_glass_roi_a, bw, bh, rad);
-        box_blur_h(g_glass_roi_a, g_glass_roi_b, bw, bh, rad - 1);
-        box_blur_v(g_glass_roi_b, g_glass_roi_a, bw, bh, rad - 1);
+        if (rad > 1) {
+            box_blur_h(g_glass_roi_a, g_glass_roi_b, bw, bh, rad - 1);
+            box_blur_v(g_glass_roi_b, g_glass_roi_a, bw, bh, rad - 1);
+        }
     }
 
-    /* 3. Adaptive readability scrim: guarantees crisp WCAG AA+ contrast for foreground text regardless of wallpaper! */
+    /* 3. Ultra-clear adaptive glass veil so Snell refraction & chromatic dispersion shine vividly! */
     float veil_alpha;
     if (is_light) {
-        veil_alpha = (gop * 0.72f) + (1.0f - avg_lum) * 0.16f;
+        veil_alpha = (gop * 0.28f) + (1.0f - avg_lum) * 0.10f;
     } else {
-        veil_alpha = (gop * 0.68f) + avg_lum * 0.18f;
+        veil_alpha = (gop * 0.32f) + avg_lum * 0.12f;
     }
-    if (veil_alpha < 0.34f) veil_alpha = 0.34f;
-    if (veil_alpha > 0.90f) veil_alpha = 0.90f;
+    if (veil_alpha < 0.16f) veil_alpha = 0.16f;
+    if (veil_alpha > 0.48f) veil_alpha = 0.48f;
 
-    float bevel_w = 18.0f;
-    float refract_px = 14.0f;
+    float bevel_w = 22.0f;
+    float refract_px = 20.0f;
     float sheen_r = is_light ? 255.0f : 235.0f;
     float sheen_g = is_light ? 255.0f : 242.0f;
     float sheen_b = is_light ? 255.0f : 255.0f;
