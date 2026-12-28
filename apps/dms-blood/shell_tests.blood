@@ -1,0 +1,404 @@
+namespace dms.shell
+
+test "cli parser handles flags ctl commands and invalid inputs" {
+    assert parse_cli([]) == .RunShell { preview: false, scale: .None }
+    assert parse_cli(["--help"]) == .Help
+    assert parse_cli(["--print-niri-snippet"]) == .PrintNiriSnippet
+    assert parse_cli(["ctl", "toggle-launcher"]) == .Ctl { request: .ToggleLauncher }
+    assert parse_cli(["ctl", "set-theme", "cyan"]) == .Ctl { request: .SetTheme { name: "cyan" } }
+    assert parse_cli(["ctl", "set-launcher-style", "dms"]) == .Ctl { request: .SetLauncherStyle { style: "dms" } }
+    assert parse_cli(["--preview", "--scale", "1.25"]) == .RunShell { preview: true, scale: .Some(1.25) }
+    assert parse_cli(["ctl", "unknown-cmd"]) is .Invalid { .. }
+}
+
+test "shell ipc dispatch updates popouts theme audio osd actions and lazy surfaces" {
+    let sh = DmsShell.new(dms.core.DmsConfig.default_pure(), false)
+    assert sh.surfaces.allocated_bytes() == 0
+
+    let r1 = sh.handle_ipc(.ToggleLauncher, 12288)
+    assert r1 is .Ok { .. }
+    assert sh.active_popout == .Launcher
+    // Production mode manages live Wayland slots directly — zero redundant SurfacePool Pixmap allocations!
+    assert sh.surfaces.allocated_bytes() == 0
+
+    // Close launcher and step springs until settled
+    let _ = sh.handle_ipc(.ToggleLauncher, 12288)
+    for _ in 0..240u64 {
+        let _ = sh.tick(1.0 / 120.0)
+    }
+    assert sh.active_popout == .None
+    assert sh.surfaces.allocated_bytes() == 0
+
+    // Theme & light mode & launcher style live switching emit PersistConfig
+    let _ = sh.handle_ipc(.SetTheme { name: "blue" }, 12288)
+    assert sh.palette.name == "Blue"
+    let _ = sh.handle_ipc(.ToggleLightMode, 12288)
+    assert sh.palette.is_light
+    let _ = sh.handle_ipc(.SetLauncherStyle { style: "dms" }, 12288)
+    assert sh.cfg.launcher.style == .Dms
+
+    // Volume OSD activates payload and emits real SetVolume action
+    let _ = sh.handle_ipc(.VolumeUp, 12288)
+    assert sh.audio.volume_percent == 55
+    assert sh.osd_payload is .Some(_)
+    let acts = sh.take_actions()
+    let has_vol = for a in acts {
+        if a is .SetVolume { percent: 55 } { break true }
+    } else {
+        false
+    }
+    assert has_vol
+
+    let status = sh.handle_ipc(.Status, 16384)
+    assert status is .Status { rss_kb: 16384, .. }
+}
+
+test "launcher keyboard navigation, tab switching, app launch, and lock input" {
+    let sh = DmsShell.new(dms.core.DmsConfig.default_pure(), true)
+    sh.apps.push(dms.services.DesktopApp { id: "ghostty", name: "Ghostty", exec: "ghostty" })
+    sh.apps.push(dms.services.DesktopApp { id: "firefox", name: "Firefox", exec: "firefox" })
+    sh.open_popout(.Launcher)
+    let mods = dms.wayland.KeyModifiers {}
+
+    // Down arrow moves selection, Enter emits LaunchApp
+    assert sh.handle_key(0xff54, "", mods)
+    assert sh.launcher_selected == 1
+    assert sh.handle_key(0xff0d, "", mods)
+    let acts = sh.take_actions()
+    let launched = for a in acts {
+        if a is .LaunchApp { .. } { break true }
+    } else {
+        false
+    }
+    assert launched
+
+    // Tab switches launcher mode
+    sh.open_popout(.Launcher)
+    assert sh.handle_key(0xff09, "", mods)
+    assert sh.launcher_mode == .Clipboard
+
+    // Lock screen captures password, isolates pointer input from bar hits, and emits VerifyLockPassword on Enter
+    let stale_bar_hits = dms.ui.HitMap.new()
+    stale_bar_hits.push("bar:power", dms.ui.Rect.new(0.0, 0.0, 100.0, 40.0))
+    sh.lock_now()
+    assert sh.locked
+    assert !sh.handle_click(stale_bar_hits, 20.0, 20.0)
+    assert !sh.handle_scroll(10)
+    assert sh.active_popout == .None
+
+    // Production lock stays pending (not locked) until compositor confirms ext-session-lock-v1
+    let prod = DmsShell.new(dms.core.DmsConfig.default_pure(), false)
+    prod.lock_now()
+    assert !prod.locked
+    assert prod.lock_pending
+    prod.fail_session_lock("unsupported")
+    assert !prod.locked
+    assert !prod.lock_pending
+
+    assert sh.handle_key(0x61, "a", mods)
+    assert sh.handle_key(0x62, "b", mods)
+    assert sh.lock_password == "ab"
+    assert sh.handle_key(0xff0d, "", mods)
+    let lock_acts = sh.take_actions()
+    let verified = for a in lock_acts {
+        if a is .VerifyLockPassword { password: "ab", owner: .Lock } { break true }
+    } else {
+        false
+    }
+    assert verified
+}
+
+test "bar respects bottom position, height, visibility toggles, and click targets" {
+    provide { dms.ui.FontNative } {
+        let cfg = dms.core.DmsConfig.default_pure()
+        cfg.bar.position = .Bottom
+        cfg.bar.style = .Flat
+        cfg.bar.height = 30
+        let sh = DmsShell.new(move cfg, true)
+        let _ = sh.notifications.push("Test", "Hello", "From Blood", .Normal, 0)
+
+        let r = bar_bounds(sh.cfg.bar, 480.0, 200.0)
+        assert r.y == 170.0
+        assert r.h == 30.0
+
+        let pm = dms.ui.Pixmap.new(480, 200)
+        let hits = dms.ui.HitMap.new()
+        render_bar(mut pm, mut hits, sh, "14:30")
+
+        assert hits.targets.len() >= 4
+        let launcher_rect = hits.targets[0].rect
+        assert sh.handle_click(hits, launcher_rect.center_x(), launcher_rect.center_y())
+        assert sh.active_popout == .Launcher
+        assert pm.get_pixel(240, 185) != 0
+    }
+}
+
+test "all popouts, osd, and lock screen render non-empty frames" {
+    provide { dms.ui.FontNative } {
+        let sh = DmsShell.new(dms.core.DmsConfig.default_pure(), true)
+        sh.apps.push(dms.services.DesktopApp { id: "ghostty", name: "Ghostty", generic_name: "Terminal", exec: "ghostty" })
+        sh.clipboard.push("hello clip", 1)
+        sh.wallpapers.push("/usr/share/backgrounds/sample.png")
+        let _ = dms.services.apply_niri_event_json(mut sh.niri, "{\"WindowsChanged\":{\"windows\":[{\"id\":1,\"title\":\"Ghostty\",\"app_id\":\"ghostty\",\"is_focused\":true}]}}")
+        let now = dms.core.civil_from_unix_secs(1798381815)
+
+        let hits = dms.ui.HitMap.new()
+        sh.popout_spring.snap(1.0)
+
+        let popouts: [ActivePopout; 12] = [
+            .Launcher, .ControlCenter, .NetworkPanel, .Notifications, .PowerMenu,
+            .Clipboard, .Calendar, .WallpaperPicker, .WindowSwitcher,
+            .Settings, .TrayMenu, .PolkitDialog
+        ]
+        let t_items: Vec<TrayMenuEntry> = [TrayMenuEntry { id: 1, label: "Open" }]
+        sh.open_tray_menu(move t_items)
+        sh.open_polkit("Authenticate test", "ahmed")
+        sh.popout_spring.snap(1.0)
+        for i in 0..12u64 {
+            sh.active_popout = popouts[i]
+            let pm = dms.ui.Pixmap.new(760, 540)
+            hits.clear()
+            render_popout_into_rect(mut pm, mut hits, mut sh, dms.ui.Rect.new(10.0, 10.0, 740.0, 520.0), now)
+            assert pm.get_pixel(380, 36) != 0
+        }
+
+        let pm_osd = dms.ui.Pixmap.new(320, 64)
+        sh.show_osd(.Volume { percent: 70, muted: false })
+        sh.osd_spring.snap(1.0)
+        render_osd(mut pm_osd, sh, dms.ui.Rect.new(10.0, 4.0, 300.0, 56.0))
+        assert pm_osd.get_pixel(160, 32) != 0
+
+        let pm_lock = dms.ui.Pixmap.new(640, 400)
+        let bg = BackdropCache.new()
+        let lock_hits = dms.ui.HitMap.new()
+        render_lock_screen_cached(mut pm_lock, mut bg, mut lock_hits, sh, now)
+        assert pm_lock.get_pixel(320, 200) != 0
+        assert lock_hits.find_rect("lock:submit") is .Some(_)
+    }
+}
+
+test "noctalia-clear bar, omarchy network panel, liquid glass, demo auth cancel, and lock ipc isolation" {
+    provide { dms.ui.FontNative } {
+        let cfg = dms.core.DmsConfig.default_pure()
+        cfg.bar.apply_preset(.NoctaliaClear)
+        cfg.theme.panel_style = .LiquidGlass
+        let sh = DmsShell.new(move cfg, true)
+        assert sh.cfg.bar.style == .Transparent
+        assert sh.cfg.bar.opacity == 0.0
+        assert sh.cfg.bar.bare_items
+        assert sh.cfg.bar.clock_mono
+        assert sh.cfg.bar.show_theme_toggle
+
+        let pm = dms.ui.Pixmap.new(1280, 720)
+        let hits = dms.ui.HitMap.new()
+        render_bar(mut pm, mut hits, sh, "05:29 PM")
+        let .Some(tr) = hits.find_rect("bar:theme_toggle") else { assert false; return }
+        let .Some(nr) = hits.find_rect("bar:network") else { assert false; return }
+        assert sh.handle_click(hits, tr.center_x(), tr.center_y())
+        assert sh.cfg.theme.light_mode
+        assert sh.handle_click(hits, nr.center_x(), nr.center_y())
+        assert sh.active_popout == .NetworkPanel
+
+        let nhits = dms.ui.HitMap.new()
+        sh.popout_spring.snap(1.0)
+        render_network_panel(mut pm, mut nhits, sh, dms.ui.Rect.new(840.0, 56.0, 420.0, 520.0))
+        let .Some(cfr) = nhits.find_rect("net:dns:cloudflare") else { assert false; return }
+        assert sh.handle_click(nhits, cfr.center_x(), cfr.center_y())
+        let nacts = sh.take_actions()
+        let applied_cf = for a in nacts {
+            if a is .ApplyDnsPreset { preset: "cloudflare" } { break true }
+        } else { false }
+        assert applied_cf
+
+        // Settings Liquid Glass selector (via Dux Interface Style tab)
+        sh.open_popout(.Settings)
+        sh.popout_spring.snap(1.0)
+        sh.cfg.theme.panel_style = .Solid
+        let shits0 = dms.ui.HitMap.new()
+        render_settings(mut pm, mut shits0, sh, dms.ui.Rect.new(210.0, 66.0, 860.0, 588.0))
+        let .Some(iface_r) = shits0.find_rect("settings:tab:interface") else { assert false; return }
+        assert sh.handle_click(shits0, iface_r.center_x(), iface_r.center_y())
+        assert sh.settings_tab == .InterfaceStyle
+        let shits = dms.ui.HitMap.new()
+        render_settings(mut pm, mut shits, sh, dms.ui.Rect.new(210.0, 66.0, 860.0, 588.0))
+        let .Some(lgr) = shits.find_rect("settings:panel_style:liquid-glass") else { assert false; return }
+        assert sh.handle_click(shits, lgr.center_x(), lgr.center_y())
+        assert sh.cfg.theme.panel_style == .LiquidGlass
+
+        // Demo auth Escape cancels in-flight PAM generation cleanly
+        sh.open_polkit("Demo auth", "ahmed")
+        sh.pam_owner = .DemoAuth
+        sh.pam_gen = 42
+        let _ = sh.take_actions()
+        assert sh.handle_key(0xff1b, "", dms.wayland.KeyModifiers {})
+        let cacts = sh.take_actions()
+        let cancelled = for a in cacts {
+            if a is .CancelPamAuth { gen: 42 } { break true }
+        } else { false }
+        assert cancelled
+        assert sh.pam_gen == 0
+        assert sh.pam_owner == .None
+    }
+}
+
+test "tray context menu dynamic sizing submenu navigation toggles and click routing" {
+    provide { dms.ui.FontNative } {
+        let sh = DmsShell.new(dms.core.DmsConfig.default_pure(), true)
+        let items: Vec<TrayMenuEntry> = [
+            TrayMenuEntry { id: 1, label: "Open" }
+            TrayMenuEntry { id: 2, label: "Mode", has_children: true }
+            TrayMenuEntry { id: 99, label: "", is_separator: true }
+            TrayMenuEntry { id: 3, label: "Quit" }
+            TrayMenuEntry { id: 10, label: "Eco", parent: 1, has_toggle: true, checked: true, is_radio: true }
+            TrayMenuEntry { id: 11, label: "Performance", parent: 1, has_toggle: true, checked: false, is_radio: true }
+            TrayMenuEntry { id: 12, label: "Enabled", parent: 1, has_toggle: true, checked: true }
+        ]
+        sh.open_tray_menu(move items)
+        assert sh.active_popout == .TrayMenu
+        assert sh.tray_path.is_empty()
+        assert sh.tray_items.len() == 7
+        assert tray_menu_active_indices(sh).len() == 4
+        assert tray_menu_desired_size(sh) == (256u32, 127u32)
+        assert popout_dimensions(sh, .TrayMenu) == (256u32, 127u32)
+
+        let mods = dms.wayland.KeyModifiers {}
+        // Down moves to submenu entry; next Down skips the separator to Quit; Up wraps back.
+        assert sh.handle_key(0xff54, "", mods)
+        assert sh.tray_selected == 1
+        assert sh.handle_key(0xff54, "", mods)
+        assert sh.tray_selected == 3
+        assert sh.handle_key(0xff52, "", mods)
+        assert sh.tray_selected == 1
+        // Right/Enter enters submenu when item has children.
+        assert sh.handle_key(0xff0d, "", mods)
+        assert sh.tray_path.len() == 1
+        assert sh.tray_path[0] == 1
+        assert sh.tray_selected == 0
+        assert tray_menu_active_indices(sh).len() == 3
+        assert tray_menu_desired_size(sh) == (256u32, 150u32)
+        assert popout_dimensions(sh, .TrayMenu) == (256u32, 150u32)
+
+        let pm = dms.ui.Pixmap.new(256, 150)
+        let hits = dms.ui.HitMap.new()
+        sh.popout_spring.snap(1.0)
+        render_popout_into_rect(mut pm, mut hits, mut sh, dms.ui.Rect.new(0.0, 0.0, 256.0, 150.0), dms.core.civil_from_unix_secs(1798381815))
+        assert hits.find_rect("tray:back") is .Some(_)
+        assert hits.find_rect("tray:row:4") is .Some(_)
+        assert hits.find_rect("tray:row:5") is .Some(_)
+        assert hits.find_rect("tray:row:6") is .Some(_)
+        assert hits.find_rect("tray:row:0") is .None
+        assert pm.get_pixel(128, 20) != 0
+
+        // Escape backs out of a submenu without closing the tray menu.
+        assert sh.handle_key(0xff1b, "", mods)
+        assert sh.active_popout == .TrayMenu
+        assert sh.tray_path.is_empty()
+        assert tray_menu_desired_size(sh) == (256u32, 127u32)
+
+        // Clicking a submenu row navigates; clicking Back returns to root.
+        let root_pm = dms.ui.Pixmap.new(256, 127)
+        let root_hits = dms.ui.HitMap.new()
+        render_popout_into_rect(mut root_pm, mut root_hits, mut sh, dms.ui.Rect.new(0.0, 0.0, 256.0, 127.0), dms.core.civil_from_unix_secs(1798381815))
+        let .Some(mode_r) = root_hits.find_rect("tray:row:1") else { assert false; return }
+        assert sh.handle_click(root_hits, mode_r.center_x(), mode_r.center_y())
+        assert sh.tray_path.len() == 1
+        let sub_hits = dms.ui.HitMap.new()
+        render_popout_into_rect(mut pm, mut sub_hits, mut sh, dms.ui.Rect.new(0.0, 0.0, 256.0, 150.0), dms.core.civil_from_unix_secs(1798381815))
+        let .Some(back_r) = sub_hits.find_rect("tray:back") else { assert false; return }
+        assert sh.handle_click(sub_hits, back_r.center_x(), back_r.center_y())
+        assert sh.tray_path.is_empty()
+        assert sh.active_popout == .TrayMenu
+
+        // Clicking a leaf emits ClickTrayMenuItem and closes the popout.
+        sh.active_tray_idx = 0
+        let leaf_hits = dms.ui.HitMap.new()
+        render_popout_into_rect(mut root_pm, mut leaf_hits, mut sh, dms.ui.Rect.new(0.0, 0.0, 256.0, 127.0), dms.core.civil_from_unix_secs(1798381815))
+        let .Some(open_r) = leaf_hits.find_rect("tray:row:0") else { assert false; return }
+        assert sh.handle_click(leaf_hits, open_r.center_x(), open_r.center_y())
+        assert sh.active_popout == .None
+        let acts = sh.take_actions()
+        let clicked = for a in acts {
+            if a is .ClickTrayMenuItem { app_index: 0, item_id: 1 } { break true }
+        } else {
+            false
+        }
+        assert clicked
+    }
+}
+
+test "tray context menu scrolls within max height and clamps bottom-most window" {
+    provide { dms.ui.FontNative } {
+        let sh = DmsShell.new(dms.core.DmsConfig.default_pure(), true)
+        let items: Vec<TrayMenuEntry> = []
+        for i in 0..20u64 {
+            items.push(TrayMenuEntry { id: i.to_i32(), label: "Item ${i}" })
+        }
+        sh.open_tray_menu(move items)
+        assert tray_menu_desired_size(sh) == (256u32, 440u32)
+        // 440px max panel leaves 420px for rows => 13 rows (416px) fit; 20 - 13 = 7 max start index.
+        assert tray_menu_max_scroll(sh) == 7u64
+        assert sh.list_scroll == 0
+
+        // Clamp an out-of-range scroll immediately and bound scroll at max_s.
+        sh.list_scroll = 100
+        assert sh.handle_scroll(1)
+        assert sh.list_scroll == 7
+        assert sh.handle_scroll(-1)
+        assert sh.list_scroll == 6
+        assert sh.handle_scroll(1)
+        assert sh.list_scroll == 7
+        assert !sh.handle_scroll(1)
+
+        sh.popout_spring.snap(1.0)
+        let pm = dms.ui.Pixmap.new(256, 440)
+        let hits = dms.ui.HitMap.new()
+        render_popout_into_rect(mut pm, mut hits, mut sh, dms.ui.Rect.new(0.0, 0.0, 256.0, 440.0), dms.core.civil_from_unix_secs(1798381815))
+        assert hits.find_rect("tray:row:7") is .Some(_)
+        assert hits.find_rect("tray:row:6") is .None
+        assert hits.find_rect("tray:row:19") is .Some(_)
+
+        // Submenu path adds a Back row, reducing row budget to 388px => 12 rows, 20 - 12 = 8.
+        let sub_items: Vec<TrayMenuEntry> = [TrayMenuEntry { id: 500, label: "Parent", has_children: true }]
+        for i in 0..20u64 {
+            sub_items.push(TrayMenuEntry { id: i.to_i32(), label: "Sub ${i}", parent: 0 })
+        }
+        let sh2 = DmsShell.new(dms.core.DmsConfig.default_pure(), true)
+        sh2.open_tray_menu(move sub_items)
+        sh2.tray_path.push(0)
+        assert sh2.tray_path.len() == 1
+        assert tray_menu_active_indices(sh2).len() == 20
+        assert tray_menu_desired_size(sh2) == (256u32, 440u32)
+        assert tray_menu_max_scroll(sh2) == 8u64
+    }
+}
+
+test "tray context menu keyboard navigation auto-scrolls selection into view" {
+    provide { dms.ui.FontNative } {
+        let sh = DmsShell.new(dms.core.DmsConfig.default_pure(), true)
+        let items: Vec<TrayMenuEntry> = []
+        for i in 0..20u64 {
+            items.push(TrayMenuEntry { id: i.to_i32(), label: "Item ${i}" })
+        }
+        sh.open_tray_menu(move items)
+        let mods = dms.wayland.KeyModifiers {}
+        for _ in 0..13u64 {
+            assert sh.handle_key(0xff54, "", mods)
+        }
+        assert sh.tray_selected == 13
+        // Selecting row 13 (0-based) needs window start 1 so 13 rows (1..13) fill 416 px <= 420.
+        assert sh.list_scroll == 1
+        assert sh.handle_scroll(1)
+        assert sh.list_scroll == 2
+        assert sh.handle_key(0xff52, "", mods)
+        assert sh.tray_selected == 12
+        // Moving up to 12 still fits with window starting at 0.
+        assert sh.list_scroll == 0
+        assert sh.handle_key(0xff52, "", mods)
+        assert sh.tray_selected == 11
+        // Wrap to last item scrolls to max start (7) and keeps the selected row visible.
+        sh.tray_selected = 0
+        assert sh.handle_key(0xff52, "", mods)
+        assert sh.tray_selected == 19
+        assert sh.list_scroll == 7
+    }
+}

@@ -1,0 +1,240 @@
+namespace dms.anim
+
+/// Physics parameters for a damped harmonic oscillator.
+@derive(Copy, Eq, Show)
+pub struct SpringParams {
+    pub stiffness: f32 = 560.0
+    pub damping: f32 = 44.0
+    pub mass: f32 = 1.0
+    pub epsilon: f32 = 0.004
+}
+
+pub const SPRING_SNAPPY: SpringParams = SpringParams {
+    stiffness: 760.0
+    damping: 52.0
+    mass: 1.0
+    epsilon: 0.004
+}
+
+pub const SPRING_BALANCED: SpringParams = SpringParams {
+    stiffness: 560.0
+    damping: 44.0
+    mass: 1.0
+    epsilon: 0.004
+}
+
+pub const SPRING_EXPRESSIVE: SpringParams = SpringParams {
+    stiffness: 400.0
+    damping: 28.0
+    mass: 1.0
+    epsilon: 0.004
+}
+
+/// Exact DMS Island tuning from `dux-shell/quickshell/Common/settings/BarWidgetDefaults.js`.
+pub const SPRING_DMS_ISLAND: SpringParams = SpringParams {
+    stiffness: 600.0
+    damping: 49.0
+    mass: 1.0
+    epsilon: 0.004
+}
+
+/// Ultra-crisp, zero-tail popout close spring (~55ms silky vanish).
+pub const SPRING_POPOUT_CLOSE: SpringParams = SpringParams {
+    stiffness: 2600.0
+    damping: 102.0
+    mass: 1.0
+    epsilon: 0.005
+}
+
+pub fn SpringParams.from_config(config: dms.core.AnimationConfig) -> SpringParams {
+    SpringParams {
+        stiffness: std.f32.clamp(config.stiffness, 80.0, 2000.0)
+        damping: std.f32.clamp(config.damping, 5.0, 200.0)
+        mass: std.f32.clamp(config.mass, 0.2, 5.0)
+        epsilon: 0.004
+    }
+}
+
+/// Interruptible 1D damped spring using exact closed-form analytic integration.
+/// Unconditionally stable for all positive (k, c, m) and any dt; zero heap allocations; drops to 0 CPU once settled.
+@derive(Copy, Eq, Show)
+pub struct Spring {
+    pub value: f32
+    pub target: f32
+    pub velocity: f32
+    pub params: SpringParams
+}
+
+pub fn Spring.new(initial: f32, params: SpringParams) -> Spring {
+    Spring { value: initial, target: initial, velocity: 0.0, params }
+}
+
+pub fn Spring.set_target(mut s: Spring, target: f32, enabled: bool) {
+    s.target = target
+    if !enabled {
+        s.value = target
+        s.velocity = 0.0
+    }
+}
+
+pub fn Spring.snap(mut s: Spring, value: f32) {
+    s.value = value
+    s.target = value
+    s.velocity = 0.0
+}
+
+pub fn Spring.impulse(mut s: Spring, dv: f32) {
+    s.velocity += dv
+}
+
+pub fn Spring.is_active(s: Spring) -> bool {
+    std.f32.abs(s.value - s.target) > s.params.epsilon
+        || std.f32.abs(s.velocity) > s.params.epsilon * 6.0
+}
+
+/// Advance spring by `dt` seconds using the exact closed-form analytic damped harmonic oscillator solution.
+/// Returns `true` if the spring moved during this step (including the final settling frame).
+pub fn Spring.step(mut s: Spring, dt: f32) -> bool {
+    if !s.is_active() {
+        if s.value != s.target || s.velocity != 0.0 {
+            s.value = s.target
+            s.velocity = 0.0
+            return true
+        }
+        return false
+    }
+
+    let t = std.f32.clamp(dt, 0.0, 0.1)
+    if t <= 0.000001 {
+        return true
+    }
+
+    let k = std.f32.max(s.params.stiffness, 1.0)
+    let c = std.f32.max(s.params.damping, 0.1)
+    let m = std.f32.max(s.params.mass, 0.05)
+
+    let omega0 = std.f32.sqrt(k / m)
+    let zeta = c / (2.0 * std.f32.sqrt(k * m))
+    let x0 = s.value - s.target
+    let v0 = s.velocity
+
+    let x_next: f32 = 0.0
+    let v_next: f32 = 0.0
+
+    if zeta < 0.9999 {
+        // Underdamped
+        let wd = omega0 * std.f32.sqrt(1.0 - zeta * zeta)
+        let decay = std.f32.exp(-zeta * omega0 * t)
+        let cos_t = std.f32.cos(wd * t)
+        let sin_t = std.f32.sin(wd * t)
+        let c1 = x0
+        let c2 = (v0 + zeta * omega0 * x0) / wd
+        x_next = decay * (c1 * cos_t + c2 * sin_t)
+        v_next = decay * ((c2 * wd - c1 * zeta * omega0) * cos_t - (c1 * wd + c2 * zeta * omega0) * sin_t)
+    } else if zeta > 1.0001 {
+        // Overdamped: both roots r1, r2 < 0 so exp(r1*t), exp(r2*t) in (0, 1] -> unconditionally stable!
+        let gamma = omega0 * std.f32.sqrt(zeta * zeta - 1.0)
+        let r1 = -zeta * omega0 + gamma
+        let r2 = -zeta * omega0 - gamma
+        let e1 = std.f32.exp(r1 * t)
+        let e2 = std.f32.exp(r2 * t)
+        let inv_2g = 0.5 / gamma
+        let c1 = (v0 - r2 * x0) * inv_2g
+        let c2 = (r1 * x0 - v0) * inv_2g
+        x_next = c1 * e1 + c2 * e2
+        v_next = c1 * r1 * e1 + c2 * r2 * e2
+    } else {
+        // Critically damped
+        let decay = std.f32.exp(-omega0 * t)
+        let c1 = x0
+        let c2 = v0 + omega0 * x0
+        x_next = decay * (c1 + c2 * t)
+        v_next = decay * (c2 - omega0 * (c1 + c2 * t))
+    }
+
+    if !std.f32.is_finite(x_next) || !std.f32.is_finite(v_next) {
+        s.value = s.target
+        s.velocity = 0.0
+        return true
+    }
+
+    s.value = s.target + x_next
+    s.velocity = v_next
+
+    if !s.is_active() {
+        s.value = s.target
+        s.velocity = 0.0
+    }
+    true
+}
+
+/// Smoothly animated RGBA color backed by a single progress spring.
+@derive(Copy, Eq, Show)
+pub struct AnimatedColor {
+    priv from: dms.core.Color
+    priv to: dms.core.Color
+    priv progress: Spring
+}
+
+pub fn AnimatedColor.new(initial: dms.core.Color, params: SpringParams) -> AnimatedColor {
+    AnimatedColor {
+        from: initial
+        to: initial
+        progress: Spring.new(1.0, params)
+    }
+}
+
+pub fn AnimatedColor.current(c: AnimatedColor) -> dms.core.Color {
+    c.from.lerp(c.to, c.progress.value)
+}
+
+pub fn AnimatedColor.set_target(mut c: AnimatedColor, target: dms.core.Color, enabled: bool) {
+    if c.to == target {
+        return
+    }
+    c.from = c.current()
+    c.to = target
+    if enabled {
+        c.progress.snap(0.0)
+        c.progress.set_target(1.0, true)
+    } else {
+        c.progress.snap(1.0)
+    }
+}
+
+pub fn AnimatedColor.step(mut c: AnimatedColor, dt: f32) -> bool {
+    c.progress.step(dt)
+}
+
+pub fn AnimatedColor.is_active(c: AnimatedColor) -> bool {
+    c.progress.is_active()
+}
+
+/// Material 3 cubic-bezier easing curve.
+pub fn cubic_bezier(t: f32, p1x: f32, p1y: f32, p2x: f32, p2y: f32) -> f32 {
+    let tc = std.f32.clamp(t, 0.0, 1.0)
+    let u = tc
+    for _ in 0..5u64 {
+        let inv = 1.0 - u
+        let x = 3.0 * inv * inv * u * p1x + 3.0 * inv * u * u * p2x + u * u * u
+        let dx = 3.0 * inv * inv * p1x
+            + 6.0 * inv * u * (p2x - p1x)
+            + 3.0 * u * u * (1.0 - p2x)
+        if std.f32.abs(dx) < 0.000001 {
+            break
+        }
+        u = std.f32.clamp(u - (x - tc) / dx, 0.0, 1.0)
+    }
+    let inv = 1.0 - u
+    3.0 * inv * inv * u * p1y + 3.0 * inv * u * u * p2y + u * u * u
+}
+
+/// M3 Emphasized Decelerate: (0.05, 0.7, 0.1, 1.0)
+pub fn m3_emphasized_decelerate(t: f32) -> f32 {
+    cubic_bezier(t, 0.05, 0.7, 0.1, 1.0)
+}
+
+/// M3 Standard: (0.2, 0.0, 0.0, 1.0)
+pub fn m3_standard(t: f32) -> f32 {
+    cubic_bezier(t, 0.2, 0.0, 0.0, 1.0)
+}

@@ -1,0 +1,205 @@
+namespace dms.services
+
+pub const MAX_CALC_LEN: u64 = 256
+pub const MAX_CALC_DEPTH: u32 = 64
+
+priv struct CalcParser {
+    src: str
+    pos: u64
+    depth: u32 = 0
+}
+
+priv fn CalcParser.skip_ws(mut p: CalcParser) {
+    while p.pos < p.src.len() {
+        let b = p.src.byte(p.pos)
+        if b == ' ' || b == '\t' {
+            p.pos += 1
+        } else {
+            break
+        }
+    }
+}
+
+priv fn CalcParser.peek(p: CalcParser) -> Option<u8> {
+    if p.pos < p.src.len() { .Some(p.src.byte(p.pos)) } else { .None }
+}
+
+priv fn parse_expr(mut p: CalcParser) -> Option<f64> {
+    let lhs = parse_term(mut p)?
+    loop {
+        p.skip_ws()
+        let .Some(op) = p.peek() else { break .Some(lhs) }
+        if op == '+' {
+            p.pos += 1
+            let rhs = parse_term(mut p)?
+            lhs += rhs
+        } else if op == '-' {
+            p.pos += 1
+            let rhs = parse_term(mut p)?
+            lhs -= rhs
+        } else {
+            break .Some(lhs)
+        }
+    }
+}
+
+priv fn parse_term(mut p: CalcParser) -> Option<f64> {
+    let lhs = parse_unary(mut p)?
+    loop {
+        p.skip_ws()
+        let .Some(op) = p.peek() else { break .Some(lhs) }
+        if op == '*' {
+            p.pos += 1
+            let rhs = parse_unary(mut p)?
+            lhs *= rhs
+        } else if op == '/' {
+            p.pos += 1
+            let rhs = parse_unary(mut p)?
+            if std.f64.abs(rhs) < 0.000000000001 {
+                return .None
+            }
+            lhs /= rhs
+        } else if op == '%' {
+            p.pos += 1
+            let rhs = parse_unary(mut p)?
+            if std.f64.abs(rhs) < 0.000000000001 {
+                return .None
+            }
+            lhs = lhs - std.f64.floor(lhs / rhs) * rhs
+        } else {
+            break .Some(lhs)
+        }
+    }
+}
+
+priv fn parse_unary(mut p: CalcParser) -> Option<f64> {
+    if p.depth >= MAX_CALC_DEPTH {
+        return .None
+    }
+    p.depth += 1
+    p.skip_ws()
+    let res = if p.peek() == .Some('-') {
+        p.pos += 1
+        let v = parse_unary(mut p)?
+        .Some(-v)
+    } else if p.peek() == .Some('+') {
+        p.pos += 1
+        parse_unary(mut p)
+    } else {
+        parse_power(mut p)
+    }
+    p.depth -= 1
+    res
+}
+
+priv fn parse_power(mut p: CalcParser) -> Option<f64> {
+    let base = parse_primary(mut p)?
+    p.skip_ws()
+    if p.peek() == .Some('^') {
+        p.pos += 1
+        let exp = parse_unary(mut p)?
+        let res = std.f64.pow(base, exp)
+        if std.f64.is_finite(res) { .Some(res) } else { .None }
+    } else {
+        .Some(base)
+    }
+}
+
+priv fn parse_primary(mut p: CalcParser) -> Option<f64> {
+    if p.depth >= MAX_CALC_DEPTH {
+        return .None
+    }
+    p.skip_ws()
+    let .Some(b) = p.peek() else { return .None }
+    if b == '(' {
+        p.depth += 1
+        p.pos += 1
+        let v = parse_expr(mut p)?
+        p.depth -= 1
+        p.skip_ws()
+        if p.peek() != .Some(')') {
+            return .None
+        }
+        p.pos += 1
+        return .Some(v)
+    }
+    if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') {
+        let start = p.pos
+        while p.pos < p.src.len() {
+            let c = p.src.byte(p.pos)
+            if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') {
+                p.pos += 1
+            } else {
+                break
+            }
+        }
+        let ident: view str = p.src[start..p.pos]
+        if ident == "pi" || ident == "PI" {
+            return .Some(3.141592653589793)
+        } else if ident == "e" || ident == "E" {
+            return .Some(2.718281828459045)
+        }
+        return .None
+    }
+    let start = p.pos
+    let saw_digit = false
+    let saw_dot = false
+    while p.pos < p.src.len() {
+        let c = p.src.byte(p.pos)
+        if c >= '0' && c <= '9' {
+            saw_digit = true
+            p.pos += 1
+        } else if c == '.' && !saw_dot {
+            saw_dot = true
+            p.pos += 1
+        } else {
+            break
+        }
+    }
+    if !saw_digit {
+        return .None
+    }
+    let slice: view str = p.src[start..p.pos]
+    let val = (try std.num.parse_f64(slice)).ok()?
+    if std.f64.is_finite(val) { .Some(val) } else { .None }
+}
+
+/// Evaluate a launcher math expression (optionally prefixed with `=`).
+pub fn evaluate_expression(raw: str) -> Option<f64> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() || trimmed.len() > MAX_CALC_LEN {
+        return .None
+    }
+    let expr = if trimmed.starts_with("=") {
+        let rest: view str = trimmed[1..]
+        rest.trim()
+    } else {
+        trimmed
+    }
+    // Require at least one operator or parenthesis unless prefixed with '='
+    if !trimmed.starts_with("=") {
+        let has_op = expr.contains("+") || expr.contains("-") || expr.contains("*")
+            || expr.contains("/") || expr.contains("^") || expr.contains("%")
+            || expr.contains("(")
+        if !has_op {
+            return .None
+        }
+    }
+    let p = CalcParser { src: expr, pos: 0, depth: 0 }
+    let val = parse_expr(mut p)?
+    p.skip_ws()
+    if p.pos != p.src.len() || !std.f64.is_finite(val) {
+        return .None
+    }
+    .Some(val)
+}
+
+/// Format calculator output nicely (integers without trailing `.0`).
+pub fn format_calc_result(v: f64) -> str {
+    let rounded = std.f64.round(v)
+    if std.f64.abs(v - rounded) < 0.000000001 && std.f64.abs(rounded) < 1000000000000.0 {
+        "${rounded.to_i64()}"
+    } else {
+        "${v}"
+    }
+}

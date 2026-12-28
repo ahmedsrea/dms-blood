@@ -1,0 +1,606 @@
+namespace dms.ui
+
+/// Native FreeType + libpng + libjpeg bridge for anti-aliased typography, PNG screenshots, and wallpaper decoding.
+/// Resolves system sans/bold TTF/OTF fonts directly (or via `DMS_FONT_REGULAR`/`DMS_FONT_BOLD`) without Fontconfig RSS overhead.
+pub extern service FontNative {
+    fn init() -> i32 = "dms_font_init";
+    fn set_scale(scale: f32) = "dms_font_set_scale";
+    fn set_families(sans: [u8], mono: [u8]) = "dms_font_set_families";
+    fn measure_w(text: [u8], px_size: f32, bold: i32) -> f32 = "dms_font_measure_w";
+    fn measure_w_ex(text: [u8], px_size: f32, bold: i32, mono: i32) -> f32 = "dms_font_measure_w_ex";
+    fn draw_text(
+        mut pixels: [u32],
+        width: u32,
+        height: u32,
+        text: [u8],
+        box_x: f32,
+        box_y: f32,
+        box_w: f32,
+        box_h: f32,
+        px_size: f32,
+        bold: i32,
+        align: i32,
+        rgba_color: u32,
+    ) -> i32 = "dms_font_draw_text";
+    fn draw_text_ex(
+        mut pixels: [u32],
+        width: u32,
+        height: u32,
+        text: [u8],
+        box_x: f32,
+        box_y: f32,
+        box_w: f32,
+        box_h: f32,
+        px_size: f32,
+        bold: i32,
+        mono: i32,
+        align: i32,
+        rgba_color: u32,
+    ) -> i32 = "dms_font_draw_text_ex";
+    fn glass_set_wallpaper(path: [u8], fit_mode: i32) -> i32 = "dms_glass_set_wallpaper";
+    fn glass_clear_wallpaper() = "dms_glass_clear_wallpaper";
+    fn render_liquid_glass(
+        mut pixels: [u32],
+        width: u32,
+        height: u32,
+        rx: f32,
+        ry: f32,
+        rw: f32,
+        rh: f32,
+        radius: f32,
+        screen_x: f32,
+        screen_y: f32,
+        out_w: f32,
+        out_h: f32,
+        tint_rgba: u32,
+        accent_rgba: u32,
+        is_light: i32,
+        alpha_scale: f32,
+        sample_existing_pm: i32,
+    ) -> i32 = "dms_ui_render_liquid_glass";
+    fn save_png(
+        path: [u8],
+        pixels: [u32],
+        width: u32,
+        height: u32,
+    ) -> i32 = "dms_font_save_png";
+    fn load_wallpaper_argb(
+        path: [u8],
+        mut dst_pixels: [u32],
+        dst_w: u32,
+        dst_h: u32,
+        fit_mode: i32,
+    ) -> i32 = "dms_font_load_wallpaper_argb";
+    fn sample_image_rgb(
+        path: [u8],
+        mut out_rgb: [u8],
+    ) -> i32 = "dms_font_sample_image_rgb";
+    fn draw_app_icon(
+        mut pixels: [u32],
+        pm_w: u32,
+        pm_h: u32,
+        icon_name: [u8],
+        x: f32,
+        y: f32,
+        size: f32,
+        alpha_scale: f32,
+    ) -> i32 = "dms_ui_draw_app_icon";
+    fn draw_tray_icon(
+        mut pixels: [u32],
+        pm_w: u32,
+        pm_h: u32,
+        icon_name: [u8],
+        x: f32,
+        y: f32,
+        size: f32,
+        tint_rgba: u32,
+    ) -> i32 = "dms_ui_draw_tray_icon";
+    fn draw_ui_icon(
+        mut pixels: [u32],
+        pm_w: u32,
+        pm_h: u32,
+        kind: i32,
+        x: f32,
+        y: f32,
+        size: f32,
+        rgba_color: u32,
+    ) -> i32 = "dms_ui_draw_ui_icon";
+    fn draw_wallpaper_thumb(
+        mut pixels: [u32],
+        pm_w: u32,
+        pm_h: u32,
+        path: [u8],
+        rx: f32,
+        ry: f32,
+        rw: f32,
+        rh: f32,
+        radius: f32,
+        alpha_scale: f32,
+    ) -> i32 = "dms_ui_draw_wallpaper_thumb";
+    fn clear_wallpaper_thumbs() = "dms_ui_clear_wallpaper_thumbs";
+    fn thumb_ready_seq() -> u32 = "dms_ui_thumb_ready_seq";
+    fn thumbs_pending() -> i32 = "dms_ui_thumbs_pending";
+    fn perf_log(msg: [u8]) = "dms_ui_perf_log";
+    fn trim_memory() = "dms_font_trim_memory";
+    fn clear_pixels(mut pixels: [u32], packed: u32) = "dms_ui_clear_pixels";
+    fn fill_rect_c(
+        mut pixels: [u32],
+        pw: u32,
+        ph: u32,
+        rx: f32,
+        ry: f32,
+        rw: f32,
+        rh: f32,
+        argb_straight: u32,
+    ) = "dms_ui_fill_rect";
+    fn fill_circle_c(
+        mut pixels: [u32],
+        pw: u32,
+        ph: u32,
+        cx: f32,
+        cy: f32,
+        radius: f32,
+        argb_straight: u32,
+    ) = "dms_ui_fill_circle";
+    fn fill_rounded_rect_c(
+        mut pixels: [u32],
+        pw: u32,
+        ph: u32,
+        rx: f32,
+        ry: f32,
+        rw: f32,
+        rh: f32,
+        radius: f32,
+        argb_straight: u32,
+    ) = "dms_ui_fill_rounded_rect";
+    fn stroke_rounded_rect_c(
+        mut pixels: [u32],
+        pw: u32,
+        ph: u32,
+        rx: f32,
+        ry: f32,
+        rw: f32,
+        rh: f32,
+        radius: f32,
+        stroke_w: f32,
+        argb_straight: u32,
+    ) = "dms_ui_stroke_rounded_rect";
+    fn draw_soft_shadow_c(
+        mut pixels: [u32],
+        pw: u32,
+        ph: u32,
+        rx: f32,
+        ry: f32,
+        rw: f32,
+        rh: f32,
+        radius: f32,
+        spread: f32,
+        offset_y: f32,
+        alpha: f32,
+    ) = "dms_ui_draw_soft_shadow";
+    fn blit_alpha_offset_c(
+        mut dst: [u32],
+        src: [u32],
+        pw: u32,
+        ph: u32,
+        dy_phys: i32,
+        alpha: f32,
+    ) = "dms_ui_blit_alpha_offset";
+    fn blit_scale_alpha_c(
+        mut dst: [u32],
+        src: [u32],
+        pw: u32,
+        ph: u32,
+        scale: f32,
+        dy_phys: f32,
+        alpha: f32,
+    ) = "dms_ui_blit_scale_alpha";
+    fn wallpaper_reveal_c(
+        mut dst: [u32],
+        old_px: [u32],
+        new_px: [u32],
+        pw: u32,
+        ph: u32,
+        cx_norm: f32,
+        cy_norm: f32,
+        progress: f32,
+    ) = "dms_ui_wallpaper_reveal";
+}
+
+/// Apply effective UI font scale factor (`theme.font_scale * scale_override`).
+pub fn set_font_scale(scale: f32) needs { FontNative } {
+    FontNative.set_scale(scale)
+}
+
+/// Apply configured sans & monospace font families (empty or `"Auto"` picks curated system defaults).
+pub fn set_font_families(sans: str, mono: str) needs { FontNative } {
+    FontNative.set_families(sans, mono)
+}
+
+/// Decode a compact `320×180` (~230 KiB) wallpaper thumbnail for true Liquid Glass backdrop sampling.
+pub fn set_glass_wallpaper(path: str, fit: dms.core.WallpaperFit) -> bool needs { FontNative } {
+    let fit_code: i32 = if fit is .Contain { 1 } else { 0 }
+    FontNative.glass_set_wallpaper(path, fit_code) != 0
+}
+
+pub fn clear_glass_wallpaper() needs { FontNative } {
+    FontNative.glass_clear_wallpaper()
+}
+
+/// Prompt glibc to return freed heap pages immediately to the Linux kernel.
+pub fn trim_heap_memory() needs { FontNative } {
+    FontNative.trim_memory()
+}
+
+/// Measure text width using FreeType metrics (C backend lazily initializes faces once).
+pub fn measure_text_ft(text: str, px_size: f32, bold: bool) -> f32 needs { FontNative } {
+    if text.is_empty() {
+        return 0.0
+    }
+    FontNative.measure_w(text, px_size, if bold { 1 } else { 0 })
+}
+
+/// Measure monospace text width using FreeType metrics.
+pub fn measure_text_mono(text: str, px_size: f32, bold: bool) -> f32 needs { FontNative } {
+    if text.is_empty() {
+        return 0.0
+    }
+    FontNative.measure_w_ex(text, px_size, if bold { 1 } else { 0 }, 1)
+}
+
+/// Draw crisp anti-aliased FreeType text (optionally monospace) centered vertically inside `rect`.
+priv fn draw_text_ft_impl(
+    mut pm: Pixmap,
+    text: str,
+    rect: Rect,
+    px_size: f32,
+    bold: bool,
+    mono: bool,
+    color: dms.core.Color,
+    align: TextAlign,
+) needs { FontNative } {
+    if text.is_empty() || color.a == 0 {
+        return
+    }
+    let align_code: i32 = match align {
+        .Left => 0
+        .Center => 1
+        .Right => 2
+    }
+    let rgba: u32 = (color.r.to_u32() << 24)
+        | (color.g.to_u32() << 16)
+        | (color.b.to_u32() << 8)
+        | color.a.to_u32()
+    let total = pm.pixels.len()
+    let s = pm.dpr
+    let ok = FontNative.draw_text_ex(
+        mut pm.pixels.slice_mut(0, total),
+        pm.phys_w,
+        pm.phys_h,
+        text,
+        rect.x * s,
+        rect.y * s,
+        rect.w * s,
+        rect.h * s,
+        px_size * s,
+        if bold { 1 } else { 0 },
+        if mono { 1 } else { 0 },
+        align_code,
+        rgba,
+    )
+    if ok == 0 {
+        let (_, th) = measure_text(text, px_size)
+        pm.draw_text(text, rect.x, rect.y + (rect.h - th) * 0.5, rect.w, px_size, color, align)
+    }
+}
+
+/// Draw crisp anti-aliased FreeType text centered vertically inside `rect`.
+pub fn Pixmap.draw_text_ft(
+    mut pm: Pixmap,
+    text: str,
+    rect: Rect,
+    px_size: f32,
+    bold: bool,
+    color: dms.core.Color,
+    align: TextAlign,
+) needs { FontNative } {
+    draw_text_ft_impl(mut pm, text, rect, px_size, bold, false, color, align)
+}
+
+/// Draw crisp anti-aliased monospace FreeType text (e.g. Omarchy telemetry, clocks, DNS IPs).
+pub fn Pixmap.draw_text_mono(
+    mut pm: Pixmap,
+    text: str,
+    rect: Rect,
+    px_size: f32,
+    bold: bool,
+    color: dms.core.Color,
+    align: TextAlign,
+) needs { FontNative } {
+    draw_text_ft_impl(mut pm, text, rect, px_size, bold, true, color, align)
+}
+
+/// Save Pixmap as an unpremultiplied RGBA8888 PNG file using libpng.
+pub fn Pixmap.save_png(pm: Pixmap, path: str) -> bool needs { FontNative } {
+    FontNative.save_png(path, pm.pixels.view_of(), pm.phys_w, pm.phys_h) == 0
+}
+
+/// Decode a PNG or JPEG wallpaper file and scale it directly into `pm` (`Cover` or `Contain`).
+pub fn Pixmap.load_wallpaper(
+    mut pm: Pixmap,
+    path: str,
+    fit: dms.core.WallpaperFit,
+) -> bool needs { FontNative } {
+    if path.is_empty() || pm.phys_w == 0 || pm.phys_h == 0 {
+        return false
+    }
+    let fit_code: i32 = match fit {
+        .Cover => 0
+        .Contain => 1
+    }
+    let total = pm.pixels.len()
+    FontNative.load_wallpaper_argb(path, mut pm.pixels.slice_mut(0, total), pm.phys_w, pm.phys_h, fit_code) != 0
+}
+
+/// Draw a crisp desktop application icon (`.png` or `.svg`) at logical `rect`, scaled by `pm.dpr`.
+/// Returns `true` if the icon was resolved and drawn, or `false` to let caller draw a monogram badge.
+pub fn Pixmap.draw_app_icon(
+    mut pm: Pixmap,
+    icon_name: str,
+    rect: Rect,
+    alpha_scale: f32,
+) -> bool needs { FontNative } {
+    if icon_name.is_empty() || pm.phys_w == 0 || pm.phys_h == 0 || alpha_scale <= 0.01 {
+        return false
+    }
+    let s = pm.dpr
+    let sz = std.f32.min(rect.w, rect.h) * s
+    let ox = (rect.x + (rect.w - std.f32.min(rect.w, rect.h)) * 0.5) * s
+    let oy = (rect.y + (rect.h - std.f32.min(rect.w, rect.h)) * 0.5) * s
+    let total = pm.pixels.len()
+    FontNative.draw_app_icon(
+        mut pm.pixels.slice_mut(0, total),
+        pm.phys_w,
+        pm.phys_h,
+        icon_name,
+        ox,
+        oy,
+        sz,
+        alpha_scale,
+    ) != 0
+}
+
+pub fn Pixmap.draw_tray_icon(
+    mut pm: Pixmap,
+    icon_name: str,
+    rect: Rect,
+    tint: dms.core.Color,
+) -> bool needs { FontNative } {
+    if icon_name.is_empty() || pm.phys_w == 0 || pm.phys_h == 0 || tint.a == 0 {
+        return false
+    }
+    let s = pm.dpr
+    let sz = std.f32.min(rect.w, rect.h) * s
+    let ox = (rect.x + (rect.w - std.f32.min(rect.w, rect.h)) * 0.5) * s
+    let oy = (rect.y + (rect.h - std.f32.min(rect.w, rect.h)) * 0.5) * s
+    let rgba: u32 = (tint.r.to_u32() << 24) | (tint.g.to_u32() << 16) | (tint.b.to_u32() << 8) | tint.a.to_u32()
+    let total = pm.pixels.len()
+    FontNative.draw_tray_icon(
+        mut pm.pixels.slice_mut(0, total),
+        pm.phys_w,
+        pm.phys_h,
+        icon_name,
+        ox,
+        oy,
+        sz,
+        rgba,
+    ) != 0
+}
+
+/// Draw a cached rounded wallpaper image thumbnail (`.png`, `.jpg`, `.webp`) into `rect` at native HiDPI resolution.
+pub fn Pixmap.draw_wallpaper_thumb(
+    mut pm: Pixmap,
+    path: str,
+    rect: Rect,
+    radius: f32,
+    alpha_scale: f32,
+) -> bool needs { FontNative } {
+    if path.is_empty() || pm.phys_w == 0 || pm.phys_h == 0 || alpha_scale <= 0.01 {
+        return false
+    }
+    let s = pm.dpr
+    let total = pm.pixels.len()
+    FontNative.draw_wallpaper_thumb(
+        mut pm.pixels.slice_mut(0, total),
+        pm.phys_w,
+        pm.phys_h,
+        path,
+        rect.x * s,
+        rect.y * s,
+        rect.w * s,
+        rect.h * s,
+        radius * s,
+        alpha_scale,
+    ) != 0
+}
+
+pub fn clear_wallpaper_thumbs() needs { FontNative } {
+    FontNative.clear_wallpaper_thumbs()
+}
+
+pub fn thumb_ready_seq() -> u32 needs { FontNative } {
+    FontNative.thumb_ready_seq()
+}
+
+pub fn thumbs_pending() -> bool needs { FontNative } {
+    FontNative.thumbs_pending() != 0
+}
+
+pub fn perf_log(msg: str) needs { FontNative } {
+    if !msg.is_empty() {
+        FontNative.perf_log(msg)
+    }
+}
+
+priv fn color_straight_argb(c: dms.core.Color) -> u32 {
+    (c.a.to_u32() << 24) | (c.r.to_u32() << 16) | (c.g.to_u32() << 8) | c.b.to_u32()
+}
+
+pub fn Pixmap.clear_native(mut pm: Pixmap, color: dms.core.Color) needs { FontNative } {
+    let total = pm.pixels.len()
+    if total == 0 { return }
+    FontNative.clear_pixels(mut pm.pixels.slice_mut(0, total), color.to_premul_argb8888())
+}
+
+pub fn Pixmap.fill_rect_native(mut pm: Pixmap, rect: Rect, color: dms.core.Color) needs { FontNative } {
+    let total = pm.pixels.len()
+    if total == 0 || color.a == 0 || pm.phys_w == 0 || pm.phys_h == 0 { return }
+    let s = pm.dpr
+    FontNative.fill_rect_c(
+        mut pm.pixels.slice_mut(0, total),
+        pm.phys_w,
+        pm.phys_h,
+        rect.x * s,
+        rect.y * s,
+        rect.w * s,
+        rect.h * s,
+        color_straight_argb(color),
+    )
+}
+
+pub fn Pixmap.fill_circle_native(mut pm: Pixmap, cx: f32, cy: f32, radius: f32, color: dms.core.Color) needs { FontNative } {
+    let total = pm.pixels.len()
+    if total == 0 || color.a == 0 || radius <= 0.0 { return }
+    let s = pm.dpr
+    FontNative.fill_circle_c(
+        mut pm.pixels.slice_mut(0, total),
+        pm.phys_w,
+        pm.phys_h,
+        cx * s,
+        cy * s,
+        radius * s,
+        color_straight_argb(color),
+    )
+}
+
+pub fn Pixmap.fill_rounded_rect_native(mut pm: Pixmap, rect: Rect, radius: f32, color: dms.core.Color) needs { FontNative } {
+    let total = pm.pixels.len()
+    if total == 0 || color.a == 0 || rect.w <= 0.0 || rect.h <= 0.0 { return }
+    let s = pm.dpr
+    FontNative.fill_rounded_rect_c(
+        mut pm.pixels.slice_mut(0, total),
+        pm.phys_w,
+        pm.phys_h,
+        rect.x * s,
+        rect.y * s,
+        rect.w * s,
+        rect.h * s,
+        radius * s,
+        color_straight_argb(color),
+    )
+}
+
+pub fn Pixmap.stroke_rounded_rect_native(mut pm: Pixmap, rect: Rect, radius: f32, stroke_w: f32, color: dms.core.Color) needs { FontNative } {
+    let total = pm.pixels.len()
+    if total == 0 || color.a == 0 || stroke_w <= 0.0 || rect.w <= 0.0 || rect.h <= 0.0 { return }
+    let s = pm.dpr
+    FontNative.stroke_rounded_rect_c(
+        mut pm.pixels.slice_mut(0, total),
+        pm.phys_w,
+        pm.phys_h,
+        rect.x * s,
+        rect.y * s,
+        rect.w * s,
+        rect.h * s,
+        radius * s,
+        stroke_w * s,
+        color_straight_argb(color),
+    )
+}
+
+pub fn Pixmap.draw_soft_shadow_native(mut pm: Pixmap, rect: Rect, radius: f32, spread: f32, offset_y: f32, alpha: f32) needs { FontNative } {
+    let total = pm.pixels.len()
+    if total == 0 || alpha <= 0.001 || spread <= 0.5 { return }
+    let s = pm.dpr
+    FontNative.draw_soft_shadow_c(
+        mut pm.pixels.slice_mut(0, total),
+        pm.phys_w,
+        pm.phys_h,
+        rect.x * s,
+        rect.y * s,
+        rect.w * s,
+        rect.h * s,
+        radius * s,
+        spread * s,
+        offset_y * s,
+        alpha,
+    )
+}
+
+pub fn Pixmap.blit_alpha_offset(mut pm: Pixmap, src: Pixmap, dy_logical: f32, alpha: f32) needs { FontNative } {
+    if pm.phys_w != src.phys_w || pm.phys_h != src.phys_h || pm.pixels.is_empty() { return }
+    let dy_phys = std.f32.round(dy_logical * pm.dpr).to_i32()
+    let total = pm.pixels.len()
+    FontNative.blit_alpha_offset_c(
+        mut pm.pixels.slice_mut(0, total),
+        src.pixels.view_of(),
+        pm.phys_w,
+        pm.phys_h,
+        dy_phys,
+        alpha,
+    )
+}
+
+pub fn Pixmap.blit_scale_alpha(mut pm: Pixmap, src: Pixmap, scale: f32, dy_logical: f32, alpha: f32) needs { FontNative } {
+    if pm.phys_w != src.phys_w || pm.phys_h != src.phys_h || pm.pixels.is_empty() { return }
+    let total = pm.pixels.len()
+    FontNative.blit_scale_alpha_c(
+        mut pm.pixels.slice_mut(0, total),
+        src.pixels.view_of(),
+        pm.phys_w,
+        pm.phys_h,
+        scale,
+        dy_logical * pm.dpr,
+        alpha,
+    )
+}
+
+pub fn Pixmap.blit_wallpaper_reveal(
+    mut pm: Pixmap,
+    old_pm: Pixmap,
+    new_pm: Pixmap,
+    cx_norm: f32,
+    cy_norm: f32,
+    progress: f32,
+) needs { FontNative } {
+    if pm.phys_w != old_pm.phys_w || pm.phys_h != old_pm.phys_h
+        || pm.phys_w != new_pm.phys_w || pm.phys_h != new_pm.phys_h
+        || pm.pixels.is_empty()
+    {
+        return
+    }
+    let total = pm.pixels.len()
+    FontNative.wallpaper_reveal_c(
+        mut pm.pixels.slice_mut(0, total),
+        old_pm.pixels.view_of(),
+        new_pm.pixels.view_of(),
+        pm.phys_w,
+        pm.phys_h,
+        cx_norm,
+        cy_norm,
+        progress,
+    )
+}
+
+/// Extract a Material 3 dynamic theme seed color directly from a PNG or JPEG wallpaper file.
+pub fn extract_wallpaper_seed(path: str) -> Option<dms.core.Color> needs { FontNative } {
+    if path.is_empty() {
+        return .None
+    }
+    let buf = Vec.filled<u8>(64u64 * 64u64 * 3u64, 0u8)
+    let n = FontNative.sample_image_rgb(path, mut buf.slice_mut(0, buf.len()))
+    if n < 3 {
+        return .None
+    }
+    .Some(dms.core.extract_seed_from_rgb(buf.view_of()[0..n.to_u64()]))
+}

@@ -1,0 +1,483 @@
+namespace dms.greeter
+
+priv fn write_out(s: str) needs { std.sys.Stdio } {
+    try { std.sys.Stdio.write_out(s)? } catch {
+        std.sys.IoError { .. } => std.sys.Stdio.eprintln("dms-greeter-blood: stdout write failed")
+    }
+}
+
+priv fn run_greeter_audit(out_dir: str) -> u64 needs { std.sys.Fs, dms.ui.FontNative } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(out_dir)?
+    let cfg = dms.core.DmsConfig.default_pure()
+    let users: Vec<str> = ["ahmed", "guest"]
+    let sessions: Vec<SessionEntry> = [
+        SessionEntry { id: "niri-dms-blood", name: "Niri (DMS-Blood)", badge: "Blood Shell", cmd: ["/usr/local/bin/dms-blood-session"], env: [] }
+        SessionEntry { id: "niri-dms-rs", name: "Niri (DMS-RS)", badge: "Rust Shell", cmd: ["/usr/local/bin/dms-niri-session"], env: [] }
+        SessionEntry { id: "niri-noctalia", name: "Niri (Noctalia)", badge: "Default", cmd: ["/usr/bin/niri-session"], env: [] }
+    ]
+    let bat = Option.Some(dms.services.BatteryState { percent: 86, charging: false, status: "Discharging" })
+    let app = GreeterApp.new(true, move cfg, "archlinux", bat, move users, move sessions, LastChoice {})
+    app.enter_spring.snap(1.0)
+    app.password = "hunter2!"
+
+    let pm = dms.ui.Pixmap.new(1280, 720)
+    let bg = GreeterBackdrop.new()
+    let hits = dms.ui.HitMap.new()
+    let written: u64 = 0
+
+    // 1. Clean Greeter login card
+    render_greeter_cached(mut pm, mut bg, mut hits, app, "14:30", "Sunday, December 27")
+    if pm.save_png(std.path.join(out_dir, "07_greeter_login.png")) { written += 1 }
+
+    // 2. Greeter with open Session Picker dropdown (reuses cached backdrop!)
+    app.toggle_session_menu()
+    app.menu_spring.snap(1.0)
+    render_greeter_cached(mut pm, mut bg, mut hits, app, "14:30", "Sunday, December 27")
+    if pm.save_png(std.path.join(out_dir, "08_greeter_sessions.png")) { written += 1 }
+
+    written
+}
+
+priv fn execute_greeter_actions(mut app: GreeterApp) -> bool needs {
+    std.sys.Env, dms.services.SysNative
+} {
+    let acts = app.take_actions()
+    let dirty = false
+    for act in move acts {
+        match move act {
+            .StartAuth { username, password, session } => {
+                if start_auth_async(username, password, session.cmd, session.env) is .Some(err) {
+                    app.trigger_error(err)
+                }
+                dirty = true
+            }
+            .CancelAuth => {
+                cancel_auth_async()
+                dirty = true
+            }
+            .Power { action } => {
+                if !dms.services.execute_power_action(action) {
+                    app.trigger_error("Power action failed (check systemd permissions)")
+                    dirty = true
+                }
+            }
+        }
+    }
+    dirty
+}
+
+priv fn greeter_slot_dpr(slot: i32, cfg: dms.core.DmsConfig) -> f32 needs { dms.wayland.NativeWl } {
+    if cfg.theme.scale_override is .Some(s) {
+        return std.f32.clamp(s, 0.5, 4.0)
+    }
+    let s120 = dms.wayland.NativeWl.slot_scale_120(slot)
+    if s120 >= 60 {
+        return std.f32.clamp(s120.to_f32() / 120.0, 0.5, 4.0)
+    }
+    1.0
+}
+
+priv fn run_live_greeter(mut app: GreeterApp, fullscreen: bool) -> u8 needs {
+    std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock,
+    dms.ui.FontNative, dms.wayland.NativeWl, dms.services.SysNative
+} {
+    if dms.wayland.NativeWl.connect() == 0 {
+        std.sys.Stdio.eprintln("dms-greeter-blood: could not connect to Wayland display")
+        return 1
+    }
+    defer dms.wayland.NativeWl.disconnect()
+
+    let out_w = dms.wayland.NativeWl.primary_output_width().to_u32()
+    let out_h = dms.wayland.NativeWl.primary_output_height().to_u32()
+    let sec_slots: Vec<i32> = []
+
+    // In production fullscreen mode, bind exclusive Overlay layer-shell surfaces on EVERY active output!
+    let slot: i32 = if fullscreen && !app.preview && dms.wayland.NativeWl.has_layer_shell() != 0 {
+        let n_out = dms.wayland.NativeWl.output_count()
+        let first_sl: i32 = -1
+        if n_out > 0 {
+            for oi in 0..n_out {
+                let s = dms.wayland.NativeWl.open_layer_on_output(
+                    oi,
+                    "dms-greeter",
+                    dms.wayland.layer_code(.Overlay),
+                    dms.wayland.anchor_bits(dms.wayland.Anchor.all()),
+                    0,
+                    0,
+                    -1,
+                    if oi == 0 { dms.wayland.keyboard_code(.Exclusive) } else { dms.wayland.keyboard_code(.None) },
+                    0, 0, 0, 0,
+                )
+                if s >= 0 {
+                    if first_sl < 0 { first_sl = s } else { sec_slots.push(s) }
+                }
+            }
+        }
+        if first_sl >= 0 {
+            first_sl
+        } else {
+            dms.wayland.NativeWl.open_layer(
+                "dms-greeter",
+                dms.wayland.layer_code(.Overlay),
+                dms.wayland.anchor_bits(dms.wayland.Anchor.all()),
+                0,
+                0,
+                -1,
+                dms.wayland.keyboard_code(.Exclusive),
+                0, 0, 0, 0,
+            )
+        }
+    } else {
+        let fs_flag: i32 = if fullscreen { 1 } else { 0 }
+        dms.wayland.NativeWl.open_xdg_app("dms-greeter-blood", "dms-greeter-blood", 1280, 720, fs_flag)
+    }
+    if slot < 0 {
+        std.sys.Stdio.eprintln("dms-greeter-blood: failed to open Wayland surface")
+        return 1
+    }
+    defer {
+        for ss in sec_slots {
+            dms.wayland.NativeWl.close_slot(ss)
+        }
+        dms.wayland.NativeWl.close_slot(slot)
+    }
+
+    let win_w: u32 = if fullscreen && !app.preview { out_w } else { 1280 }
+    let win_h: u32 = if fullscreen && !app.preview { out_h } else { 720 }
+    let pm = dms.ui.Pixmap.new(0, 0)
+    let bg = GreeterBackdrop.new()
+    let hits = dms.ui.HitMap.new()
+    let sec_hits_map: Map<i32, dms.ui.HitMap> = Map.new()
+    let dirty = true
+    let dirty_sec = !sec_slots.is_empty()
+    let last_active_ns = std.perf.now_ns()
+    let last_bat_ns = last_active_ns
+    let last_min: u8 = 255
+    let last_ns = last_active_ns
+
+    while dms.wayland.poll_next_event() is .Some(ev) {
+        if ev is .Configure { slot: ev_slot, width, height } && width > 64 && height > 64 {
+            if ev_slot == slot {
+                win_w = width
+                win_h = height
+                dirty = true
+            } else {
+                dirty_sec = true
+            }
+        }
+    }
+
+    while !app.quit_requested {
+        let now_ns = std.perf.now_ns()
+        let dt_raw = (now_ns - last_ns).to_f64() / 1_000_000_000.0
+        last_ns = now_ns
+        let dt_sec = std.f32.clamp(dt_raw.to_f32(), 0.001, 0.05)
+
+        let now = dms.core.current_local_time()
+        if now.minute != last_min {
+            last_min = now.minute
+            dirty = true
+            if !sec_slots.is_empty() { dirty_sec = true }
+        }
+        // Periodic battery refresh every 30s
+        if now_ns >= last_bat_ns + 30_000_000_000u64 {
+            last_bat_ns = now_ns
+            let nb = dms.services.read_battery()
+            if nb != app.battery {
+                app.battery = move nb
+                dirty = true
+                if !sec_slots.is_empty() { dirty_sec = true }
+            }
+        }
+
+        if execute_greeter_actions(mut app) {
+            dirty = true
+            if !sec_slots.is_empty() { dirty_sec = true }
+        }
+
+        if app.authenticating {
+            match poll_auth_async() {
+                .Succeeded => {
+                    let user = app.pending_auth_user.clone() ?? app.current_user()
+                    let sid = app.pending_auth_session_id.clone() ?? app.current_session().id
+                    if save_last_choice(user, sid) is .Some(warn) {
+                        std.sys.Stdio.eprintln("dms-greeter-blood warning: ${warn}")
+                    }
+                    app.authenticating = false
+                    app.auth_cancelling = false
+                    app.quit_requested = true
+                    break
+                }
+                .Failed { message } => {
+                    if app.auth_cancelling {
+                        app.authenticating = false
+                        app.auth_cancelling = false
+                        app.pending_auth_user = .None
+                        app.pending_auth_session_id = .None
+                        app.is_error = false
+                        app.status_msg = .Some("Cancelled")
+                    } else {
+                        app.trigger_error(message)
+                    }
+                    dirty = true
+                    if !sec_slots.is_empty() { dirty_sec = true }
+                }
+                .InProgress | .Idle => ()
+            }
+        }
+
+        let animating = app.tick(dt_sec)
+        if animating {
+            dirty = true
+            if !sec_slots.is_empty() { dirty_sec = true }
+            last_active_ns = now_ns
+        }
+
+        let time_s = now.format_hhmm(app.cfg.bar.use_12h_clock)
+        let date_s = now.format_long_date()
+
+        if dirty && win_w > 64 && win_h > 64 && dms.wayland.NativeWl.slot_is_configured(slot) != 0 {
+            let dpr = greeter_slot_dpr(slot, app.cfg)
+            pm.resize_scaled(win_w, win_h, dpr)
+            render_greeter_cached(mut pm, mut bg, mut hits, app, time_s, date_s)
+            let want_frame: i32 = if animating { 1 } else { 0 }
+            let rc = dms.wayland.NativeWl.commit_pixels_scaled(slot, pm.pixels.view_of(), pm.phys_w, pm.phys_h, pm.width, pm.height, want_frame)
+            if rc == 0 {
+                dirty = false
+                last_active_ns = now_ns
+            }
+        }
+
+        if dirty_sec && !sec_slots.is_empty() {
+            let all_ok = true
+            for ss in sec_slots {
+                if dms.wayland.NativeWl.slot_is_configured(ss) != 0 {
+                    let sw = dms.wayland.NativeWl.slot_width(ss).to_u32()
+                    let sh_o = dms.wayland.NativeWl.slot_height(ss).to_u32()
+                    if sw > 64 && sh_o > 64 {
+                        let dpr = greeter_slot_dpr(ss, app.cfg)
+                        pm.resize_scaled(sw, sh_o, dpr)
+                        let shits = dms.ui.HitMap.new()
+                        render_greeter_cached(mut pm, mut bg, mut shits, app, time_s, date_s)
+                        sec_hits_map.insert(ss, move shits)
+                        if dms.wayland.NativeWl.commit_pixels_scaled(ss, pm.pixels.view_of(), pm.phys_w, pm.phys_h, pm.width, pm.height, 0) != 0 {
+                            all_ok = false
+                        }
+                    }
+                } else {
+                    all_ok = false
+                }
+            }
+            if all_ok { dirty_sec = false }
+        }
+
+        // Delayed 2s idle memory reclaim avoids realloc/trim churn on every hover/click!
+        if !animating && pm.width > 0 && now_ns >= last_active_ns + 2_000_000_000u64 {
+            pm.resize(0, 0)
+            dms.wayland.NativeWl.trim_all_idle_shm()
+            dms.ui.trim_heap_memory()
+        }
+
+        // Sleep until next animation, PAM poll, idle reclaim, 30s battery tick, or minute boundary.
+        let timeout: i32 = now.ms_until_next_minute()
+        if animating {
+            timeout = 16
+        } else {
+            if app.authenticating && 10 < timeout { timeout = 10 }
+            let bat_rem = if last_bat_ns + 30_000_000_000u64 > now_ns {
+                ((last_bat_ns + 30_000_000_000u64 - now_ns) / 1_000_000u64).to_i32()
+            } else { 10 }
+            if bat_rem < timeout { timeout = if bat_rem < 10 { 10 } else { bat_rem } }
+            if pm.width > 0 {
+                let gr = if last_active_ns + 2_000_000_000u64 > now_ns {
+                    ((last_active_ns + 2_000_000_000u64 - now_ns) / 1_000_000u64).to_i32()
+                } else { 10 }
+                if gr < timeout { timeout = if gr < 10 { 10 } else { gr } }
+            }
+        }
+        let pr = dms.wayland.NativeWl.poll(timeout)
+        if pr < 0 { break }
+
+        while dms.wayland.poll_next_event() is .Some(ev) {
+            match move ev {
+                .Close { .. } => {
+                    app.quit_requested = true
+                }
+                .ScaleChanged { slot: ev_slot, .. } => {
+                    if ev_slot == slot {
+                        dirty = true
+                    } else {
+                        dirty_sec = true
+                    }
+                }
+                .Configure { slot: ev_slot, width, height } => {
+                    if width > 64 && height > 64 {
+                        if ev_slot == slot {
+                            win_w = width
+                            win_h = height
+                            dirty = true
+                        } else {
+                            dirty_sec = true
+                        }
+                    }
+                }
+                .PointerMotion { slot: ev_slot, x, y } => {
+                    let hit_opt: Option<view str> = if ev_slot == slot {
+                        hits.hit_test(x, y)
+                    } else if sec_hits_map.get_view(ev_slot) is .Some(sh) {
+                        sh.hit_test(x, y)
+                    } else {
+                        .None
+                    }
+                    match hit_opt {
+                        .Some(v) => {
+                            if !(app.hovered is .Some(prev) && prev == v) {
+                                app.hovered = .Some(v.to_owned())
+                                dirty = true
+                                if !sec_slots.is_empty() { dirty_sec = true }
+                            }
+                        }
+                        .None => {
+                            if app.hovered is .Some(_) {
+                                app.hovered = .None
+                                dirty = true
+                                if !sec_slots.is_empty() { dirty_sec = true }
+                            }
+                        }
+                    }
+                }
+                .PointerLeave { slot: ev_slot } => {
+                    if (ev_slot == slot || sec_hits_map.contains(ev_slot)) && app.hovered is .Some(_) {
+                        app.hovered = .None
+                        dirty = true
+                        if !sec_slots.is_empty() { dirty_sec = true }
+                    }
+                }
+                .PointerButton { slot: ev_slot, x, y, button, pressed } => {
+                    if pressed && button == 272 {
+                        let handled = if ev_slot == slot {
+                            app.handle_click(hits, x, y)
+                        } else if sec_hits_map.get_view(ev_slot) is .Some(sh) {
+                            app.handle_click(sh, x, y)
+                        } else {
+                            false
+                        }
+                        if handled {
+                            dirty = true
+                            if !sec_slots.is_empty() { dirty_sec = true }
+                        }
+                    }
+                }
+                .PointerScroll { slot: ev_slot, delta, axis } => {
+                    if axis == 0 && (ev_slot == slot || sec_hits_map.contains(ev_slot)) && app.scroll_sessions(delta) {
+                        dirty = true
+                        if !sec_slots.is_empty() { dirty_sec = true }
+                    }
+                }
+                .KeyPress { keysym, utf8, mods, .. } => {
+                    if keysym == 0xFF1Bu32 && app.pending_power is .Some(_) {
+                        app.pending_power = .None
+                        app.is_error = false
+                        app.status_msg = .None
+                        dirty = true
+                        if !sec_slots.is_empty() { dirty_sec = true }
+                    } else if app.handle_key(keysym, utf8, mods) {
+                        dirty = true
+                        if !sec_slots.is_empty() { dirty_sec = true }
+                    }
+                }
+                .FrameDone { .. } => {
+                    if animating {
+                        dirty = true
+                        if !sec_slots.is_empty() { dirty_sec = true }
+                    }
+                }
+                _ => ()
+            }
+        }
+    }
+    0
+}
+
+pub fn main() -> u8 needs {
+    std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock
+} {
+    provide { dms.ui.FontNative, dms.wayland.NativeWl, dms.services.SysNative } {
+        run_greeter_main()
+    }
+}
+
+priv fn run_greeter_main() -> u8 needs {
+    std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock,
+    dms.ui.FontNative, dms.wayland.NativeWl, dms.services.SysNative
+} {
+    let args = std.os.args()
+    let preview = false
+    let windowed = false
+    let audit_dir: Option<str> = .None
+
+    loop (i: u64 = 0) {
+        if i >= args.len() { break }
+        let a = args[i]
+        if a == "-h" || a == "--help" {
+            write_out("dms-greeter-blood v${GREETER_VERSION} — Native Blood Wayland greetd Greeter\nUsage: dms-greeter-blood [--preview] [--windowed] [--audit <dir>]\n")
+            return 0
+        } else if a == "-V" || a == "--version" {
+            write_out("dms-greeter-blood ${GREETER_VERSION}\n")
+            return 0
+        } else if a == "--preview" {
+            preview = true
+            continue(i + 1)
+        } else if a == "--windowed" {
+            windowed = true
+            continue(i + 1)
+        } else if a == "--audit" {
+            let dir = if i + 1 < args.len() { args[i + 1].clone() } else { "/tmp/dms-blood-audit" }
+            audit_dir = .Some(move dir)
+            continue(i + 2)
+        } else {
+            continue(i + 1)
+        }
+    }
+
+    if audit_dir is .Some(dir) {
+        try {
+            let n = run_greeter_audit(dir)?
+            write_out("dms-greeter-blood audit: wrote ${n} PNG frames to ${dir}\n")
+            return 0
+        } catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("dms-greeter-blood audit failed")
+                return 1
+            }
+        }
+    }
+
+    let cfg = dms.core.DmsConfig.load_or_create()
+    // Apply synced shell wallpaper & theme state when available!
+    if dms.core.GreeterSyncState.load() is .Some(sync) {
+        cfg.theme.wallpaper_path = move sync.wallpaper_path
+        if dms.core.ThemeMode.from_str(sync.theme_mode) is .Some(m) { cfg.theme.mode = m }
+        cfg.theme.stock_name = move sync.stock_name
+        cfg.theme.custom_seed_hex = move sync.custom_seed_hex
+        cfg.theme.light_mode = sync.light_mode
+        if dms.core.PanelStyle.from_str(sync.panel_style) is .Some(ps) { cfg.theme.panel_style = ps }
+        cfg.theme.scale_override = sync.scale_override
+    }
+
+    let users = discover_users()
+    let sessions = discover_sessions()
+    let last = load_last_choice()
+    let host = read_hostname()
+    let bat = dms.services.read_battery()
+    let app = GreeterApp.new(preview, move cfg, host, bat, move users, move sessions, last)
+    // Apply font families + pure font_scale (HiDPI crispness is handled by Pixmap.dpr + wp_viewporter!).
+    dms.ui.set_font_families(app.cfg.theme.font_family, app.cfg.theme.font_mono)
+    dms.ui.set_font_scale(app.cfg.theme.font_scale)
+    if app.cfg.theme.wallpaper_path is .Some(wp) {
+        if dms.ui.extract_wallpaper_seed(wp) is .Some(seed) {
+            app.set_dynamic_seed(.Some(seed))
+        }
+    }
+    run_live_greeter(mut app, !windowed)
+}

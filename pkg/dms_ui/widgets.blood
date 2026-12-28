@@ -1,0 +1,307 @@
+namespace dms.ui
+
+@derive(Eq, Show)
+pub struct HitTarget {
+    pub id: str
+    pub rect: Rect
+}
+
+/// Reusable Z-ordered hit-test registry cleared every frame with zero retained garbage.
+pub struct HitMap {
+    pub targets: Vec<HitTarget>
+}
+
+pub fn HitMap.new() -> HitMap {
+    HitMap { targets: Vec.with_capacity<HitTarget>(32) }
+}
+
+pub fn HitMap.clear(mut hm: HitMap) {
+    hm.targets.clear()
+}
+
+pub fn HitMap.push(mut hm: HitMap, move id: str, rect: Rect) {
+    hm.targets.push(HitTarget { id: move id, rect })
+}
+
+/// Hit-test from top-most (last pushed) to bottom-most, returning a borrowed view of the hit ID.
+pub fn HitMap.hit_test(hm: HitMap, px: f32, py: f32) -> Option<view str> {
+    let n = hm.targets.len()
+    loop (i: u64 = n) {
+        if i == 0 {
+            break .None
+        }
+        let idx = i - 1
+        if hm.targets[idx].rect.contains(px, py) {
+            break .Some(hm.targets[idx].id)
+        }
+        continue(idx)
+    }
+}
+
+/// Find the rect of a registered target ID (used for interactive slider drag calculations).
+pub fn HitMap.find_rect(hm: HitMap, id: str) -> Option<Rect> {
+    let n = hm.targets.len()
+    loop (i: u64 = n) {
+        if i == 0 {
+            break .None
+        }
+        let idx = i - 1
+        if hm.targets[idx].id == id {
+            break .Some(hm.targets[idx].rect)
+        }
+        continue(idx)
+    }
+}
+
+/// Draw a frosted glass container with subtle 1px border (Tinycast + DMS Material 3 aesthetic).
+pub fn draw_glass_panel(
+    mut pm: Pixmap,
+    rect: Rect,
+    radius: f32,
+    palette: dms.core.ThemePalette,
+) {
+    pm.fill_rounded_rect(rect, radius, palette.glass_surface)
+    pm.stroke_rounded_rect(rect, radius, 1.0, palette.glass_border)
+}
+
+/// Draw an elevated frosted glass panel with soft ambient drop shadow + crisp 1px rim highlight.
+pub fn draw_glass_panel_elevated(
+    mut pm: Pixmap,
+    rect: Rect,
+    radius: f32,
+    palette: dms.core.ThemePalette,
+) {
+    let shadow_alpha: f32 = if palette.is_light { 0.14 } else { 0.36 }
+    pm.draw_soft_shadow(rect, radius, 22.0, 8.0, shadow_alpha)
+    pm.fill_rounded_rect(rect, radius, palette.glass_surface)
+    pm.stroke_rounded_rect(rect, radius, 1.0, palette.glass_border)
+}
+
+@derive(Copy, Eq, Show)
+pub struct PanelSurfaceOptions {
+    pub style: dms.core.PanelStyle = .Frosted
+    pub screen_x: f32 = 0.0
+    pub screen_y: f32 = 0.0
+    pub out_w: f32 = 1280.0
+    pub out_h: f32 = 720.0
+    pub alpha: f32 = 1.0
+    pub sample_existing: bool = true
+}
+
+/// Draw a panel surface respecting `PanelStyle` (`Solid`, `Frosted`, or true optical `LiquidGlass`).
+/// `LiquidGlass` uses a fast O(1) half-res separable box blur, curved-bevel refraction with chromatic dispersion,
+/// Fresnel specular rim, and luminance-adaptive contrast scrim so foreground text stays razor-sharp!
+pub fn draw_panel_surface(
+    mut pm: Pixmap,
+    rect: Rect,
+    radius: f32,
+    palette: dms.core.ThemePalette,
+    options: PanelSurfaceOptions,
+) needs { FontNative } {
+    let a = std.f32.clamp(options.alpha, 0.0, 1.0)
+    if a <= 0.01 {
+        return
+    }
+    let shadow_alpha: f32 = (if palette.is_light { 0.16 } else { 0.40 }) * a
+    match options.style {
+        .Solid => {
+            pm.draw_soft_shadow_native(rect, radius, 20.0, 7.0, shadow_alpha)
+            let solid_bg = palette.surface_container.with_alpha(a)
+            pm.fill_rounded_rect_native(rect, radius, solid_bg)
+            pm.stroke_rounded_rect_native(rect, radius, 1.0, palette.outline_variant.mul_alpha(0.65 * a))
+        }
+        .Frosted => {
+            if options.sample_existing {
+                pm.draw_soft_shadow_native(rect, radius, 22.0, 8.0, shadow_alpha)
+                pm.fill_rounded_rect_native(rect, radius, palette.glass_surface)
+                pm.stroke_rounded_rect_native(rect, radius, 1.0, palette.glass_border)
+            } else {
+                // Live Wayland GPU-blurred frosted glass (translucent milk/obsidian surface + crisp 1px rim)
+                let frost_a: f32 = (if palette.is_light { 0.72 } else { 0.68 }) * a
+                let frost_bg = if palette.is_light {
+                    palette.surface_container_lowest.with_alpha(frost_a)
+                } else {
+                    palette.surface_container_low.with_alpha(frost_a)
+                }
+                pm.fill_rounded_rect_native(rect, radius, frost_bg)
+                pm.stroke_rounded_rect_native(rect, radius, 1.2, palette.outline_variant.mul_alpha(0.55 * a))
+            }
+        }
+        .LiquidGlass => {
+            if options.sample_existing {
+                pm.draw_soft_shadow_native(rect, radius, 26.0, 9.0, shadow_alpha * 1.12)
+            }
+            let tint = if palette.is_light {
+                palette.surface_container_lowest
+            } else {
+                palette.surface_container_low
+            }
+            let tint_rgba: u32 = (tint.r.to_u32() << 24) | (tint.g.to_u32() << 16) | (tint.b.to_u32() << 8) | 255u32
+            let acc = palette.primary
+            let acc_rgba: u32 = (acc.r.to_u32() << 24) | (acc.g.to_u32() << 16) | (acc.b.to_u32() << 8) | 255u32
+            let total = pm.pixels.len()
+            let s = pm.dpr
+            let ok = FontNative.render_liquid_glass(
+                mut pm.pixels.slice_mut(0, total),
+                pm.phys_w,
+                pm.phys_h,
+                rect.x * s,
+                rect.y * s,
+                rect.w * s,
+                rect.h * s,
+                radius * s,
+                options.screen_x * s,
+                options.screen_y * s,
+                options.out_w * s,
+                options.out_h * s,
+                tint_rgba,
+                acc_rgba,
+                if palette.is_light { 1 } else { 0 },
+                a,
+                if options.sample_existing { 1 } else { 0 },
+            )
+            if ok == 0 {
+                pm.fill_rounded_rect(rect, radius, palette.glass_surface)
+                pm.stroke_rounded_rect(rect, radius, 1.0, palette.glass_border)
+            }
+        }
+    }
+}
+
+/// Draw an elevated Material 3 card container.
+pub fn draw_card(
+    mut pm: Pixmap,
+    rect: Rect,
+    radius: f32,
+    palette: dms.core.ThemePalette,
+) needs { FontNative } {
+    pm.fill_rounded_rect_native(rect, radius, palette.surface_container)
+    pm.stroke_rounded_rect_native(rect, radius, 1.0, palette.outline_variant.mul_alpha(0.45))
+}
+
+/// Draw a pill button with crisp FreeType typography.
+pub fn draw_pill_ft(
+    mut pm: Pixmap,
+    rect: Rect,
+    bg: dms.core.Color,
+    border: dms.core.Color,
+    label: str,
+    fg: dms.core.Color,
+    font_px: f32,
+    bold: bool,
+) needs { FontNative } {
+    let radius = rect.h * 0.5
+    pm.fill_rounded_rect_native(rect, radius, bg)
+    if border.a > 0 {
+        pm.stroke_rounded_rect_native(rect, radius, 1.0, border)
+    }
+    pm.draw_text_ft(label, rect, font_px, bold, fg, .Center)
+}
+
+/// Draw a Tinycast-style keyboard shortcut keycap badge with FreeType typography.
+pub fn draw_keycap_ft(
+    mut pm: Pixmap,
+    rect: Rect,
+    label: str,
+    palette: dms.core.ThemePalette,
+) needs { FontNative } {
+    pm.fill_rounded_rect_native(rect, 6.0, palette.glass_keycap_bg)
+    pm.stroke_rounded_rect_native(rect, 6.0, 1.0, palette.glass_border)
+    let font_px = std.f32.clamp(rect.h * 0.52, 9.5, 12.0)
+    pm.draw_text_ft(label, rect, font_px, true, palette.on_surface_variant, .Center)
+}
+
+/// Visual highlight state for a workspace indicator (makes active+urgent priority explicit).
+@derive(Copy, Eq, Show)
+pub enum WorkspaceVisualState {
+    Inactive
+    Active
+    Urgent
+}
+
+/// Draw a workspace indicator pill/dot/line/card with FreeType typography.
+pub fn draw_workspace_indicator_ft(
+    mut pm: Pixmap,
+    rect: Rect,
+    style: dms.core.WorkspaceIndicatorStyle,
+    state: WorkspaceVisualState,
+    label: str,
+    palette: dms.core.ThemePalette,
+) needs { FontNative } {
+    let bg = match state {
+        .Urgent => palette.error
+        .Active => palette.primary
+        .Inactive => palette.surface_container_highest
+    }
+    let fg = match state {
+        .Urgent => palette.on_error
+        .Active => palette.on_primary
+        .Inactive => palette.on_surface_variant
+    }
+    let active = state is .Active
+
+    match style {
+        .Pills => draw_pill_ft(mut pm, rect, bg, dms.core.COLOR_TRANSPARENT, label, fg, 11.0, active)
+        .Dots => {
+            let r = if active { rect.h * 0.34 } else { rect.h * 0.22 }
+            pm.fill_circle_native(rect.center_x(), rect.center_y(), r, bg)
+        }
+        .Lines => {
+            let lh = if active { 4.0 } else { 2.5 }
+            let bar = Rect.new(rect.x + 2.0, rect.center_y() - lh * 0.5, std.f32.max(rect.w - 4.0, 4.0), lh)
+            pm.fill_rounded_rect_native(bar, lh * 0.5, bg)
+        }
+        .Cards => {
+            pm.fill_rounded_rect_native(rect, 6.0, bg)
+            pm.draw_text_ft(label, rect, 11.0, active, fg, .Center)
+        }
+    }
+}
+
+/// Draw a Material 3 toggle switch (`progress` in 0.0..=1.0 animated by a Spring).
+pub fn draw_toggle_switch(
+    mut pm: Pixmap,
+    rect: Rect,
+    progress: f32,
+    palette: dms.core.ThemePalette,
+) needs { FontNative } {
+    let t = std.f32.clamp(progress, 0.0, 1.0)
+    let track_bg = palette.surface_container_highest.lerp(palette.primary, t)
+    let r = rect.h * 0.5
+    pm.fill_rounded_rect_native(rect, r, track_bg)
+    let thumb_r = rect.h * 0.36
+    let travel = std.f32.max(rect.w - rect.h, 0.0)
+    let cx = rect.x + r + travel * t
+    let cy = rect.center_y()
+    let thumb_color = palette.outline.lerp(palette.on_primary, t)
+    pm.fill_circle_native(cx, cy, thumb_r, thumb_color)
+}
+
+/// Draw a horizontal Material 3 slider (`value` in 0.0..=1.0).
+/// Insets track endpoints by knob radius so the knob never overhangs the interactive hit rect.
+pub fn draw_slider(
+    mut pm: Pixmap,
+    rect: Rect,
+    value: f32,
+    palette: dms.core.ThemePalette,
+) needs { FontNative } {
+    let v = std.f32.clamp(value, 0.0, 1.0)
+    let knob_r = std.f32.max(rect.h * 0.42, 6.0)
+    let track_x = rect.x + knob_r
+    let track_w = std.f32.max(rect.w - knob_r * 2.0, 4.0)
+    let track_h = std.f32.max(rect.h * 0.32, 4.0)
+    let track_y = rect.center_y() - track_h * 0.5
+    let track = Rect.new(track_x, track_y, track_w, track_h)
+    pm.fill_rounded_rect_native(track, track_h * 0.5, palette.surface_container_highest)
+
+    if v > 0.001 {
+        let fill_w = std.f32.min(track_w * v, track_w)
+        if fill_w >= 1.0 {
+            let fill_rect = Rect.new(track_x, track_y, fill_w, track_h)
+            pm.fill_rounded_rect_native(fill_rect, std.f32.min(track_h * 0.5, fill_w * 0.5), palette.primary)
+        }
+    }
+
+    let knob_x = track_x + track_w * v
+    pm.fill_circle_native(knob_x, rect.center_y(), knob_r, palette.on_surface)
+}

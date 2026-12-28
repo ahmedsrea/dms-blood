@@ -1,0 +1,196 @@
+#!/usr/bin/env bash
+# Launches Niri using your existing ~/.config/niri settings (displays, input, animations,
+# layout, rules, misc) while replacing Noctalia with pure-Blood dms-blood — without modifying
+# your ~/.config/niri files, so booting "Niri (Noctalia)" and "Niri (DMS-RS)" stay 100% untouched.
+set -euo pipefail
+
+if [ "${1:-}" != "--dry-run" ]; then
+    printf '\033[2J\033[H\033[?25l' 2>/dev/null || true
+    if [ -z "${DMS_BLOOD_LOG:-}" ]; then
+        exec >/dev/null 2>&1
+    fi
+fi
+
+export PATH="/usr/local/bin:${HOME}/.local/bin:${PATH}"
+
+if [ "${1:-}" = "--dry-run" ]; then
+    OUT_DIR="$(mktemp -d -t dms-blood-dryrun.XXXXXX)"
+    chmod 700 "${OUT_DIR}"
+    trap 'rm -rf "${OUT_DIR}"' EXIT INT TERM
+else
+    OUT_DIR="${XDG_CACHE_HOME:-${HOME}/.cache}/dms-blood/niri-overlay"
+    mkdir -p "${OUT_DIR}"
+    chmod 700 "${OUT_DIR}"
+fi
+
+USER_CFG="${DMS_BLOOD_USER_CFG:-${HOME}/.config/niri/cfg}"
+GEN_CFG="${OUT_DIR}/config.kdl"
+GEN_AUTOSTART="${OUT_DIR}/autostart.kdl"
+GEN_KEYBINDS="${OUT_DIR}/keybinds.kdl"
+STAMP_FILE="${OUT_DIR}/valid.stamp"
+
+if [ -x /usr/local/bin/dms-blood ]; then
+    DMS_BIN="/usr/local/bin/dms-blood"
+else
+    DMS_BIN="$(command -v dms-blood 2>/dev/null || echo /usr/local/bin/dms-blood)"
+fi
+
+FINGERPRINT="${DMS_BIN}"
+for src in "$0" "${USER_CFG}/autostart.kdl" "${USER_CFG}/keybinds.kdl" \
+           "${USER_CFG}/animation.kdl" "${USER_CFG}/input.kdl" "${USER_CFG}/display.kdl" \
+           "${USER_CFG}/layout.kdl" "${USER_CFG}/rules.kdl" "${USER_CFG}/misc.kdl"; do
+    if [ -e "${src}" ]; then
+        FINGERPRINT="${FINGERPRINT}|$(stat -c '%Y:%s' "${src}" 2>/dev/null || echo 0)"
+    fi
+done
+
+CACHE_HIT=0
+if [ "${1:-}" != "--dry-run" ] && [ -f "${GEN_CFG}" ] && [ -f "${STAMP_FILE}" ]; then
+    if [ "$(cat "${STAMP_FILE}" 2>/dev/null || true)" = "${FINGERPRINT}" ]; then
+        CACHE_HIT=1
+    fi
+fi
+
+if [ "${CACHE_HIT}" -eq 0 ]; then
+    # 1. Generate autostart.kdl (keep your other startup apps, swap noctalia/dms-rs -> dms-blood)
+    {
+        if [ -f "${USER_CFG}/autostart.kdl" ]; then
+            grep -viE 'noctalia|dms-rs' "${USER_CFG}/autostart.kdl" || true
+        fi
+        echo "spawn-at-startup \"${DMS_BIN}\""
+    } > "${GEN_AUTOSTART}"
+
+    # 2. Generate keybinds.kdl (merge inside single `binds { ... }` block)
+    DMS_BIND_LINES='    Mod+Space             hotkey-overlay-title="Open App Launcher: dms-blood" { spawn "dms-blood" "ctl" "toggle-launcher"; }
+    Mod+S                 hotkey-overlay-title="Open Control Center: dms-blood" { spawn "dms-blood" "ctl" "toggle-control-center"; }
+    Mod+Shift+S           hotkey-overlay-title="Open Settings: dms-blood" { spawn "dms-blood" "ctl" "toggle-settings"; }
+    Mod+Shift+Return      hotkey-overlay-title="Open Wallpaper Picker: dms-blood" { spawn "dms-blood" "ctl" "toggle-wallpaper"; }
+    Mod+Alt+L             hotkey-overlay-title="Lock Screen: dms-blood" { spawn "dms-blood" "ctl" "lock"; }
+    Mod+Shift+Q           hotkey-overlay-title="Session Menu: dms-blood" { spawn "dms-blood" "ctl" "toggle-power-menu"; }
+    Mod+V                 hotkey-overlay-title="Clipboard History: dms-blood" { spawn "dms-blood" "ctl" "clipboard"; }
+    Mod+N                 hotkey-overlay-title="Notifications: dms-blood" { spawn "dms-blood" "ctl" "toggle-notifications"; }
+    Alt+Tab               hotkey-overlay-title="Window Switcher: dms-blood" { spawn "dms-blood" "ctl" "window-switcher-next"; }
+    XF86AudioRaiseVolume  allow-when-locked=true { spawn "dms-blood" "ctl" "volume-up"; }
+    XF86AudioLowerVolume  allow-when-locked=true { spawn "dms-blood" "ctl" "volume-down"; }
+    XF86AudioMute         allow-when-locked=true { spawn "dms-blood" "ctl" "volume-mute"; }
+    XF86AudioMicMute      allow-when-locked=true { spawn "dms-blood" "ctl" "mic-mute"; }
+    XF86AudioPlay         allow-when-locked=true { spawn "dms-blood" "ctl" "media-play"; }
+    XF86AudioPause        allow-when-locked=true { spawn "dms-blood" "ctl" "media-play"; }
+    XF86AudioNext         allow-when-locked=true { spawn "dms-blood" "ctl" "media-next"; }
+    XF86AudioPrev         allow-when-locked=true { spawn "dms-blood" "ctl" "media-prev"; }
+    XF86MonBrightnessUp   allow-when-locked=true { spawn "dms-blood" "ctl" "brightness-up"; }
+    XF86MonBrightnessDown allow-when-locked=true { spawn "dms-blood" "ctl" "brightness-down"; }'
+
+    if [ -f "${USER_CFG}/keybinds.kdl" ] && grep -q '^[[:space:]]*binds[[:space:]]*{' "${USER_CFG}/keybinds.kdl"; then
+        awk -v ins="${DMS_BIND_LINES}" '
+            BEGIN { IGNORECASE = 1 }
+            /noctalia|dms-rs/ { next }
+            {
+                lines[++n] = $0
+                line = $0
+                sub(/^[[:space:]]+/, "", line)
+                if (line != "" && line !~ /^(\/\/|\/-|\/\*|binds[[:space:]]*\{|\})/) {
+                    split(line, parts, /[[:space:]]+/)
+                    if (parts[1] != "") {
+                        existing[tolower(parts[1])] = 1
+                    }
+                }
+            }
+            END {
+                last_close = 0
+                for (i = n; i >= 1; i--) {
+                    if (lines[i] ~ /^[[:space:]]*}[[:space:]]*$/) {
+                        last_close = i
+                        break
+                    }
+                }
+                m = split(ins, dms_lines, "\n")
+                for (i = 1; i <= n; i++) {
+                    if (i == last_close) {
+                        for (j = 1; j <= m; j++) {
+                            dl = dms_lines[j]
+                            sub(/^[[:space:]]+/, "", dl)
+                            split(dl, dp, /[[:space:]]+/)
+                            if (dp[1] != "" && !(tolower(dp[1]) in existing)) {
+                                print dms_lines[j]
+                                existing[tolower(dp[1])] = 1
+                            }
+                        }
+                    }
+                    print lines[i]
+                }
+            }
+        ' "${USER_CFG}/keybinds.kdl" > "${GEN_KEYBINDS}"
+    else
+        printf 'binds {\n%s\n}\n' "${DMS_BIND_LINES}" > "${GEN_KEYBINDS}"
+    fi
+
+    # 3. Assemble top-level overlay config.kdl
+    {
+        for f in animation.kdl input.kdl display.kdl layout.kdl rules.kdl misc.kdl; do
+            if [ -f "${USER_CFG}/${f}" ]; then
+                echo "include \"${USER_CFG}/${f}\""
+            fi
+        done
+        echo "include \"${GEN_AUTOSTART}\""
+        echo "include \"${GEN_KEYBINDS}\""
+        cat <<'EOF'
+
+layer-rule {
+    match namespace="^dms-wallpaper$"
+    place-within-backdrop true
+}
+
+layer-rule {
+    match namespace="^dms-panel$"
+    geometry-corner-radius 24
+    background-effect {
+        blur true
+        xray false
+    }
+}
+
+layer-rule {
+    match namespace="^dms-(bar|osd|greeter|click-shield)$"
+    background-effect {
+        blur false
+        xray false
+    }
+}
+EOF
+    } > "${GEN_CFG}"
+
+    if [ "${1:-}" = "--dry-run" ]; then
+        niri validate -c "${GEN_CFG}"
+        exit $?
+    fi
+
+    # 4. Validate generated config BEFORE starting Niri (never lock user out!)
+    if niri validate -c "${GEN_CFG}" >"${OUT_DIR}/validate-error.log" 2>&1; then
+        rm -f "${OUT_DIR}/validate-error.log"
+        printf '%s' "${FINGERPRINT}" > "${STAMP_FILE}"
+    else
+        rm -f "${STAMP_FILE}"
+        systemctl --user unset-environment NIRI_CONFIG 2>/dev/null || true
+        exec /usr/bin/niri-session
+    fi
+fi
+
+export NIRI_CONFIG="${GEN_CFG}"
+export XDG_SESSION_TYPE="${XDG_SESSION_TYPE:-wayland}"
+export XDG_CURRENT_DESKTOP="${XDG_CURRENT_DESKTOP:-niri}"
+export XDG_SESSION_DESKTOP="${XDG_SESSION_DESKTOP:-niri}"
+
+if command -v systemctl >/dev/null 2>&1 && systemctl --user list-unit-files niri.service >/dev/null 2>&1; then
+    systemctl --user import-environment NIRI_CONFIG PATH XDG_SESSION_TYPE XDG_CURRENT_DESKTOP XDG_SESSION_DESKTOP XDG_SESSION_ID 2>/dev/null || true
+    if command -v dbus-update-activation-environment >/dev/null 2>&1; then
+        dbus-update-activation-environment --systemd NIRI_CONFIG PATH XDG_SESSION_TYPE XDG_CURRENT_DESKTOP XDG_SESSION_DESKTOP XDG_SESSION_ID >/dev/null 2>&1 &
+    fi
+    systemctl --user --wait start niri.service
+    status=$?
+    systemctl --user start --job-mode=replace-irreversibly niri-shutdown.target 2>/dev/null || true
+    systemctl --user unset-environment NIRI_CONFIG WAYLAND_DISPLAY DISPLAY XDG_SESSION_TYPE XDG_CURRENT_DESKTOP NIRI_SOCKET 2>/dev/null || true
+    exit "${status}"
+else
+    exec niri -c "${GEN_CFG}" --session
+fi

@@ -1,0 +1,348 @@
+namespace dms.greeter
+
+@derive(Copy, Eq, Show)
+pub enum AuthMessageType {
+    Visible
+    Secret
+    Info
+    Error
+}
+
+@derive(Copy, Eq, Show)
+pub enum ErrorType {
+    AuthError
+    Error
+}
+
+@derive(Eq, Show)
+pub enum GreetdRequest {
+    CreateSession { username: str }
+    PostAuthMessageResponse { response: Option<str> }
+    StartSession { cmd: Vec<str>, env: Vec<str> }
+    CancelSession
+}
+
+@derive(Eq, Show)
+pub enum GreetdResponse {
+    Success
+    Error { error_type: ErrorType, description: str }
+    AuthMessage { auth_message_type: AuthMessageType, auth_message: str }
+}
+
+@derive(Eq, Show)
+pub enum AsyncAuthPoll {
+    Idle
+    InProgress
+    Succeeded
+    Failed { message: str }
+}
+
+priv fn push_json_str(mut out: std.bytes.Bytes, s: str) {
+    std.json.push_str_with(mut out, s, std.json.PutStrOptions {})
+}
+
+priv fn push_json_str_array(mut out: std.bytes.Bytes, items: Vec<str>) {
+    out.push_byte('[')
+    for i in 0..items.len() {
+        if i > 0 {
+            out.push_byte(',')
+        }
+        push_json_str(mut out, items[i])
+    }
+    out.push_byte(']')
+}
+
+/// Encode `StartSession` JSON body for the non-blocking background greetd worker.
+pub fn encode_start_session_json(cmd: Vec<str>, env: Vec<str>) -> str {
+    let body = std.bytes.Bytes.with_capacity(128)
+    body.push_str("{\"type\":\"start_session\",\"cmd\":")
+    push_json_str_array(mut body, cmd)
+    body.push_str(",\"env\":")
+    push_json_str_array(mut body, env)
+    body.push_byte('}')
+    body.to_str() ?? ""
+}
+
+/// Encode a `GreetdRequest` into a 4-byte LE length-prefixed UTF-8 JSON frame (wire-compatible with greetd).
+pub fn encode_greetd_frame(req: GreetdRequest) -> std.bytes.Bytes {
+    let body = std.bytes.Bytes.with_capacity(128)
+    match req {
+        .CreateSession { username } => {
+            body.push_str("{\"type\":\"create_session\",\"username\":")
+            push_json_str(mut body, username)
+            body.push_byte('}')
+        }
+        .PostAuthMessageResponse { response } => {
+            body.push_str("{\"type\":\"post_auth_message_response\",\"response\":")
+            if response is .Some(r) {
+                push_json_str(mut body, r)
+            } else {
+                body.push_str("null")
+            }
+            body.push_byte('}')
+        }
+        .StartSession { cmd, env } => {
+            body.push_str("{\"type\":\"start_session\",\"cmd\":")
+            push_json_str_array(mut body, cmd)
+            body.push_str(",\"env\":")
+            push_json_str_array(mut body, env)
+            body.push_byte('}')
+        }
+        .CancelSession => {
+            body.push_str("{\"type\":\"cancel_session\"}")
+        }
+    }
+    let frame = std.bytes.Bytes.with_capacity(4 + body.len())
+    frame.push_u32_le(body.len().to_u32())
+    frame.push_bytes(body.view_of())
+    frame
+}
+
+/// Decode a UTF-8 JSON greetd response payload using zero-copy `std.json.Cursor`.
+pub fn decode_greetd_response(json_bytes: [u8]) -> GreetdResponse fails { std.json.Bad } {
+    let cur = std.json.Cursor.new(json_bytes)
+    let kind = cur.field("type")?.as_str()?
+    match kind {
+        "success" => .Success
+        "error" => {
+            let et_raw = cur.str_or("error_type", "error")?
+            let et: ErrorType = if et_raw == "auth_error" { .AuthError } else { .Error }
+            let desc = cur.str_or("description", "")?
+            .Error { error_type: et, description: move desc }
+        }
+        "auth_message" => {
+            let mt_raw = cur.str_or("auth_message_type", "info")?
+            let mt: AuthMessageType = match mt_raw {
+                "visible" => .Visible
+                "secret" => .Secret
+                "error" => .Error
+                _ => .Info
+            }
+            let msg = cur.str_or("auth_message", "")?
+            .AuthMessage { auth_message_type: mt, auth_message: move msg }
+        }
+        _ => .Error { error_type: .Error, description: "unknown greetd response type: ${kind}" }
+    }
+}
+
+/// Launch non-blocking background greetd authentication over `$GREETD_SOCK` with poll deadlines + password zeroization.
+pub fn start_auth_async(
+    username: str,
+    password: str,
+    cmd: Vec<str>,
+    env: Vec<str>,
+) -> Option<str> needs { std.sys.Env, dms.services.SysNative } {
+    let .Some(sock) = std.sys.Env.var("GREETD_SOCK") else {
+        return .Some("GREETD_SOCK is not set (run via greetd or use --preview)")
+    }
+    if sock.trim().is_empty() {
+        return .Some("GREETD_SOCK is empty")
+    }
+    let framed = encode_greetd_frame(.StartSession { cmd: cmd.clone(), env: env.clone() })
+    let fb = framed.view_of()
+    let start_json = if fb.len() > 4 { fb[4..fb.len()] } else { fb }
+    let pw_buf = std.bytes.Bytes.with_capacity(password.len())
+    pw_buf.push_str(password)
+    let rc = dms.services.SysNative.greetd_start_async(sock.trim(), username, pw_buf.view_of(), start_json)
+    dms.services.zeroize_bytes(mut pw_buf)
+    if rc == 1 {
+        return .None
+    }
+    match rc {
+        -1 => .Some("Authentication already in progress")
+        -2 => .Some("Invalid greetd socket path")
+        -3 => .Some("Invalid username")
+        -4 => .Some("Password exceeds maximum length")
+        -5 => .Some("Invalid session launch command")
+        -6 => .Some("Failed to spawn authentication worker")
+        _ => .Some("Failed to start authentication")
+    }
+}
+
+/// Request cancellation of any in-flight background greetd authentication attempt.
+pub fn cancel_auth_async() needs { dms.services.SysNative } {
+    dms.services.SysNative.greetd_cancel_async()
+}
+
+/// Non-blocking poll for completion of an active background greetd authentication attempt.
+pub fn poll_auth_async() -> AsyncAuthPoll needs { dms.services.SysNative } {
+    let err_buf = Vec.filled<u8>(256, 0u8)
+    let code = dms.services.SysNative.greetd_poll_async(mut err_buf.slice_mut(0, err_buf.len()))
+    match code {
+        1 => .InProgress
+        2 => .Succeeded
+        3 => {
+            let len: u64 = 0
+            while len < err_buf.len() && err_buf[len] != 0u8 {
+                len += 1
+            }
+            let slice = err_buf.view_of()[0..len]
+            if (try decode_greetd_response(slice)).ok() is .Some(decoded) {
+                match move decoded {
+                    .Error { description, .. } => {
+                        return .Failed { message: if description.is_empty() { "Authentication failed" } else { move description } }
+                    }
+                    _ => ()
+                }
+            }
+            let msg = (try std.text.from_utf8_slice(slice)).ok() ?? "Authentication failed"
+            .Failed { message: if msg.is_empty() { "Authentication failed" } else { move msg } }
+        }
+        _ => .Idle
+    }
+}
+
+priv fn read_exact_bytes_timeout(
+    fd: std.os.Fd,
+    count: u64,
+    timeout_ms: i32,
+) -> std.bytes.Bytes needs { std.sys.Net, dms.services.SysNative } fails { std.sys.IoError } {
+    let buf = std.bytes.Bytes.with_capacity(count)
+    let deadline_ns = std.perf.now_ns() + timeout_ms.to_u64() * 1_000_000u64
+    while buf.len() < count {
+        let now_ns = std.perf.now_ns()
+        if now_ns >= deadline_ns {
+            fail std.sys.io(std.sys.IoKind.TimedOut, "timed out reading from GREETD_SOCK")
+        }
+        let rem_ms = ((deadline_ns - now_ns) / 1_000_000u64).to_i32()
+        let ready = dms.services.poll_fd_ready(fd, if rem_ms < 1 { 1 } else { rem_ms }, false)
+        if ready <= 0 {
+            fail std.sys.io(std.sys.IoKind.TimedOut, "GREETD_SOCK read error or timeout")
+        }
+        let rem = count - buf.len()
+        let n = std.sys.Net.recv_upto(fd, mut buf, rem)?
+        if n == 0 {
+            fail std.sys.io_of(std.os.ECONNRESET, "unexpected EOF on GREETD_SOCK")
+        }
+    }
+    buf
+}
+
+priv fn roundtrip(
+    fd: std.os.Fd,
+    req: GreetdRequest,
+) -> GreetdResponse needs { std.sys.Net, dms.services.SysNative } fails { std.sys.IoError, std.json.Bad } {
+    let frame = encode_greetd_frame(req)
+    let send_res = try dms.services.send_all_timeout(fd, frame, 15_000)
+    dms.services.zeroize_bytes(mut frame)
+    send_res?
+    let hdr = read_exact_bytes_timeout(fd, 4, 15_000)?
+    let hb = hdr.view_of()
+    let len: u64 = hb[0].to_u64()
+        | (hb[1].to_u64() << 8)
+        | (hb[2].to_u64() << 16)
+        | (hb[3].to_u64() << 24)
+    if len == 0 || len > 1_048_576 {
+        fail std.sys.io_of(std.os.EINVAL, "invalid greetd IPC frame length")
+    }
+    let body = read_exact_bytes_timeout(fd, len, 15_000)?
+    decode_greetd_response(body.view_of())?
+}
+
+priv fn cancel_session_quiet(fd: std.os.Fd) needs { std.sys.Net, dms.services.SysNative } {
+    let ok = try {
+        let _ = roundtrip(fd, .CancelSession)?
+        true
+    } catch {
+        std.sys.IoError { .. } | std.json.Bad { .. } => false
+    }
+    let _ = ok
+}
+
+@derive(Eq, Show)
+pub struct GreetdAuthError {
+    pub message: str
+}
+
+/// Complete greetd authentication against an explicit Unix socket path (used by tests and CLI helpers).
+pub fn authenticate_and_start_on_socket(
+    sock: str,
+    username: str,
+    password: str,
+    cmd: Vec<str>,
+    env: Vec<str>,
+) needs { std.sys.Unix, std.sys.Net, dms.services.SysNative } fails { GreetdAuthError } {
+    if sock.is_empty() {
+        fail GreetdAuthError { message: "GREETD_SOCK is empty" }
+    }
+    let fd = try { std.sys.Unix.connect(sock)? } catch {
+        std.sys.IoError { .. } => fail GreetdAuthError { message: "Could not connect to greetd socket" }
+    }
+    defer {
+        std.sys.Net.close_quiet(move fd)
+    }
+
+    let resp = try { roundtrip(fd, .CreateSession { username: username.clone() })? } catch {
+        std.sys.IoError { .. } | std.json.Bad { .. } => {
+            fail GreetdAuthError { message: "greetd CreateSession failed" }
+        }
+    }
+
+    let password_sent = false
+    let steps: u64 = 0
+    loop {
+        steps += 1
+        if steps > 12 {
+            cancel_session_quiet(fd)
+            fail GreetdAuthError { message: "Too many authentication prompts" }
+        }
+        match move resp {
+            .Success => break
+            .Error { error_type, description } => {
+                cancel_session_quiet(fd)
+                let msg = match error_type {
+                    .AuthError => if description.is_empty() { "Incorrect password" } else { move description }
+                    .Error => move description
+                }
+                fail GreetdAuthError { message: move msg }
+            }
+            .AuthMessage { auth_message_type, auth_message } => {
+                let answer: Option<str> = match auth_message_type {
+                    .Secret => {
+                        if password_sent {
+                            cancel_session_quiet(fd)
+                            fail GreetdAuthError { message: "Incorrect password" }
+                        }
+                        password_sent = true
+                        .Some(password.clone())
+                    }
+                    .Visible => {
+                        cancel_session_quiet(fd)
+                        let trimmed = auth_message.trim()
+                        let m = if trimmed.is_empty() {
+                            "Interactive visible PAM prompt is not supported"
+                        } else {
+                            "Unsupported visible PAM prompt: ${trimmed}"
+                        }
+                        fail GreetdAuthError { message: move m }
+                    }
+                    .Info | .Error => .None
+                }
+                resp = try { roundtrip(fd, .PostAuthMessageResponse { response: move answer })? } catch {
+                    std.sys.IoError { .. } | std.json.Bad { .. } => {
+                        cancel_session_quiet(fd)
+                        fail GreetdAuthError { message: "greetd auth response failed" }
+                    }
+                }
+            }
+        }
+    }
+
+    let start_resp = try { roundtrip(fd, .StartSession { cmd: cmd.clone(), env: env.clone() })? } catch {
+        std.sys.IoError { .. } | std.json.Bad { .. } => {
+            cancel_session_quiet(fd)
+            fail GreetdAuthError { message: "greetd StartSession failed" }
+        }
+    }
+    match move start_resp {
+        .Success => ()
+        .Error { description, .. } => {
+            cancel_session_quiet(fd)
+            fail GreetdAuthError { message: "Failed to start session: ${description}" }
+        }
+        .AuthMessage { auth_message, .. } => {
+            cancel_session_quiet(fd)
+            fail GreetdAuthError { message: "Unexpected auth challenge: ${auth_message}" }
+        }
+    }
+}

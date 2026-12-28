@@ -1,0 +1,26 @@
+Package {
+    name: "dms.wayland"
+    version: "0.1.0"
+    deps: [
+        Dep { name: "dms.core" }
+        Dep { name: "dms.ui", allow_ffi: true }
+        Dep { name: "dms.services", allow_ffi: true }
+    ]
+    ffi: Ffi {
+        symbols: ["dms_wl_*"]
+        linux: Link {
+            c_sources: [
+                "csrc/dms_wl.c",
+                "csrc/xdg-shell-protocol.c",
+                "csrc/wlr-layer-shell-protocol.c",
+                "csrc/ext-session-lock-protocol.c",
+                "csrc/viewporter-protocol.c",
+                "csrc/fractional-scale-v1-protocol.c",
+                "csrc/virtual-keyboard-unstable-v1-client-protocol.c",
+            ]
+            include_dirs: ["csrc"]
+            c_flags: ["-O3"]
+            libs: ["wayland-client", "xkbcommon"]
+        }
+    }
+}

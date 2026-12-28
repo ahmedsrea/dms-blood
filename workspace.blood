@@ -1,0 +1,11 @@
+Workspace {
+    members: [
+        "pkg/dms_core",
+        "pkg/dms_anim",
+        "pkg/dms_ui",
+        "pkg/dms_services",
+        "pkg/dms_wayland",
+        "apps/dms-blood",
+        "apps/dms-greeter",
+    ]
+}

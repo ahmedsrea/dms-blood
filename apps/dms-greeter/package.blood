@@ -1,0 +1,12 @@
+Package {
+    name: "dms.greeter"
+    version: "0.1.0"
+    entry: "dms.greeter.main"
+    deps: [
+        Dep { name: "dms.core" }
+        Dep { name: "dms.anim" }
+        Dep { name: "dms.ui", allow_ffi: true }
+        Dep { name: "dms.services", allow_ffi: true }
+        Dep { name: "dms.wayland", allow_ffi: true }
+    ]
+}

@@ -1,0 +1,249 @@
+namespace dms.ui
+
+@derive(Copy, Eq, Show)
+pub enum IconKind {
+    Search
+    Wifi
+    Bluetooth
+    VolumeHigh
+    VolumeMuted
+    Brightness
+    Battery
+    Bell
+    BellOff
+    Power
+    Restart
+    Suspend
+    Lock
+    Settings
+    Clipboard
+    Wallpaper
+    Play
+    Pause
+    Next
+    Prev
+    Sun
+    Moon
+    Close
+    Check
+    ChevronRight
+    ChevronLeft
+    AppGrid
+    Window
+    Logout
+    Calculator
+}
+
+priv fn icon_kind_code(kind: IconKind) -> i32 {
+    match kind {
+        .Search => 0
+        .Wifi => 1
+        .Bluetooth => 2
+        .VolumeHigh => 3
+        .VolumeMuted => 4
+        .Brightness => 5
+        .Battery => 6
+        .Bell => 7
+        .BellOff => 8
+        .Power => 9
+        .Restart => 10
+        .Suspend => 11
+        .Lock => 12
+        .Settings => 13
+        .Clipboard => 14
+        .Wallpaper => 15
+        .Play => 16
+        .Pause => 17
+        .Next => 18
+        .Prev => 19
+        .Sun => 20
+        .Moon => 21
+        .Close => 22
+        .Check => 23
+        .ChevronRight => 24
+        .ChevronLeft => 25
+        .AppGrid => 26
+        .Window => 27
+        .Logout => 28
+        .Calculator => 29
+    }
+}
+
+/// Render crisp Lucide/Tabler 24x24 SVG vector icons via Cairo + librsvg (with procedural fallback).
+pub fn draw_icon(mut pm: Pixmap, kind: IconKind, rect: Rect, color: dms.core.Color) needs { FontNative } {
+    if color.a == 0 || pm.phys_w == 0 || pm.phys_h == 0 {
+        return
+    }
+    let s_log = std.f32.min(rect.w, rect.h)
+    let sc = pm.dpr
+    let sz = s_log * sc
+    let ox = (rect.x + (rect.w - s_log) * 0.5) * sc
+    let oy = (rect.y + (rect.h - s_log) * 0.5) * sc
+    let rgba: u32 = (color.r.to_u32() << 24)
+        | (color.g.to_u32() << 16)
+        | (color.b.to_u32() << 8)
+        | color.a.to_u32()
+    let total = pm.pixels.len()
+    if FontNative.draw_ui_icon(mut pm.pixels.slice_mut(0, total), pm.phys_w, pm.phys_h, icon_kind_code(kind), ox, oy, sz, rgba) != 0 {
+        return
+    }
+    let cx = rect.center_x()
+    let cy = rect.center_y()
+    let s = s_log
+    let sw = std.f32.max(s * 0.11, 1.4)
+
+    match kind {
+        .Search => {
+            let r = s * 0.28
+            pm.stroke_circle(cx - s * 0.08, cy - s * 0.08, r, sw, color)
+            pm.draw_line(cx + s * 0.12, cy + s * 0.12, cx + s * 0.34, cy + s * 0.34, sw, color)
+        }
+        .Wifi => {
+            pm.fill_circle(cx, cy + s * 0.26, sw * 0.7, color)
+            pm.draw_line(cx - s * 0.16, cy + s * 0.08, cx, cy - s * 0.02, sw, color)
+            pm.draw_line(cx, cy - s * 0.02, cx + s * 0.16, cy + s * 0.08, sw, color)
+            pm.draw_line(cx - s * 0.32, cy - s * 0.08, cx, cy - s * 0.24, sw, color)
+            pm.draw_line(cx, cy - s * 0.24, cx + s * 0.32, cy - s * 0.08, sw, color)
+        }
+        .Bluetooth => {
+            pm.draw_line(cx, cy - s * 0.34, cx, cy + s * 0.34, sw, color)
+            pm.draw_line(cx, cy - s * 0.34, cx + s * 0.22, cy - s * 0.14, sw, color)
+            pm.draw_line(cx + s * 0.22, cy - s * 0.14, cx - s * 0.18, cy + s * 0.16, sw, color)
+            pm.draw_line(cx - s * 0.18, cy - s * 0.16, cx + s * 0.22, cy + s * 0.14, sw, color)
+            pm.draw_line(cx + s * 0.22, cy + s * 0.14, cx, cy + s * 0.34, sw, color)
+        }
+        .VolumeHigh => {
+            pm.fill_rounded_rect(Rect.new(cx - s * 0.34, cy - s * 0.12, s * 0.22, s * 0.24), 1.5, color)
+            pm.draw_line(cx - s * 0.12, cy - s * 0.12, cx + s * 0.04, cy - s * 0.28, sw, color)
+            pm.draw_line(cx + s * 0.04, cy - s * 0.28, cx + s * 0.04, cy + s * 0.28, sw, color)
+            pm.draw_line(cx + s * 0.04, cy + s * 0.28, cx - s * 0.12, cy + s * 0.12, sw, color)
+            pm.draw_line(cx + s * 0.20, cy - s * 0.14, cx + s * 0.26, cy, sw, color)
+            pm.draw_line(cx + s * 0.26, cy, cx + s * 0.20, cy + s * 0.14, sw, color)
+        }
+        .VolumeMuted => {
+            pm.fill_rounded_rect(Rect.new(cx - s * 0.34, cy - s * 0.12, s * 0.22, s * 0.24), 1.5, color)
+            pm.draw_line(cx + s * 0.06, cy - s * 0.16, cx + s * 0.32, cy + s * 0.16, sw, color)
+            pm.draw_line(cx + s * 0.32, cy - s * 0.16, cx + s * 0.06, cy + s * 0.16, sw, color)
+        }
+        .Brightness | .Sun => {
+            pm.stroke_circle(cx, cy, s * 0.18, sw, color)
+            pm.draw_line(cx, cy - s * 0.36, cx, cy - s * 0.28, sw, color)
+            pm.draw_line(cx, cy + s * 0.28, cx, cy + s * 0.36, sw, color)
+            pm.draw_line(cx - s * 0.36, cy, cx - s * 0.28, cy, sw, color)
+            pm.draw_line(cx + s * 0.28, cy, cx + s * 0.36, cy, sw, color)
+        }
+        .Moon | .Suspend => {
+            pm.fill_crescent(cx, cy, s * 0.34, color)
+        }
+        .Battery => {
+            pm.stroke_rounded_rect(Rect.new(cx - s * 0.36, cy - s * 0.20, s * 0.62, s * 0.40), 2.5, sw, color)
+            pm.fill_rounded_rect(Rect.new(cx + s * 0.28, cy - s * 0.10, s * 0.10, s * 0.20), 1.0, color)
+            pm.fill_rounded_rect(Rect.new(cx - s * 0.28, cy - s * 0.12, s * 0.36, s * 0.24), 1.5, color)
+        }
+        .Bell => {
+            pm.stroke_rounded_rect(Rect.new(cx - s * 0.22, cy - s * 0.28, s * 0.44, s * 0.44), s * 0.18, sw, color)
+            pm.draw_line(cx - s * 0.30, cy + s * 0.18, cx + s * 0.30, cy + s * 0.18, sw, color)
+            pm.fill_circle(cx, cy + s * 0.30, sw * 0.7, color)
+        }
+        .BellOff => {
+            pm.stroke_rounded_rect(Rect.new(cx - s * 0.22, cy - s * 0.28, s * 0.44, s * 0.44), s * 0.18, sw, color)
+            pm.draw_line(cx - s * 0.32, cy - s * 0.32, cx + s * 0.32, cy + s * 0.32, sw, color)
+        }
+        .Power => {
+            pm.stroke_circle(cx, cy + s * 0.04, s * 0.28, sw, color)
+            pm.draw_line(cx, cy - s * 0.34, cx, cy - s * 0.02, sw, color)
+        }
+        .Restart => {
+            pm.stroke_circle(cx, cy, s * 0.28, sw, color)
+            pm.draw_line(cx + s * 0.14, cy - s * 0.34, cx + s * 0.28, cy - s * 0.16, sw, color)
+            pm.draw_line(cx + s * 0.28, cy - s * 0.16, cx + s * 0.08, cy - s * 0.14, sw, color)
+        }
+        .Lock => {
+            pm.stroke_rounded_rect(Rect.new(cx - s * 0.26, cy - s * 0.04, s * 0.52, s * 0.38), 3.0, sw, color)
+            pm.stroke_rounded_rect(Rect.new(cx - s * 0.16, cy - s * 0.32, s * 0.32, s * 0.32), s * 0.14, sw, color)
+        }
+        .Settings => {
+            pm.stroke_circle(cx, cy, s * 0.15, sw, color)
+            pm.stroke_circle(cx, cy, s * 0.29, sw * 0.9, color)
+            let r0 = s * 0.29
+            let r1 = s * 0.39
+            let d0 = r0 * 0.707
+            let d1 = r1 * 0.707
+            pm.draw_line(cx, cy - r0, cx, cy - r1, sw, color)
+            pm.draw_line(cx, cy + r0, cx, cy + r1, sw, color)
+            pm.draw_line(cx - r0, cy, cx - r1, cy, sw, color)
+            pm.draw_line(cx + r0, cy, cx + r1, cy, sw, color)
+            pm.draw_line(cx - d0, cy - d0, cx - d1, cy - d1, sw, color)
+            pm.draw_line(cx + d0, cy - d0, cx + d1, cy - d1, sw, color)
+            pm.draw_line(cx - d0, cy + d0, cx - d1, cy + d1, sw, color)
+            pm.draw_line(cx + d0, cy + d0, cx + d1, cy + d1, sw, color)
+        }
+        .Clipboard => {
+            pm.stroke_rounded_rect(Rect.new(cx - s * 0.24, cy - s * 0.26, s * 0.48, s * 0.58), 3.0, sw, color)
+            pm.fill_rounded_rect(Rect.new(cx - s * 0.12, cy - s * 0.34, s * 0.24, s * 0.14), 2.0, color)
+        }
+        .Wallpaper => {
+            pm.stroke_rounded_rect(Rect.new(cx - s * 0.34, cy - s * 0.26, s * 0.68, s * 0.52), 3.0, sw, color)
+            pm.draw_line(cx - s * 0.26, cy + s * 0.18, cx - s * 0.06, cy - s * 0.06, sw, color)
+            pm.draw_line(cx - s * 0.06, cy - s * 0.06, cx + s * 0.10, cy + s * 0.10, sw, color)
+            pm.draw_line(cx + s * 0.10, cy + s * 0.10, cx + s * 0.26, cy - s * 0.02, sw, color)
+        }
+        .Play => {
+            pm.draw_line(cx - s * 0.18, cy - s * 0.26, cx + s * 0.26, cy, sw, color)
+            pm.draw_line(cx + s * 0.26, cy, cx - s * 0.18, cy + s * 0.26, sw, color)
+            pm.draw_line(cx - s * 0.18, cy + s * 0.26, cx - s * 0.18, cy - s * 0.26, sw, color)
+        }
+        .Pause => {
+            pm.fill_rounded_rect(Rect.new(cx - s * 0.22, cy - s * 0.26, s * 0.14, s * 0.52), 2.0, color)
+            pm.fill_rounded_rect(Rect.new(cx + s * 0.08, cy - s * 0.26, s * 0.14, s * 0.52), 2.0, color)
+        }
+        .Next => {
+            pm.draw_line(cx - s * 0.22, cy - s * 0.22, cx + s * 0.08, cy, sw, color)
+            pm.draw_line(cx + s * 0.08, cy, cx - s * 0.22, cy + s * 0.22, sw, color)
+            pm.draw_line(cx + s * 0.20, cy - s * 0.24, cx + s * 0.20, cy + s * 0.24, sw, color)
+        }
+        .Prev => {
+            pm.draw_line(cx + s * 0.22, cy - s * 0.22, cx - s * 0.08, cy, sw, color)
+            pm.draw_line(cx - s * 0.08, cy, cx + s * 0.22, cy + s * 0.22, sw, color)
+            pm.draw_line(cx - s * 0.20, cy - s * 0.24, cx - s * 0.20, cy + s * 0.24, sw, color)
+        }
+        .Close => {
+            pm.draw_line(cx - s * 0.24, cy - s * 0.24, cx + s * 0.24, cy + s * 0.24, sw, color)
+            pm.draw_line(cx + s * 0.24, cy - s * 0.24, cx - s * 0.24, cy + s * 0.24, sw, color)
+        }
+        .Check => {
+            pm.draw_line(cx - s * 0.26, cy + s * 0.02, cx - s * 0.06, cy + s * 0.22, sw, color)
+            pm.draw_line(cx - s * 0.06, cy + s * 0.22, cx + s * 0.28, cy - s * 0.22, sw, color)
+        }
+        .ChevronRight => {
+            pm.draw_line(cx - s * 0.12, cy - s * 0.24, cx + s * 0.14, cy, sw, color)
+            pm.draw_line(cx + s * 0.14, cy, cx - s * 0.12, cy + s * 0.24, sw, color)
+        }
+        .ChevronLeft => {
+            pm.draw_line(cx + s * 0.12, cy - s * 0.24, cx - s * 0.14, cy, sw, color)
+            pm.draw_line(cx - s * 0.14, cy, cx + s * 0.12, cy + s * 0.24, sw, color)
+        }
+        .AppGrid => {
+            let dot = std.f32.max(s * 0.10, 1.5)
+            let off = s * 0.22
+            pm.fill_circle(cx - off, cy - off, dot, color)
+            pm.fill_circle(cx + off, cy - off, dot, color)
+            pm.fill_circle(cx - off, cy + off, dot, color)
+            pm.fill_circle(cx + off, cy + off, dot, color)
+        }
+        .Window => {
+            pm.stroke_rounded_rect(Rect.new(cx - s * 0.34, cy - s * 0.26, s * 0.68, s * 0.52), 3.0, sw, color)
+            pm.draw_line(cx - s * 0.34, cy - s * 0.08, cx + s * 0.34, cy - s * 0.08, sw, color)
+        }
+        .Logout => {
+            pm.draw_line(cx - s * 0.28, cy - s * 0.28, cx - s * 0.28, cy + s * 0.28, sw, color)
+            pm.draw_line(cx - s * 0.04, cy, cx + s * 0.30, cy, sw, color)
+            pm.draw_line(cx + s * 0.14, cy - s * 0.16, cx + s * 0.30, cy, sw, color)
+            pm.draw_line(cx + s * 0.14, cy + s * 0.16, cx + s * 0.30, cy, sw, color)
+        }
+        .Calculator => {
+            pm.stroke_rounded_rect(Rect.new(cx - s * 0.28, cy - s * 0.34, s * 0.56, s * 0.68), 3.0, sw, color)
+            pm.draw_line(cx - s * 0.16, cy - s * 0.18, cx + s * 0.16, cy - s * 0.18, sw, color)
+        }
+    }
+}

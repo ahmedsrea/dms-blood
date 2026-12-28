@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=DMS Blood
+Comment=Native Blood Wayland desktop shell for Niri.
+Exec=/usr/local/bin/dms-blood
+Icon=preferences-desktop
+Terminal=false
+Categories=Settings;DesktopSettings;
+StartupNotify=false
+Keywords=desktop;shell;wayland;dms;

@@ -1,0 +1,314 @@
+namespace dms.shell
+
+@derive(Eq, Show)
+pub enum CliCommand {
+    Help
+    Version
+    PrintNiriSnippet
+    Doctor
+    Audit { out_dir: str }
+    Ctl { request: dms.core.IpcRequest }
+    RunShell { preview: bool, scale: Option<f32> }
+    Invalid { message: str }
+}
+
+/// Parse command-line arguments (Blood `std.os.args()` starts at the first user arg).
+pub fn parse_cli(args: Vec<str>) -> CliCommand {
+    if args.is_empty() {
+        return .RunShell { preview: false, scale: .None }
+    }
+    let first = args[0]
+    if first == "-h" || first == "--help" || first == "help" {
+        return .Help
+    }
+    if first == "-V" || first == "--version" || first == "version" {
+        return .Version
+    }
+    if first == "--print-niri-snippet" {
+        return .PrintNiriSnippet
+    }
+    if first == "doctor" {
+        return .Doctor
+    }
+    if first == "audit" {
+        let out_dir = if args.len() > 1 { args[1].clone() } else { "/tmp/dms-blood-audit" }
+        return .Audit { out_dir }
+    }
+    if first == "ctl" {
+        if args.len() < 2 {
+            return .Invalid { message: "ctl requires a subcommand (e.g. toggle-launcher, status, set-theme)" }
+        }
+        let sub = args[1]
+        let arg2: str = if args.len() > 2 { args[2].clone() } else { "" }
+        let req: Option<dms.core.IpcRequest> = match sub {
+            "toggle-launcher" => .Some(.ToggleLauncher)
+            "clipboard" => .Some(.ToggleClipboard)
+            "toggle-control-center" => .Some(.ToggleControlCenter)
+            "toggle-notifications" => .Some(.ToggleNotifications)
+            "toggle-wallpaper" => .Some(.ToggleWallpaperPicker)
+            "next-wallpaper" => .Some(.NextWallpaper)
+            "prev-wallpaper" => .Some(.PrevWallpaper)
+            "random-wallpaper" => .Some(.RandomWallpaper)
+            "toggle-window-switcher" => .Some(.ToggleWindowSwitcher)
+            "window-switcher-next" => .Some(.WindowSwitcherNext)
+            "window-switcher-prev" => .Some(.WindowSwitcherPrev)
+            "toggle-settings" => .Some(.ToggleSettings)
+            "toggle-power-menu" => .Some(.TogglePowerMenu)
+            "lock" => .Some(.Lock)
+            "volume-up" => .Some(.VolumeUp)
+            "volume-down" => .Some(.VolumeDown)
+            "volume-mute" => .Some(.VolumeMute)
+            "mic-mute" => .Some(.MicMute)
+            "brightness-up" => .Some(.BrightnessUp)
+            "brightness-down" => .Some(.BrightnessDown)
+            "media-play" => .Some(.MediaPlayPause)
+            "media-next" => .Some(.MediaNext)
+            "media-prev" => .Some(.MediaPrev)
+            "toggle-light-mode" => .Some(.ToggleLightMode)
+            "set-theme" => {
+                if arg2.is_empty() { .None } else { .Some(.SetTheme { name: move arg2 }) }
+            }
+            "set-launcher-style" => {
+                if arg2.is_empty() { .None } else { .Some(.SetLauncherStyle { style: move arg2 }) }
+            }
+            "set-wallpaper" => {
+                if arg2.is_empty() { .None } else { .Some(.SetWallpaper { path: move arg2 }) }
+            }
+            "reload" => .Some(.ReloadConfig)
+            "status" => .Some(.Status)
+            "quit" => .Some(.Quit)
+            _ => .None
+        }
+        return match move req {
+            .Some(r) => .Ctl { request: move r }
+            .None => .Invalid { message: "unknown or incomplete ctl command: ${sub}" }
+        }
+    }
+
+    let preview = false
+    let scale: Option<f32> = .None
+    loop (i: u64 = 0) {
+        if i >= args.len() {
+            break
+        }
+        let a = args[i]
+        if a == "--preview" {
+            preview = true
+            continue(i + 1)
+        } else if a == "--scale" && i + 1 < args.len() {
+            scale = (try std.num.parse_f32(args[i + 1])).ok()
+            continue(i + 2)
+        } else {
+            return .Invalid { message: "unknown flag: ${a}" }
+        }
+    }
+    .RunShell { preview, scale }
+}
+
+pub fn niri_snippet_text() -> str {
+    """
+    // ─── ~/.config/niri/cfg/autostart.kdl ───
+    spawn-at-startup "dms-blood"
+
+    // ─── ~/.config/niri/cfg/keybinds.kdl ───
+    binds {
+        Mod+Space             hotkey-overlay-title="Open App Launcher: dms-blood" { spawn "dms-blood" "ctl" "toggle-launcher"; }
+        Mod+S                 hotkey-overlay-title="Open Control Center: dms-blood" { spawn "dms-blood" "ctl" "toggle-control-center"; }
+        Mod+Shift+S           hotkey-overlay-title="Open Settings: dms-blood" { spawn "dms-blood" "ctl" "toggle-settings"; }
+        Mod+Alt+L             hotkey-overlay-title="Lock Screen: dms-blood" { spawn "dms-blood" "ctl" "lock"; }
+        Mod+Shift+Q           hotkey-overlay-title="Session Menu: dms-blood" { spawn "dms-blood" "ctl" "toggle-power-menu"; }
+        Mod+V                 hotkey-overlay-title="Clipboard History: dms-blood" { spawn "dms-blood" "ctl" "clipboard"; }
+        Mod+N                 hotkey-overlay-title="Notifications: dms-blood" { spawn "dms-blood" "ctl" "toggle-notifications"; }
+        Mod+W                 hotkey-overlay-title="Wallpaper Picker: dms-blood" { spawn "dms-blood" "ctl" "toggle-wallpaper"; }
+        Alt+Tab               hotkey-overlay-title="Window Switcher: dms-blood" { spawn "dms-blood" "ctl" "window-switcher-next"; }
+
+        XF86AudioRaiseVolume  allow-when-locked=true { spawn "dms-blood" "ctl" "volume-up"; }
+        XF86AudioLowerVolume  allow-when-locked=true { spawn "dms-blood" "ctl" "volume-down"; }
+        XF86AudioMute         allow-when-locked=true { spawn "dms-blood" "ctl" "volume-mute"; }
+        XF86AudioMicMute      allow-when-locked=true { spawn "dms-blood" "ctl" "mic-mute"; }
+        XF86MonBrightnessUp   allow-when-locked=true { spawn "dms-blood" "ctl" "brightness-up"; }
+        XF86MonBrightnessDown allow-when-locked=true { spawn "dms-blood" "ctl" "brightness-down"; }
+    }
+    """
+}
+
+pub fn help_text() -> str {
+    """
+    dms-blood v0.1.0 — Pure-Blood Material 3 & Tinycast Desktop Shell for Niri
+
+    USAGE:
+      dms-blood [--preview] [--scale <factor>]
+      dms-blood --print-niri-snippet
+      dms-blood doctor
+      dms-blood audit [out_dir]
+      dms-blood ctl <command> [arg]
+
+    CTL COMMANDS:
+      toggle-launcher | clipboard | toggle-control-center | toggle-notifications
+      toggle-wallpaper | next-wallpaper | prev-wallpaper | random-wallpaper
+      toggle-window-switcher | toggle-settings | toggle-power-menu | lock
+      volume-up | volume-down | volume-mute | mic-mute
+      brightness-up | brightness-down | media-play | media-next | media-prev
+      toggle-light-mode | set-theme <name> | set-launcher-style <tinycast|dms>
+      set-wallpaper <path> | reload | status | quit
+    """
+}
+
+/// Run a headless visual & physics audit, rendering all core views at 1280x720 to crisp PNGs.
+pub fn run_visual_audit(out_dir: str) -> u64 needs { std.sys.Fs, dms.ui.FontNative } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(out_dir)?
+    let cfg = dms.core.DmsConfig.default_pure()
+    let sh = DmsShell.new(move cfg, true)
+    sh.battery = .Some(dms.services.BatteryState { percent: 86, charging: false, status: "Discharging" })
+    sh.audio.volume_percent = 72
+    sh.apps.push(dms.services.DesktopApp { id: "ghostty", name: "Ghostty", generic_name: "Terminal Emulator", exec: "ghostty" })
+    sh.apps.push(dms.services.DesktopApp { id: "firefox", name: "Firefox", generic_name: "Web Browser", exec: "firefox" })
+    sh.apps.push(dms.services.DesktopApp { id: "code", name: "Visual Studio Code", generic_name: "Code Editor", exec: "code" })
+    sh.apps.push(dms.services.DesktopApp { id: "files", name: "Files", generic_name: "File Manager", exec: "nautilus" })
+    sh.apps.push(dms.services.DesktopApp { id: "spotify", name: "Spotify", generic_name: "Music Player", exec: "spotify" })
+    let _ = sh.notifications.push("Niri", "DMS-Blood Ready", "Pure-Blood desktop shell running with zero-RC ownership", .Normal, 0)
+    let _ = sh.notifications.push("System", "Battery 86%", "Balanced power profile active", .Low, 100)
+
+    let pm = dms.ui.Pixmap.new(1280, 720)
+    let bg = BackdropCache.new()
+    let hits = dms.ui.HitMap.new()
+    let written: u64 = 0
+    let demo_now = dms.core.civil_from_unix_secs(1798381815) // Sun Dec 27 2026 14:30:15
+    sh.clipboard.push("cargo build --release", 1)
+    sh.clipboard.push("https://github.com/anomalyco/blood", 2)
+    let _ = dms.services.apply_niri_event_json(mut sh.niri, "{\"WindowsChanged\":{\"windows\":[{\"id\":1,\"title\":\"Ghostty — dms-blood\",\"app_id\":\"com.mitchellh.ghostty\",\"is_focused\":true},{\"id\":2,\"title\":\"Firefox — Blood Docs\",\"app_id\":\"firefox\",\"is_focused\":false}]}}")
+
+    // 1. Tinycast Glass Launcher + Bar + Calculator + OSD
+    sh.open_popout(.Launcher)
+    for _ in 0..120u64 {
+        let _ = sh.tick(1.0 / 120.0)
+    }
+    sh.launcher_query = "6 * 7"
+    sh.show_osd(.Volume { percent: 72, muted: false })
+    sh.osd_spring.snap(1.0)
+    render_preview_frame_cached(mut pm, mut bg, mut hits, mut sh, demo_now)
+    let _ = sh.handle_click(hits, 0.0, 0.0)
+    if pm.save_png(std.path.join(out_dir, "01_tinycast_launcher.png")) { written += 1 }
+
+    // 2. Control Center (Dark Mode - reuses cached dark backdrop!)
+    sh.osd_payload = .None
+    sh.open_popout(.ControlCenter)
+    sh.popout_spring.snap(1.0)
+    render_preview_frame_cached(mut pm, mut bg, mut hits, mut sh, demo_now)
+    if pm.save_png(std.path.join(out_dir, "03_control_center.png")) { written += 1 }
+
+    // 3. Notification Center (reuses cached dark backdrop!)
+    sh.open_popout(.Notifications)
+    sh.popout_spring.snap(1.0)
+    render_preview_frame_cached(mut pm, mut bg, mut hits, mut sh, demo_now)
+    if pm.save_png(std.path.join(out_dir, "04_notifications.png")) { written += 1 }
+
+    // 4. Power Menu (reuses cached dark backdrop!)
+    sh.open_popout(.PowerMenu)
+    sh.popout_spring.snap(1.0)
+    render_preview_frame_cached(mut pm, mut bg, mut hits, mut sh, demo_now)
+    if pm.save_png(std.path.join(out_dir, "05_power_menu.png")) { written += 1 }
+
+    // 5. Lock Screen (reuses cached dark backdrop!)
+    sh.locked = true
+    sh.lock_password = "••••••"
+    render_preview_frame_cached(mut pm, mut bg, mut hits, mut sh, demo_now)
+    if pm.save_png(std.path.join(out_dir, "06_lock_screen.png")) { written += 1 }
+
+    // 6. Settings Panel (Dark Mode)
+    sh.locked = false
+    sh.open_popout(.Settings)
+    sh.popout_spring.snap(1.0)
+    render_preview_frame_cached(mut pm, mut bg, mut hits, mut sh, demo_now)
+    if pm.save_png(std.path.join(out_dir, "09_settings.png")) { written += 1 }
+
+    // 7. Calendar Panel (Dark Mode)
+    sh.open_popout(.Calendar)
+    sh.popout_spring.snap(1.0)
+    render_preview_frame_cached(mut pm, mut bg, mut hits, mut sh, demo_now)
+    if pm.save_png(std.path.join(out_dir, "10_calendar.png")) { written += 1 }
+
+    // 8. Polkit Auth Dialog + Floating Toast Notification
+    let _ = sh.notify("Security", "Polkit Request", "Authentication required to install system packages", .Normal, 200)
+    sh.toast_spring.snap(1.0)
+    sh.open_polkit("Authentication is required to run '/usr/bin/pacman'", "ahmed")
+    sh.popout_spring.snap(1.0)
+    render_preview_frame_cached(mut pm, mut bg, mut hits, mut sh, demo_now)
+    if pm.save_png(std.path.join(out_dir, "11_polkit_toast.png")) { written += 1 }
+
+    // 9. Tray Menu Popup
+    sh.toast_spring.snap(0.0)
+    let tray_items: Vec<TrayMenuEntry> = [
+        TrayMenuEntry { id: 1, label: "Open Dashboard", checked: true, has_toggle: true }
+        TrayMenuEntry { id: 2, label: "Enable Auto-Sync", checked: false, has_toggle: true }
+        TrayMenuEntry { id: 3, label: "", is_separator: true }
+        TrayMenuEntry { id: 4, label: "Quit Service" }
+    ]
+    sh.open_tray_menu(move tray_items)
+    sh.popout_spring.snap(1.0)
+    render_preview_frame_cached(mut pm, mut bg, mut hits, mut sh, demo_now)
+    if pm.save_png(std.path.join(out_dir, "12_tray_menu.png")) { written += 1 }
+
+    // 10. Noctalia Clear Bar (Dark Mode) + Omarchy Network Panel (Liquid Glass)
+    sh.cfg.bar.apply_preset(.NoctaliaClear)
+    sh.cfg.theme.panel_style = .LiquidGlass
+    sh.cfg.theme.light_mode = false
+    sh.refresh_palette()
+    sh.net.connected = true
+    sh.net.iface = "wlan0"
+    sh.net.ipv4 = "192.168.1.42"
+    sh.net.ssid = "HomeWiFi-5G"
+    sh.net.signal = 92
+    sh.net.rx_bytes_sec = 2_457_600
+    sh.net.tx_bytes_sec = 491_520
+    sh.net.rx_total_bytes = 184_549_376
+    sh.net.tx_total_bytes = 28_311_552
+    sh.net.dns_servers = ["1.1.1.1", "1.0.0.1"]
+    sh.net.dns_preset = "cloudflare"
+    sh.net.wifi_list = [
+        dms.services.WifiEntry { ssid: "HomeWiFi-5G", signal: 92, secured: true, active: true }
+        dms.services.WifiEntry { ssid: "Office-Mesh", signal: 74, secured: true, active: false }
+        dms.services.WifiEntry { ssid: "Cafe-Free", signal: 48, secured: false, active: false }
+    ]
+    for i in 0..32u64 {
+        let wave = (i * 7 + 3) % 19
+        sh.net.rx_history[i] = 280_000 + wave * 120_000
+        sh.net.tx_history[i] = 80_000 + ((i * 5 + 1) % 11) * 45_000
+    }
+    sh.net.hist_len = 32
+    sh.open_popout(.NetworkPanel)
+    sh.popout_spring.snap(1.0)
+    render_preview_frame_cached(mut pm, mut bg, mut hits, mut sh, demo_now)
+    if pm.save_png(std.path.join(out_dir, "13_omarchy_network_dark_liquid_glass.png")) { written += 1 }
+
+    // 11. Noctalia Clear Bar (Light Mode) + Liquid Glass Settings (Bar Tab)
+    sh.cfg.theme.light_mode = true
+    sh.refresh_palette()
+    sh.settings_tab = .Bar
+    sh.settings_bar_subtab = 0
+    sh.open_popout(.Settings)
+    sh.popout_spring.snap(1.0)
+    render_preview_frame_cached(mut pm, mut bg, mut hits, mut sh, demo_now)
+    if pm.save_png(std.path.join(out_dir, "14_settings_bar_light_liquid_glass.png")) { written += 1 }
+
+    // 12. Dark Mode Liquid Glass Settings (Appearance Tab)
+    sh.cfg.theme.light_mode = false
+    sh.refresh_palette()
+    sh.settings_tab = .Appearance
+    sh.open_popout(.Settings)
+    sh.popout_spring.snap(1.0)
+    render_preview_frame_cached(mut pm, mut bg, mut hits, mut sh, demo_now)
+    if pm.save_png(std.path.join(out_dir, "15_settings_appearance_dark_liquid_glass.png")) { written += 1 }
+
+    // 16. DMS Material 3 Launcher (Expressive Light Mode)
+    sh.cfg.launcher.style = .Dms
+    sh.cfg.theme.light_mode = true
+    sh.launcher_query = ""
+    sh.refresh_palette()
+    sh.open_popout(.Launcher)
+    sh.popout_spring.snap(1.0)
+    render_preview_frame_cached(mut pm, mut bg, mut hits, mut sh, demo_now)
+    if pm.save_png(std.path.join(out_dir, "02_dms_light_launcher.png")) { written += 1 }
+
+    written
+}

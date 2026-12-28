@@ -1,0 +1,480 @@
+namespace dms.services
+
+@derive(Eq, Show)
+pub struct WorkspaceInfo {
+    pub id: u64
+    pub idx: u8
+    pub name: Option<str> = .None
+    pub output: Option<str> = .None
+    pub is_urgent: bool = false
+    pub is_active: bool = false
+    pub is_focused: bool = false
+    pub active_window_id: Option<u64> = .None
+}
+
+@derive(Eq, Show)
+pub struct WindowInfo {
+    pub id: u64
+    pub title: str = ""
+    pub app_id: str = ""
+    pub workspace_id: Option<u64> = .None
+    pub is_focused: bool = false
+    pub is_urgent: bool = false
+}
+
+pub struct NiriState {
+    pub connected: bool = false
+    pub workspaces: Vec<WorkspaceInfo> = []
+    pub windows: Map<u64, WindowInfo>
+    pub focused_window_id: Option<u64> = .None
+    pub in_overview: bool = false
+    pub keyboard_layouts: Vec<str> = []
+    pub current_layout_idx: u64 = 0
+}
+
+pub fn NiriState.new() -> NiriState {
+    NiriState { windows: Map.new() }
+}
+
+pub fn NiriState.workspaces_for_output(state: NiriState, output: Option<str>) -> Vec<WorkspaceInfo> {
+    let list: Vec<WorkspaceInfo> = []
+    for ws in state.workspaces {
+        let keep = match output {
+            .Some(o) => {
+                if ws.output is .Some(wo) { wo == o } else { true }
+            }
+            .None => true
+        }
+        if keep {
+            list.push(ws.clone())
+        }
+    }
+    list.sort_by { a, b => a.idx.cmp(b.idx) }
+    list
+}
+
+pub fn NiriState.focused_window(state: NiriState) -> Option<WindowInfo> {
+    if state.focused_window_id is .Some(id) {
+        if state.windows.get_view(id) is .Some(w) {
+            return .Some(w.to_owned())
+        }
+    }
+    let found: Option<WindowInfo> = .None
+    let vals = state.windows.values_view()
+    for w in vals {
+        if w.is_focused {
+            found = .Some(w.clone())
+            break
+        }
+    }
+    found
+}
+
+priv fn ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        out.push_byte(if b >= 'A' && b <= 'Z' { b + 32 } else { b })
+    }
+    out.to_str() ?? ""
+}
+
+priv fn ascii_upper_2(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(2)
+    let limit = if s.len() < 2 { s.len() } else { 2u64 }
+    for i in 0..limit {
+        let b = s.byte(i)
+        out.push_byte(if b >= 'a' && b <= 'z' { b - 32 } else { b })
+    }
+    out.to_str() ?? ""
+}
+
+pub fn NiriState.current_keyboard_layout_short(state: NiriState) -> str {
+    let .Some(name) = state.keyboard_layouts.get_view(state.current_layout_idx) else {
+        return ""
+    }
+    let lower = ascii_lower(name)
+    if lower.contains("english") || lower.starts_with("us") {
+        "EN"
+    } else if lower.contains("arabic") || lower.starts_with("ar") {
+        "AR"
+    } else if lower.contains("french") {
+        "FR"
+    } else if lower.contains("german") {
+        "DE"
+    } else {
+        ascii_upper_2(name)
+    }
+}
+
+pub fn niri_socket_path() -> Option<str> needs { std.sys.Env } {
+    if std.sys.Env.var("NIRI_SOCKET") is .Some(sock) && !sock.is_empty() {
+        .Some(sock)
+    } else {
+        .None
+    }
+}
+
+pub fn action_focus_workspace(idx: u8) -> str {
+    "{\"Action\":{\"FocusWorkspace\":{\"reference\":{\"Index\":${idx}}}}}"
+}
+
+pub fn action_focus_window(id: u64) -> str {
+    "{\"Action\":{\"FocusWindow\":{\"id\":${id}}}}"
+}
+
+pub fn action_toggle_overview() -> str {
+    "{\"Action\":{\"ToggleOverview\":{}}}"
+}
+
+pub fn action_switch_layout_next() -> str {
+    "{\"Action\":{\"SwitchLayout\":{\"layout\":\"Next\"}}}"
+}
+
+/// Send a single fire-and-forget Niri IPC action line over `$NIRI_SOCKET` with monotonic connect & write deadlines.
+pub fn send_niri_action(action_json: str) needs { std.sys.Env, std.sys.Net, SysNative } fails { std.sys.IoError } {
+    let .Some(sock) = niri_socket_path() else {
+        return
+    }
+    let fd = connect_unix_timeout(sock, 1000)?
+    defer {
+        std.sys.Net.close_quiet(move fd)
+    }
+    let payload = std.bytes.Bytes.with_capacity(action_json.len() + 1)
+    payload.push_str(action_json)
+    payload.push_byte('\n')
+    send_all_timeout(fd, payload, 1200)?
+    // Drain Niri's short JSON reply so Niri never logs `Broken pipe (os error 32)` on close!
+    if poll_fd_ready(fd, 80, false) > 0 {
+        let reply = std.bytes.Bytes.with_capacity(128)
+        let _ = try { std.sys.Net.recv_upto(fd, mut reply, 128)? } catch {
+            std.sys.IoError { .. } => 0u64
+        }
+    }
+}
+
+/// Non-blocking live Niri `EventStream` client multiplexed with the shell's `poll()` loop.
+pub linear struct NiriStream {
+    pub fd: std.os.Fd
+    pub buf: std.bytes.Bytes
+}
+
+pub fn NiriStream.connect() -> Option<NiriStream> needs { std.sys.Env, std.sys.Net, SysNative } {
+    let sock = niri_socket_path()?
+    let fd = (try connect_unix_timeout(sock, 1000)).ok()?
+    let req = std.bytes.Bytes.with_capacity(16)
+    req.push_str("\"EventStream\"\n")
+    let sent = try {
+        send_all_timeout(fd, req, 1200)?
+        std.sys.Net.set_nonblocking(fd, true)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !sent {
+        std.sys.Net.close_quiet(move fd)
+        return .None
+    }
+    .Some(NiriStream { fd: move fd, buf: std.bytes.Bytes.with_capacity(2048) })
+}
+
+pub fn NiriStream.raw_fd(stream: NiriStream) -> i32 {
+    stream.fd.borrow().raw_fd()
+}
+
+pub fn NiriStream.close(move stream: NiriStream) needs { std.sys.Net } {
+    let NiriStream { fd, buf: _ } = move stream
+    std.sys.Net.close_quiet(move fd)
+}
+
+/// Drain all currently available JSON event lines from Niri without blocking.
+/// Returns `(changed, still_open)`.
+pub fn NiriStream.drain_events(mut stream: NiriStream, mut state: NiriState) -> (bool, bool) needs { std.sys.Net } {
+    let changed = false
+    let still_open = true
+    loop {
+        let res = try std.sys.Net.recv_upto(stream.fd, mut stream.buf, 4096)
+        match move res {
+            .Ok { value: 0 } => {
+                still_open = false
+                break
+            }
+            .Ok { value: _ } => {
+                if stream.buf.len() >= 262_144 {
+                    break
+                }
+            }
+            .Err { error } => {
+                if error.kind is .WouldBlock {
+                    break
+                }
+                still_open = false
+                break
+            }
+        }
+    }
+
+    // Parse all complete `\n`-delimited lines, keeping any partial trailing line in `stream.buf`.
+    let consumed: u64 = 0
+    let bytes = stream.buf.view_of()
+    let total = bytes.len()
+    for i in 0..total {
+        if bytes[i] == '\n' {
+            let line_slice = bytes[consumed..i]
+            if (try std.text.from_utf8_slice(line_slice)).ok() is .Some(line) {
+                if apply_niri_event_json(mut state, line) {
+                    changed = true
+                }
+            }
+            consumed = i + 1
+        }
+    }
+    if consumed > 0 {
+        if consumed >= total {
+            stream.buf.clear()
+        } else {
+            let rem = total - consumed
+            let dst = stream.buf.slice_mut(0, total)
+            for j in 0..rem {
+                dst[j] = dst[consumed + j]
+            }
+            let tail = std.bytes.Bytes.with_capacity(rem)
+            tail.push_bytes(dst[0..rem])
+            stream.buf = move tail
+        }
+    } else if total >= 262_144 {
+        // Unterminated oversized line (>256 KiB): drop buffer and close so caller can reconnect cleanly without spinning.
+        stream.buf.clear()
+        still_open = false
+    }
+    state.connected = still_open
+    (changed, still_open)
+}
+
+priv fn parse_workspace(c: std.json.Cursor) -> Option<WorkspaceInfo> {
+    let opt_id = (try c.opt_u64("id")).ok()?
+    let id = opt_id?
+    let raw_idx = (try c.u64_or("idx", 1)).ok() ?? 1
+    let idx: u8 = if raw_idx > 255 { 255u8 } else { raw_idx.to_u8() }
+    let name = (try c.opt_str("name")).ok() ?? .None
+    let output = (try c.opt_str("output")).ok() ?? .None
+    let is_urgent = (try c.bool_or("is_urgent", false)).ok() ?? false
+    let is_active = (try c.bool_or("is_active", false)).ok() ?? false
+    let is_focused = (try c.bool_or("is_focused", false)).ok() ?? false
+    let active_window_id = (try c.opt_u64("active_window_id")).ok() ?? .None
+    .Some(WorkspaceInfo {
+        id
+        idx
+        name
+        output
+        is_urgent
+        is_active
+        is_focused
+        active_window_id
+    })
+}
+
+priv fn parse_window(c: std.json.Cursor) -> Option<WindowInfo> {
+    let opt_id = (try c.opt_u64("id")).ok()?
+    let id = opt_id?
+    let title = (try c.str_or("title", "")).ok() ?? ""
+    let app_id = (try c.str_or("app_id", "")).ok() ?? ""
+    let workspace_id = (try c.opt_u64("workspace_id")).ok() ?? .None
+    let is_focused = (try c.bool_or("is_focused", false)).ok() ?? false
+    let is_urgent = (try c.bool_or("is_urgent", false)).ok() ?? false
+    .Some(WindowInfo {
+        id
+        title
+        app_id
+        workspace_id
+        is_focused
+        is_urgent
+    })
+}
+
+priv fn opt_field_ok(c: std.json.Cursor, key: str) -> Option<std.json.Cursor> {
+    (try c.opt_field(key)).ok() ?? .None
+}
+
+priv fn opt_u64_ok(c: std.json.Cursor, key: str) -> Option<u64> {
+    (try c.opt_u64(key)).ok() ?? .None
+}
+
+priv fn opt_bool_ok(c: std.json.Cursor, key: str) -> Option<bool> {
+    (try c.opt_bool(key)).ok() ?? .None
+}
+
+priv fn next_elem_ok(mut c: std.json.Cursor) -> Option<std.json.Cursor> {
+    (try c.next_elem()).ok() ?? .None
+}
+
+/// Apply one JSON line from Niri's `EventStream` to `state`. Returns `true` if state changed.
+pub fn apply_niri_event_json(mut state: NiriState, line: str) -> bool {
+    let trimmed = line.trim()
+    if trimmed.is_empty() {
+        return false
+    }
+    let root = std.json.Cursor.new(trimmed)
+
+    if opt_field_ok(root, "WorkspacesChanged") is .Some(ev) {
+        if opt_field_ok(ev, "workspaces") is .Some(arr) {
+            let cur = arr
+            let next: Vec<WorkspaceInfo> = []
+            while next_elem_ok(mut cur) is .Some(item) {
+                if parse_workspace(item) is .Some(ws) {
+                    next.push(move ws)
+                }
+            }
+            next.sort_by { a, b => a.idx.cmp(b.idx) }
+            state.workspaces = move next
+            return true
+        }
+        return false
+    }
+
+    if opt_field_ok(root, "WorkspaceActivated") is .Some(ev) {
+        let id = (try ev.u64_or("id", 0)).ok() ?? 0
+        let focused = (try ev.bool_or("focused", false)).ok() ?? false
+        let target_output: Option<str> = .None
+        for ws in state.workspaces {
+            if ws.id == id {
+                target_output = ws.output.clone()
+                break
+            }
+        }
+        for ws in mut state.workspaces {
+            if ws.output == target_output {
+                ws.is_active = ws.id == id
+            }
+            if focused {
+                ws.is_focused = ws.id == id
+            }
+        }
+        return true
+    }
+
+    if opt_field_ok(root, "WorkspaceActiveWindowChanged") is .Some(ev) {
+        let ws_id = (try ev.u64_or("workspace_id", 0)).ok() ?? 0
+        let win_id = opt_u64_ok(ev, "active_window_id")
+        for ws in mut state.workspaces {
+            if ws.id == ws_id {
+                ws.active_window_id = win_id
+                return true
+            }
+        }
+        return false
+    }
+
+    if opt_field_ok(root, "WorkspaceUrgencyChanged") is .Some(ev) {
+        let id = (try ev.u64_or("id", 0)).ok() ?? 0
+        let urgent = (try ev.bool_or("urgent", false)).ok() ?? false
+        for ws in mut state.workspaces {
+            if ws.id == id {
+                ws.is_urgent = urgent
+                return true
+            }
+        }
+        return false
+    }
+
+    if opt_field_ok(root, "WindowsChanged") is .Some(ev) {
+        if opt_field_ok(ev, "windows") is .Some(arr) {
+            let cur = arr
+            state.windows = Map.new()
+            state.focused_window_id = .None
+            while next_elem_ok(mut cur) is .Some(item) {
+                if parse_window(item) is .Some(w) {
+                    let wid = w.id
+                    if w.is_focused {
+                        state.focused_window_id = .Some(wid)
+                    }
+                    state.windows.insert(wid, move w)
+                }
+            }
+            return true
+        }
+        return false
+    }
+
+    if opt_field_ok(root, "WindowOpenedOrChanged") is .Some(ev) {
+        if opt_field_ok(ev, "window") is .Some(wc) {
+            if parse_window(wc) is .Some(w) {
+                let wid = w.id
+                if w.is_focused {
+                    state.windows.for_each_mut { _, existing => existing.is_focused = false }
+                    state.focused_window_id = .Some(wid)
+                }
+                state.windows.insert(wid, move w)
+                return true
+            }
+        }
+        return false
+    }
+
+    if opt_field_ok(root, "WindowClosed") is .Some(ev) {
+        if opt_u64_ok(ev, "id") is .Some(id) {
+            let _ = state.windows.remove(id)
+            if state.focused_window_id == .Some(id) {
+                state.focused_window_id = .None
+            }
+            return true
+        }
+        return false
+    }
+
+    if opt_field_ok(root, "WindowFocusChanged") is .Some(ev) {
+        let id = opt_u64_ok(ev, "id")
+        state.focused_window_id = id
+        state.windows.for_each_mut { _, w => w.is_focused = Option.Some(w.id) == id }
+        return true
+    }
+
+    if opt_field_ok(root, "WindowUrgencyChanged") is .Some(ev) {
+        if opt_u64_ok(ev, "id") is .Some(id) {
+            let urgent = (try ev.bool_or("urgent", false)).ok() ?? false
+            state.windows.for_each_mut { wid, w =>
+                if wid == id {
+                    w.is_urgent = urgent
+                }
+            }
+            return true
+        }
+        return false
+    }
+
+    if opt_field_ok(root, "OverviewOpenedOrClosed") is .Some(ev) {
+        if opt_bool_ok(ev, "is_open") is .Some(open) {
+            state.in_overview = open
+            return true
+        }
+        return false
+    }
+
+    if opt_field_ok(root, "KeyboardLayoutsChanged") is .Some(ev) {
+        if opt_field_ok(ev, "keyboard_layouts") is .Some(kl) {
+            let names: Vec<str> = []
+            if opt_field_ok(kl, "names") is .Some(arr) {
+                let cur = arr
+                while next_elem_ok(mut cur) is .Some(item) {
+                    if (try item.as_str()).ok() is .Some(n) {
+                        names.push(move n)
+                    }
+                }
+            }
+            state.keyboard_layouts = move names
+            state.current_layout_idx = (try kl.u64_or("current_idx", 0)).ok() ?? 0
+            return true
+        }
+        return false
+    }
+
+    if opt_field_ok(root, "KeyboardLayoutSwitched") is .Some(ev) {
+        if opt_u64_ok(ev, "idx") is .Some(idx) {
+            state.current_layout_idx = idx
+            return true
+        }
+        return false
+    }
+
+    false
+}

@@ -1,0 +1,238 @@
+namespace dms.wayland
+
+@derive(Copy, Eq, Hash, Show)
+pub enum SurfaceId {
+    Background(u32)
+    Bar(u32)
+    Launcher
+    ControlCenter
+    NotificationCenter
+    Calendar
+    Clipboard
+    WallpaperPicker
+    WindowSwitcher
+    NotificationPopups
+    BarTooltip
+    TrayMenu
+    PopoutBackdrop
+    Osd
+    PowerMenu
+    PolkitDialog
+    Settings
+    Lock(u32)
+    Preview
+}
+
+@derive(Copy, Eq, Show)
+pub enum Layer {
+    Background
+    Bottom
+    Top
+    Overlay
+}
+
+@derive(Copy, Eq, Show)
+pub enum KeyboardInteractivity {
+    None
+    Exclusive
+    OnDemand
+}
+
+@derive(Copy, Eq, Show)
+pub struct Anchor {
+    pub top: bool = false
+    pub bottom: bool = false
+    pub left: bool = false
+    pub right: bool = false
+}
+
+pub fn Anchor.top_bar() -> Anchor {
+    Anchor { top: true, left: true, right: true }
+}
+
+pub fn Anchor.bottom_bar() -> Anchor {
+    Anchor { bottom: true, left: true, right: true }
+}
+
+pub fn Anchor.all() -> Anchor {
+    Anchor { top: true, bottom: true, left: true, right: true }
+}
+
+@derive(Eq, Show)
+pub struct SurfaceSpec {
+    pub id: SurfaceId
+    pub layer: Layer = .Top
+    pub anchor: Anchor = Anchor {}
+    pub width: u32 = 0
+    pub height: u32 = 0
+    pub exclusive_zone: i32 = 0
+    pub margin_top: i32 = 0
+    pub margin_bottom: i32 = 0
+    pub margin_left: i32 = 0
+    pub margin_right: i32 = 0
+    pub keyboard: KeyboardInteractivity = .None
+    pub wl_namespace: str = "dms-surface"
+}
+
+@derive(Copy, Eq, Show)
+pub struct TickResult {
+    pub bar: bool = false
+    pub launcher: bool = false
+    pub control_center: bool = false
+    pub notification_center: bool = false
+    pub calendar: bool = false
+    pub clipboard: bool = false
+    pub wallpaper_picker: bool = false
+    pub window_switcher: bool = false
+    pub notification_popups: bool = false
+    pub tray_menu: bool = false
+    pub osd: bool = false
+    pub power_menu: bool = false
+    pub polkit: bool = false
+    pub settings: bool = false
+    pub lock: bool = false
+    pub preview: bool = false
+    pub next_wake_ms: Option<u64> = .None
+}
+
+pub fn TickResult.any_animating(t: TickResult) -> bool {
+    t.bar || t.launcher || t.control_center || t.notification_center || t.calendar
+        || t.clipboard || t.wallpaper_picker || t.window_switcher || t.notification_popups
+        || t.tray_menu || t.osd || t.power_menu || t.polkit || t.settings || t.lock || t.preview
+}
+
+pub fn TickResult.is_surface_animating(t: TickResult, id: SurfaceId) -> bool {
+    match id {
+        .Background(_) => false
+        .Bar(_) => t.bar
+        .Launcher => t.launcher
+        .ControlCenter => t.control_center
+        .NotificationCenter => t.notification_center
+        .Calendar => t.calendar
+        .Clipboard => t.clipboard
+        .WallpaperPicker => t.wallpaper_picker
+        .WindowSwitcher => t.window_switcher
+        .NotificationPopups => t.notification_popups
+        .TrayMenu => t.tray_menu
+        .BarTooltip | .PopoutBackdrop => false
+        .Osd => t.osd
+        .PowerMenu => t.power_menu
+        .PolkitDialog => t.polkit
+        .Settings => t.settings
+        .Lock(_) => t.lock
+        .Preview => t.any_animating()
+    }
+}
+
+pub fn TickResult.merge_wake(mut t: TickResult, wake_ms: Option<u64>) {
+    if wake_ms is .Some(w) {
+        t.next_wake_ms = match t.next_wake_ms {
+            .Some(cur) => .Some(if w < cur { w } else { cur })
+            .None => .Some(w)
+        }
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum PointerEventKind {
+    Enter
+    Leave
+    Motion
+    Press(u32)
+    Release(u32)
+    Scroll(i32)
+}
+
+@derive(Copy, Eq, Show)
+pub struct PointerEvent {
+    pub surface: SurfaceId
+    pub x: f32
+    pub y: f32
+    pub kind: PointerEventKind
+}
+
+@derive(Eq, Show)
+pub struct KeyEvent {
+    pub surface: SurfaceId
+    pub key_name: str
+    pub text: str = ""
+    pub ctrl: bool = false
+    pub alt: bool = false
+    pub shift: bool = false
+}
+
+/// A lazily allocated software surface slot (allocated on open, freed immediately on close).
+pub struct SurfaceSlot {
+    pub spec: SurfaceSpec
+    pub pixmap: dms.ui.Pixmap
+    pub dirty: bool = true
+}
+
+/// Manages active overlay/bar/lock surfaces with strict lazy SHM memory lifecycle.
+pub struct SurfacePool {
+    pub slots: Vec<SurfaceSlot> = []
+}
+
+pub fn SurfacePool.new() -> SurfacePool {
+    SurfacePool { slots: [] }
+}
+
+pub fn SurfacePool.find_index(pool: SurfacePool, id: SurfaceId) -> Option<u64> {
+    for i in 0..pool.slots.len() {
+        if pool.slots[i].spec.id == id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn SurfacePool.is_open(pool: SurfacePool, id: SurfaceId) -> bool {
+    pool.find_index(id) is .Some(_)
+}
+
+/// Open or resize a surface slot, allocating its pixel buffer only while open.
+pub fn SurfacePool.open(mut pool: SurfacePool, move spec: SurfaceSpec) {
+    let w = spec.width
+    let h = spec.height
+    if pool.find_index(spec.id) is .Some(idx) {
+        pool.slots[idx].spec = move spec
+        pool.slots[idx].pixmap.resize(w, h)
+        pool.slots[idx].dirty = true
+        return
+    }
+    let pm = dms.ui.Pixmap.new(w, h)
+    pool.slots.push(SurfaceSlot { spec: move spec, pixmap: move pm, dirty: true })
+}
+
+/// Close a surface slot and immediately drop its pixel buffer (reclaiming RAM on close).
+pub fn SurfacePool.close(mut pool: SurfacePool, id: SurfaceId) -> bool {
+    let before = pool.slots.len()
+    pool.slots.retain { s => s.spec.id != id }
+    pool.slots.len() != before
+}
+
+/// Total pixel buffer bytes currently allocated across all open surfaces.
+pub fn SurfacePool.allocated_bytes(pool: SurfacePool) -> u64 {
+    let total: u64 = 0
+    for slot in pool.slots {
+        total += slot.pixmap.pixels.len() * 4
+    }
+    total
+}
+
+/// Typed effect service abstracting the Wayland compositor backend.
+/// Headless/test builds use `Host.Headless`; native Wayland builds plug in a C FFI layer
+/// binding `libwayland-client` (`wlr-layer-shell-v1`, `ext-session-lock-v1`, `wp_fractional_scale_v1`).
+pub service Host default Host.Headless {
+    fn is_live() -> bool;
+    fn commit_surface(id: SurfaceId, width: u32, height: u32, pixels: [u32]);
+    fn request_frame(id: SurfaceId);
+    fn destroy_surface(id: SurfaceId);
+}
+
+pub layer Host.Headless: Host {
+    fn is_live() -> bool { false }
+    fn commit_surface(_id: SurfaceId, _width: u32, _height: u32, _pixels: [u32]) {}
+    fn request_frame(_id: SurfaceId) {}
+    fn destroy_surface(_id: SurfaceId) {}
+}

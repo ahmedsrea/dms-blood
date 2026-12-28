@@ -1,0 +1,549 @@
+namespace dms.core
+
+/// Premultiplied-ready sRGB color with 0..=255 channels.
+@derive(Copy, Eq, Hash, Show)
+pub struct Color {
+    pub r: u8 = 0
+    pub g: u8 = 0
+    pub b: u8 = 0
+    pub a: u8 = 255
+}
+
+pub const COLOR_TRANSPARENT: Color = Color { r: 0, g: 0, b: 0, a: 0 }
+pub const COLOR_BLACK: Color = Color { r: 0, g: 0, b: 0, a: 255 }
+pub const COLOR_WHITE: Color = Color { r: 255, g: 255, b: 255, a: 255 }
+
+pub fn Color.rgb(r: u8, g: u8, b: u8) -> Color {
+    Color { r, g, b, a: 255 }
+}
+
+pub fn Color.rgba(r: u8, g: u8, b: u8, a: u8) -> Color {
+    Color { r, g, b, a }
+}
+
+priv fn hex_nibble(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' {
+        .Some(b - '0')
+    } else if b >= 'a' && b <= 'f' {
+        .Some(b - 'a' + 10)
+    } else if b >= 'A' && b <= 'F' {
+        .Some(b - 'A' + 10)
+    } else {
+        .None
+    }
+}
+
+priv fn parse_hex_byte(hi: u8, lo: u8) -> Option<u8> {
+    let h = hex_nibble(hi)?
+    let l = hex_nibble(lo)?
+    .Some((h << 4) | l)
+}
+
+priv fn hex_char(n: u8) -> u8 {
+    let v = n & 15
+    if v < 10 { '0' + v } else { 'a' + (v - 10) }
+}
+
+pub fn Color.from_hex(hex: str) -> Option<Color> {
+    let trimmed = hex.trim()
+    let len = trimmed.len()
+    let start: u64 = if len > 0 && trimmed.byte(0) == '#' { 1 } else { 0 }
+    let rem = len - start
+    if rem != 6 && rem != 8 {
+        return .None
+    }
+    let r = parse_hex_byte(trimmed.byte(start), trimmed.byte(start + 1))?
+    let g = parse_hex_byte(trimmed.byte(start + 2), trimmed.byte(start + 3))?
+    let b = parse_hex_byte(trimmed.byte(start + 4), trimmed.byte(start + 5))?
+    if rem == 6 {
+        .Some(Color.rgb(r, g, b))
+    } else {
+        let a = parse_hex_byte(trimmed.byte(start + 6), trimmed.byte(start + 7))?
+        .Some(Color.rgba(r, g, b, a))
+    }
+}
+
+pub fn Color.to_hex(c: Color) -> str {
+    let out = std.bytes.Bytes.with_capacity(9)
+    out.push_byte('#')
+    out.push_byte(hex_char(c.r >> 4))
+    out.push_byte(hex_char(c.r))
+    out.push_byte(hex_char(c.g >> 4))
+    out.push_byte(hex_char(c.g))
+    out.push_byte(hex_char(c.b >> 4))
+    out.push_byte(hex_char(c.b))
+    if c.a != 255 {
+        out.push_byte(hex_char(c.a >> 4))
+        out.push_byte(hex_char(c.a))
+    }
+    out.to_str() ?? "#000000"
+}
+
+pub fn Color.with_alpha(c: Color, alpha: f32) -> Color {
+    let clamped = std.f32.clamp(alpha, 0.0, 1.0)
+    let a = std.f32.round(clamped * 255.0).to_u8()
+    Color { r: c.r, g: c.g, b: c.b, a }
+}
+
+pub fn Color.mul_alpha(c: Color, factor: f32) -> Color {
+    let f = std.f32.clamp(factor, 0.0, 1.0)
+    let a = std.f32.round((c.a.to_f32() / 255.0) * f * 255.0).to_u8()
+    Color { r: c.r, g: c.g, b: c.b, a }
+}
+
+pub fn Color.lerp(c: Color, other: Color, t: f32) -> Color {
+    let tc = std.f32.clamp(t, 0.0, 1.0)
+    let inv = 1.0 - tc
+    Color {
+        r: std.f32.round(c.r.to_f32() * inv + other.r.to_f32() * tc).to_u8()
+        g: std.f32.round(c.g.to_f32() * inv + other.g.to_f32() * tc).to_u8()
+        b: std.f32.round(c.b.to_f32() * inv + other.b.to_f32() * tc).to_u8()
+        a: std.f32.round(c.a.to_f32() * inv + other.a.to_f32() * tc).to_u8()
+    }
+}
+
+/// Pack into premultiplied ARGB8888 (little-endian BGRA bytes, matching Wayland WL_SHM_FORMAT_ARGB8888).
+pub fn Color.to_premul_argb8888(c: Color) -> u32 {
+    if c.a == 0 {
+        return 0
+    }
+    if c.a == 255 {
+        return (255u32 << 24) | (c.r.to_u32() << 16) | (c.g.to_u32() << 8) | c.b.to_u32()
+    }
+    let a = c.a.to_u32()
+    let pr = (c.r.to_u32() * a + 127) / 255
+    let pg = (c.g.to_u32() * a + 127) / 255
+    let pb = (c.b.to_u32() * a + 127) / 255
+    (a << 24) | (pr << 16) | (pg << 8) | pb
+}
+
+/// Porter-Duff source-over blend of two premultiplied ARGB8888 pixels.
+pub fn blend_premul_argb8888(dst: u32, src: u32) -> u32 {
+    let sa = (src >> 24) & 255
+    if sa == 0 {
+        return dst
+    }
+    if sa == 255 {
+        return src
+    }
+    let inv = 255 - sa
+    let sr = (src >> 16) & 255
+    let sg = (src >> 8) & 255
+    let sb = src & 255
+    let da = (dst >> 24) & 255
+    let dr = (dst >> 16) & 255
+    let dg = (dst >> 8) & 255
+    let db = dst & 255
+    let oa = sa + (da * inv + 127) / 255
+    let or_ = sr + (dr * inv + 127) / 255
+    let og = sg + (dg * inv + 127) / 255
+    let ob = sb + (db * inv + 127) / 255
+    let ca = if oa > 255 { 255u32 } else { oa }
+    let cr = if or_ > 255 { 255u32 } else { or_ }
+    let cg = if og > 255 { 255u32 } else { og }
+    let cb = if ob > 255 { 255u32 } else { ob }
+    (ca << 24) | (cr << 16) | (cg << 8) | cb
+}
+
+/// HSL triple: h in [0, 360), s in [0, 1], l in [0, 1].
+@derive(Copy, Eq, Show)
+pub struct Hsl {
+    pub h: f32
+    pub s: f32
+    pub l: f32
+}
+
+pub fn rgb_to_hsl(c: Color) -> Hsl {
+    let r = c.r.to_f32() / 255.0
+    let g = c.g.to_f32() / 255.0
+    let b = c.b.to_f32() / 255.0
+    let mx = std.f32.max(r, std.f32.max(g, b))
+    let mn = std.f32.min(r, std.f32.min(g, b))
+    let l = (mx + mn) * 0.5
+    let d = mx - mn
+    if d < 0.000001 {
+        return Hsl { h: 0.0, s: 0.0, l }
+    }
+    let s = if l > 0.5 { d / (2.0 - mx - mn) } else { d / (mx + mn) }
+    let h_raw: f32 = if std.f32.abs(mx - r) < 0.000001 {
+        (g - b) / d + (if g < b { 6.0 } else { 0.0 })
+    } else if std.f32.abs(mx - g) < 0.000001 {
+        (b - r) / d + 2.0
+    } else {
+        (r - g) / d + 4.0
+    }
+    Hsl {
+        h: std.f32.rem_euclid(h_raw * 60.0, 360.0)
+        s: std.f32.clamp(s, 0.0, 1.0)
+        l: std.f32.clamp(l, 0.0, 1.0)
+    }
+}
+
+priv fn hue_to_rgb(p: f32, q: f32, t_in: f32) -> f32 {
+    let t: f32 = if t_in < 0.0 {
+        t_in + 1.0
+    } else if t_in > 1.0 {
+        t_in - 1.0
+    } else {
+        t_in
+    }
+    if t < 1.0 / 6.0 {
+        p + (q - p) * 6.0 * t
+    } else if t < 0.5 {
+        q
+    } else if t < 2.0 / 3.0 {
+        p + (q - p) * (2.0 / 3.0 - t) * 6.0
+    } else {
+        p
+    }
+}
+
+pub fn hsl_to_rgb(h: f32, s: f32, l: f32) -> Color {
+    let hn = std.f32.rem_euclid(h, 360.0) / 360.0
+    let sc = std.f32.clamp(s, 0.0, 1.0)
+    let lc = std.f32.clamp(l, 0.0, 1.0)
+    if sc < 0.000001 {
+        let v = std.f32.round(lc * 255.0).to_u8()
+        return Color.rgb(v, v, v)
+    }
+    let q = if lc < 0.5 { lc * (1.0 + sc) } else { lc + sc - lc * sc }
+    let p = 2.0 * lc - q
+    Color.rgb(
+        std.f32.round(hue_to_rgb(p, q, hn + 1.0 / 3.0) * 255.0).to_u8(),
+        std.f32.round(hue_to_rgb(p, q, hn) * 255.0).to_u8(),
+        std.f32.round(hue_to_rgb(p, q, hn - 1.0 / 3.0) * 255.0).to_u8(),
+    )
+}
+
+/// Complete Material 3 + Tinycast Glass palette used across every surface.
+@derive(Eq, Show)
+pub struct ThemePalette {
+    pub name: str
+    pub is_light: bool
+
+    // Material 3 accent roles
+    pub primary: Color
+    pub on_primary: Color
+    pub primary_container: Color
+    pub on_primary_container: Color
+    pub secondary: Color
+    pub secondary_container: Color
+    pub tertiary: Color
+
+    // Material 3 surface roles
+    pub background: Color
+    pub surface: Color
+    pub on_surface: Color
+    pub surface_variant: Color
+    pub on_surface_variant: Color
+    pub outline: Color
+    pub outline_variant: Color
+    pub surface_container_lowest: Color
+    pub surface_container_low: Color
+    pub surface_container: Color
+    pub surface_container_high: Color
+    pub surface_container_highest: Color
+
+    // Semantic status roles
+    pub error: Color
+    pub on_error: Color
+    pub warning: Color
+    pub success: Color
+    pub info: Color
+
+    // Tinycast-inspired frosted glass accents
+    pub glass_surface: Color
+    pub glass_elevated: Color
+    pub glass_border: Color
+    pub glass_row_hover: Color
+    pub glass_row_selected: Color
+    pub glass_keycap_bg: Color
+}
+
+/// Multiply alpha across all palette colors into `dst` with zero heap allocations.
+pub fn ThemePalette.mul_alpha_into(p: ThemePalette, factor: f32, mut dst: ThemePalette) {
+    let f = std.f32.clamp(factor, 0.0, 1.0)
+    if dst.name != p.name {
+        dst.name = p.name.clone()
+    }
+    dst.is_light = p.is_light
+    if f >= 0.995 {
+        dst.primary = p.primary
+        dst.on_primary = p.on_primary
+        dst.primary_container = p.primary_container
+        dst.on_primary_container = p.on_primary_container
+        dst.secondary = p.secondary
+        dst.secondary_container = p.secondary_container
+        dst.tertiary = p.tertiary
+        dst.background = p.background
+        dst.surface = p.surface
+        dst.on_surface = p.on_surface
+        dst.surface_variant = p.surface_variant
+        dst.on_surface_variant = p.on_surface_variant
+        dst.outline = p.outline
+        dst.outline_variant = p.outline_variant
+        dst.surface_container_lowest = p.surface_container_lowest
+        dst.surface_container_low = p.surface_container_low
+        dst.surface_container = p.surface_container
+        dst.surface_container_high = p.surface_container_high
+        dst.surface_container_highest = p.surface_container_highest
+        dst.error = p.error
+        dst.on_error = p.on_error
+        dst.warning = p.warning
+        dst.success = p.success
+        dst.info = p.info
+        dst.glass_surface = p.glass_surface
+        dst.glass_elevated = p.glass_elevated
+        dst.glass_border = p.glass_border
+        dst.glass_row_hover = p.glass_row_hover
+        dst.glass_row_selected = p.glass_row_selected
+        dst.glass_keycap_bg = p.glass_keycap_bg
+        return
+    }
+    let fg_norm = std.f32.clamp((f - 0.22) / 0.78, 0.0, 1.0)
+    let fg = fg_norm * fg_norm
+    let sf = f
+    dst.primary = p.primary.mul_alpha(fg)
+    dst.on_primary = p.on_primary.mul_alpha(fg)
+    dst.primary_container = p.primary_container.mul_alpha(fg)
+    dst.on_primary_container = p.on_primary_container.mul_alpha(fg)
+    dst.secondary = p.secondary.mul_alpha(fg)
+    dst.secondary_container = p.secondary_container.mul_alpha(fg)
+    dst.tertiary = p.tertiary.mul_alpha(fg)
+    dst.background = p.background.mul_alpha(sf)
+    dst.surface = p.surface.mul_alpha(sf)
+    dst.on_surface = p.on_surface.mul_alpha(fg)
+    dst.surface_variant = p.surface_variant.mul_alpha(sf)
+    dst.on_surface_variant = p.on_surface_variant.mul_alpha(fg)
+    dst.outline = p.outline.mul_alpha(fg)
+    dst.outline_variant = p.outline_variant.mul_alpha(sf)
+    dst.surface_container_lowest = p.surface_container_lowest.mul_alpha(sf)
+    dst.surface_container_low = p.surface_container_low.mul_alpha(sf)
+    dst.surface_container = p.surface_container.mul_alpha(sf)
+    dst.surface_container_high = p.surface_container_high.mul_alpha(sf)
+    dst.surface_container_highest = p.surface_container_highest.mul_alpha(sf)
+    dst.error = p.error.mul_alpha(fg)
+    dst.on_error = p.on_error.mul_alpha(fg)
+    dst.warning = p.warning.mul_alpha(fg)
+    dst.success = p.success.mul_alpha(fg)
+    dst.info = p.info.mul_alpha(fg)
+    dst.glass_surface = p.glass_surface.mul_alpha(sf)
+    dst.glass_elevated = p.glass_elevated.mul_alpha(sf)
+    dst.glass_border = p.glass_border.mul_alpha(sf)
+    dst.glass_row_hover = p.glass_row_hover.mul_alpha(fg)
+    dst.glass_row_selected = p.glass_row_selected.mul_alpha(fg)
+    dst.glass_keycap_bg = p.glass_keycap_bg.mul_alpha(fg)
+}
+
+/// Stable visual fingerprint of this palette's key surface/accent colors for backdrop cache keys.
+@overflow(wrap)
+pub fn ThemePalette.visual_hash(p: ThemePalette) -> u64 {
+    let h: u64 = if p.is_light { 0x9e37_79b9_7f4a_7c15u64 } else { 0x517c_c1b7_2722_0a95u64 }
+    let cols: [Color; 7] = [
+        p.primary,
+        p.tertiary,
+        p.surface,
+        p.surface_container_lowest,
+        p.surface_container_low,
+        p.surface_container,
+        p.primary_container,
+    ]
+    for i in 0..7u64 {
+        let c = cols[i]
+        let packed = (c.r.to_u64() << 24) | (c.g.to_u64() << 16) | (c.b.to_u64() << 8) | c.a.to_u64()
+        h = (h ^ packed) * 0x1000_0000_01b3u64
+    }
+    h
+}
+
+/// Multiply alpha across all palette colors using Material 3 fast-exit foreground curve.
+pub fn ThemePalette.mul_alpha(p: ThemePalette, factor: f32) -> ThemePalette {
+    let f = std.f32.clamp(factor, 0.0, 1.0)
+    if f >= 0.995 {
+        return p.clone()
+    }
+    let fg_norm = std.f32.clamp((f - 0.22) / 0.78, 0.0, 1.0)
+    let fg = fg_norm * fg_norm
+    let sf = f
+    ThemePalette {
+        name: p.name.clone()
+        is_light: p.is_light
+        primary: p.primary.mul_alpha(fg)
+        on_primary: p.on_primary.mul_alpha(fg)
+        primary_container: p.primary_container.mul_alpha(fg)
+        on_primary_container: p.on_primary_container.mul_alpha(fg)
+        secondary: p.secondary.mul_alpha(fg)
+        secondary_container: p.secondary_container.mul_alpha(fg)
+        tertiary: p.tertiary.mul_alpha(fg)
+        background: p.background.mul_alpha(sf)
+        surface: p.surface.mul_alpha(sf)
+        on_surface: p.on_surface.mul_alpha(fg)
+        surface_variant: p.surface_variant.mul_alpha(sf)
+        on_surface_variant: p.on_surface_variant.mul_alpha(fg)
+        outline: p.outline.mul_alpha(fg)
+        outline_variant: p.outline_variant.mul_alpha(sf)
+        surface_container_lowest: p.surface_container_lowest.mul_alpha(sf)
+        surface_container_low: p.surface_container_low.mul_alpha(sf)
+        surface_container: p.surface_container.mul_alpha(sf)
+        surface_container_high: p.surface_container_high.mul_alpha(sf)
+        surface_container_highest: p.surface_container_highest.mul_alpha(sf)
+        error: p.error.mul_alpha(fg)
+        on_error: p.on_error.mul_alpha(fg)
+        warning: p.warning.mul_alpha(fg)
+        success: p.success.mul_alpha(fg)
+        info: p.info.mul_alpha(fg)
+        glass_surface: p.glass_surface.mul_alpha(sf)
+        glass_elevated: p.glass_elevated.mul_alpha(sf)
+        glass_border: p.glass_border.mul_alpha(sf)
+        glass_row_hover: p.glass_row_hover.mul_alpha(fg)
+        glass_row_selected: p.glass_row_selected.mul_alpha(fg)
+        glass_keycap_bg: p.glass_keycap_bg.mul_alpha(fg)
+    }
+}
+
+/// Generate a full Material 3 tonal palette from a single seed color (pure Blood).
+pub fn ThemePalette.from_seed(name: str, seed: Color, is_light: bool, glass_opacity: f32) -> ThemePalette {
+    let hsl = rgb_to_hsl(seed)
+    let h = hsl.h
+    let s = hsl.s
+    let accent_s = std.f32.clamp(s, 0.38, 0.85)
+    let neutral_s = std.f32.clamp(s * 0.14, 0.04, 0.14)
+    let variant_s = std.f32.clamp(s * 0.22, 0.08, 0.22)
+    let sec_h = std.f32.rem_euclid(h + 18.0, 360.0)
+    let tert_h = std.f32.rem_euclid(h + 60.0, 360.0)
+    let alpha = std.f32.clamp(glass_opacity, 0.45, 1.0)
+
+    if !is_light {
+        let surface = hsl_to_rgb(h, neutral_s, 0.08)
+        let container = hsl_to_rgb(h, neutral_s, 0.13)
+        let container_high = hsl_to_rgb(h, neutral_s, 0.17)
+        ThemePalette {
+            name: name.clone()
+            is_light: false
+            primary: hsl_to_rgb(h, accent_s, 0.78)
+            on_primary: hsl_to_rgb(h, accent_s, 0.16)
+            primary_container: hsl_to_rgb(h, accent_s * 0.85, 0.30)
+            on_primary_container: hsl_to_rgb(h, accent_s, 0.90)
+            secondary: hsl_to_rgb(sec_h, accent_s * 0.55, 0.76)
+            secondary_container: hsl_to_rgb(sec_h, accent_s * 0.45, 0.26)
+            tertiary: hsl_to_rgb(tert_h, accent_s * 0.65, 0.78)
+            background: surface
+            surface
+            on_surface: hsl_to_rgb(h, neutral_s * 0.5, 0.91)
+            surface_variant: hsl_to_rgb(h, variant_s, 0.28)
+            on_surface_variant: hsl_to_rgb(h, variant_s * 0.6, 0.76)
+            outline: hsl_to_rgb(h, variant_s * 0.5, 0.56)
+            outline_variant: hsl_to_rgb(h, variant_s * 0.5, 0.26)
+            surface_container_lowest: hsl_to_rgb(h, neutral_s, 0.05)
+            surface_container_low: hsl_to_rgb(h, neutral_s, 0.10)
+            surface_container: container
+            surface_container_high: container_high
+            surface_container_highest: hsl_to_rgb(h, neutral_s, 0.22)
+            error: Color.rgb(242, 184, 181)
+            on_error: Color.rgb(96, 20, 16)
+            warning: Color.rgb(255, 183, 77)
+            success: Color.rgb(129, 201, 149)
+            info: Color.rgb(138, 180, 248)
+            glass_surface: hsl_to_rgb(h, neutral_s * 0.6, 0.09).with_alpha(alpha)
+            glass_elevated: hsl_to_rgb(h, neutral_s * 0.6, 0.14).with_alpha(std.f32.min(alpha + 0.05, 1.0))
+            glass_border: Color.rgba(255, 255, 255, 32)
+            glass_row_hover: Color.rgba(255, 255, 255, 16)
+            glass_row_selected: Color.rgba(255, 255, 255, 28)
+            glass_keycap_bg: Color.rgba(255, 255, 255, 22)
+        }
+    } else {
+        let light_neutral_s = std.f32.clamp(s * 0.11, 0.04, 0.11)
+        let surface = hsl_to_rgb(h, light_neutral_s, 0.90)
+        let container_low = hsl_to_rgb(h, light_neutral_s, 0.925)
+        let container = Color.rgb(253, 252, 255).lerp(hsl_to_rgb(h, light_neutral_s, 0.99), 0.5)
+        let container_high = hsl_to_rgb(h, light_neutral_s, 0.945)
+        let container_highest = hsl_to_rgb(h, light_neutral_s, 0.855)
+        ThemePalette {
+            name: name.clone()
+            is_light: true
+            primary: hsl_to_rgb(h, std.f32.clamp(accent_s, 0.45, 0.78), 0.44)
+            on_primary: COLOR_WHITE
+            primary_container: hsl_to_rgb(h, std.f32.clamp(accent_s * 0.62, 0.28, 0.55), 0.84)
+            on_primary_container: hsl_to_rgb(h, std.f32.clamp(accent_s * 0.70, 0.30, 0.65), 0.16)
+            secondary: hsl_to_rgb(sec_h, accent_s * 0.45, 0.40)
+            secondary_container: hsl_to_rgb(sec_h, std.f32.clamp(accent_s * 0.42, 0.20, 0.40), 0.86)
+            tertiary: hsl_to_rgb(tert_h, accent_s * 0.52, 0.42)
+            background: surface
+            surface
+            on_surface: hsl_to_rgb(h, light_neutral_s * 0.6, 0.11)
+            surface_variant: hsl_to_rgb(h, variant_s * 0.7, 0.85)
+            on_surface_variant: hsl_to_rgb(h, variant_s * 0.5, 0.34)
+            outline: hsl_to_rgb(h, variant_s * 0.4, 0.50)
+            outline_variant: hsl_to_rgb(h, variant_s * 0.35, 0.78)
+            surface_container_lowest: COLOR_WHITE
+            surface_container_low: container_low
+            surface_container: container
+            surface_container_high: container_high
+            surface_container_highest: container_highest
+            error: Color.rgb(186, 26, 26)
+            on_error: COLOR_WHITE
+            warning: Color.rgb(214, 112, 0)
+            success: Color.rgb(42, 128, 66)
+            info: Color.rgb(25, 118, 210)
+            glass_surface: hsl_to_rgb(h, light_neutral_s, 0.915).with_alpha(alpha)
+            glass_elevated: Color.rgb(255, 255, 255).with_alpha(std.f32.min(alpha + 0.05, 1.0))
+            glass_border: hsl_to_rgb(h, variant_s * 0.5, 0.25).with_alpha(0.13)
+            glass_row_hover: hsl_to_rgb(h, variant_s * 0.5, 0.20).with_alpha(0.06)
+            glass_row_selected: hsl_to_rgb(h, accent_s * 0.6, 0.44).with_alpha(0.14)
+            glass_keycap_bg: Color.rgb(255, 255, 255).with_alpha(0.85)
+        }
+    }
+}
+
+/// Extract a vibrant Material 3 seed color from packed RGB8 bytes (zero heap allocations).
+/// Automatically strides large images to sample at most ~16,384 pixels so 4K frames stay sub-ms.
+pub fn extract_seed_from_rgb(rgb: [u8]) -> Color {
+    let hue_scores: [f64; 36] = [0.0; 36]
+    let acc_r: [f64; 36] = [0.0; 36]
+    let acc_g: [f64; 36] = [0.0; 36]
+    let acc_b: [f64; 36] = [0.0; 36]
+    let acc_w: [f64; 36] = [0.0; 36]
+
+    let count = rgb.len() / 3
+    let stride: u64 = if count > 16_384 { count / 16_384 } else { 1 }
+    loop (i: u64 = 0) {
+        if i >= count {
+            break
+        }
+        let base = i * 3
+        let c = Color.rgb(rgb[base], rgb[base + 1], rgb[base + 2])
+        let hsl = rgb_to_hsl(c)
+        if hsl.l >= 0.12 && hsl.l <= 0.90 {
+            let raw_bucket = std.f32.floor(hsl.h / 10.0).to_u64()
+            let bucket = if raw_bucket > 35 { 35u64 } else { raw_bucket }
+            let s_sq = (hsl.s * hsl.s).to_f64()
+            let l_bal = 1.0 - std.f64.abs(2.0 * hsl.l.to_f64() - 1.0)
+            let w = 0.05 + s_sq * l_bal * 4.0
+            hue_scores[bucket] += w
+            acc_r[bucket] += c.r.to_f64() * w
+            acc_g[bucket] += c.g.to_f64() * w
+            acc_b[bucket] += c.b.to_f64() * w
+            acc_w[bucket] += w
+        }
+        continue(i + stride)
+    }
+
+    let best: u64 = 0
+    let best_score: f64 = -1.0
+    for i in 0..36u64 {
+        if hue_scores[i] > best_score {
+            best_score = hue_scores[i]
+            best = i
+        }
+    }
+
+    let w = acc_w[best]
+    if w > 0.0 {
+        let r = std.f32.clamp(std.f32.round((acc_r[best] / w).to_f32()), 0.0, 255.0).to_u8()
+        let g = std.f32.clamp(std.f32.round((acc_g[best] / w).to_f32()), 0.0, 255.0).to_u8()
+        let b = std.f32.clamp(std.f32.round((acc_b[best] / w).to_f32()), 0.0, 255.0).to_u8()
+        Color.rgb(r, g, b)
+    } else {
+        Color.rgb(208, 188, 255)
+    }
+}

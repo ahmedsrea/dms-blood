@@ -1,0 +1,138 @@
+namespace dms.greeter
+
+test "greetd frame encoding and response decoding roundtrip" {
+    let req = GreetdRequest.StartSession {
+        cmd: ["/usr/local/bin/dms-blood-session"]
+        env: ["XDG_SESSION_TYPE=wayland"]
+    }
+    let frame = encode_greetd_frame(req)
+    let fb = frame.view_of()
+    let len = fb[0].to_u64() | (fb[1].to_u64() << 8) | (fb[2].to_u64() << 16) | (fb[3].to_u64() << 24)
+    assert len == fb.len() - 4
+
+    let auth_json = "{\"type\":\"auth_message\",\"auth_message_type\":\"secret\",\"auth_message\":\"Password:\"}"
+    let resp = decode_greetd_response(auth_json)?
+    assert resp == .AuthMessage { auth_message_type: .Secret, auth_message: "Password:" }
+
+    let err_json = "{\"type\":\"error\",\"error_type\":\"auth_error\",\"description\":\"bad password\"}"
+    let eresp = decode_greetd_response(err_json)?
+    assert eresp == .Error { error_type: .AuthError, description: "bad password" }
+
+    let ok_resp = decode_greetd_response("{\"type\":\"success\"}")?
+    assert ok_resp == .Success
+}
+
+test "passwd user parser and quoted session desktop parser filter properly" {
+    let passwd = """
+        root:x:0:0:root:/root:/bin/bash
+        greeter:x:970:970:greeter:/var/lib/greeter:/usr/bin/nologin
+        ahmed:x:1000:1000:Ahmed:/home/ahmed:/usr/bin/fish
+        nobody:x:65534:65534:Kernel Overflow User:/:/usr/bin/nologin
+        """
+    let users = parse_passwd_users(passwd)
+    assert users.len() == 1
+    assert users[0] == "ahmed"
+
+    let desktop = """
+        [Desktop Entry]
+        Name=Hyprland Custom
+        Exec=/usr/bin/env "MY_FLAG=hello world" Hyprland
+        DesktopNames=Hyprland
+        """
+    let kind = SessionKindSpec { sess_type: "wayland", badge: "Wayland" }
+    let .Some(sess) = parse_session_desktop("hyprland", desktop, kind) else {
+        assert false
+        return
+    }
+    assert sess.name == "Hyprland Custom"
+    assert sess.cmd.len() == 3
+    assert sess.cmd[1] == "MY_FLAG=hello world"
+}
+
+test "greeter auth state machine, keyboard nav, error reset, and power actions" {
+    let cfg = dms.core.DmsConfig.default_pure()
+    let users: Vec<str> = ["ahmed", "guest"]
+    let sessions: Vec<SessionEntry> = [
+        SessionEntry { id: "s1", name: "Session 1", badge: "Wayland", cmd: ["/bin/true"], env: [] }
+        SessionEntry { id: "s2", name: "Session 2", badge: "Wayland", cmd: ["/bin/true"], env: [] }
+        SessionEntry { id: "s3", name: "Session 3", badge: "X11", cmd: ["/bin/true"], env: [] }
+    ]
+    // Production mode (preview = false)
+    let app = GreeterApp.new(false, move cfg, "archlinux", .None, move users, move sessions, LastChoice {})
+    let mods = dms.wayland.KeyModifiers {}
+
+    // Escape in production must NEVER quit greeter
+    let _ = app.handle_key(0xff1b, "", mods)
+    assert !app.quit_requested
+
+    // Typing clears prior error state
+    app.trigger_error("Wrong password")
+    assert app.is_error
+    assert app.handle_key(0x61, "a", mods)
+    assert !app.is_error
+    assert app.password == "a"
+
+    // Tab cycles user AND clears typed password/error so prior user's pw cannot be submitted for the new user
+    assert app.handle_key(0xff09, "", mods)
+    assert app.user_idx == 1
+    assert app.password.is_empty()
+    assert !app.is_error
+    // Retype password for guest before submitting
+    assert app.handle_key(0x62, "b", mods)
+    assert app.handle_key(0xffbf, "", mods)
+    assert app.session_menu_open
+    assert app.handle_key(0xff54, "", mods)
+    assert app.session_idx == 1
+    assert app.handle_key(0xff0d, "", mods)
+    assert !app.session_menu_open
+
+    // Production submit sets authenticating = true, captures immutable submitted identity, and emits StartAuth
+    app.begin_submit()
+    assert app.authenticating
+    assert app.pending_auth_user == .Some("guest")
+    assert app.pending_auth_session_id == .Some("s2")
+    assert app.password.is_empty()
+    let acts = app.take_actions()
+    assert acts.len() == 1
+    assert acts[0] is .StartAuth { .. }
+
+    // User/session selection is locked while authenticating
+    assert !app.handle_key(0xff09, "", mods)
+    assert app.user_idx == 1
+
+    // Escape while authenticating requests cancellation while keeping auth locked until worker exits
+    assert app.handle_key(0xff1b, "", mods)
+    assert app.authenticating
+    assert app.auth_cancelling
+    let cacts = app.take_actions()
+    assert cacts.len() == 1
+    assert cacts[0] is .CancelAuth
+}
+
+test "greeter app renders card handles clicks and shakes on empty preview login" {
+    provide { dms.ui.FontNative } {
+        let cfg = dms.core.DmsConfig.default_pure()
+        let users: Vec<str> = ["ahmed", "guest"]
+        let sessions: Vec<SessionEntry> = [
+            SessionEntry { id: "niri-dms-blood", name: "Niri (DMS-Blood)", badge: "Blood Shell", cmd: ["/usr/local/bin/dms-blood-session"], env: [] }
+            SessionEntry { id: "niri-noctalia", name: "Niri (Noctalia)", badge: "Default", cmd: ["/usr/bin/niri-session"], env: [] }
+        ]
+        let app = GreeterApp.new(true, move cfg, "archlinux", .None, move users, move sessions, LastChoice {})
+        app.enter_spring.snap(1.0)
+
+        let pm = dms.ui.Pixmap.new(800, 600)
+        let bg = GreeterBackdrop.new()
+        let hits = dms.ui.HitMap.new()
+        render_greeter_cached(mut pm, mut bg, mut hits, app, "14:30", "Sunday, December 27")
+        assert pm.get_pixel(400, 340) != 0
+
+        app.submit_preview_login()
+        assert app.is_error
+        assert app.shake_spring.is_active()
+
+        app.password = "secret"
+        app.submit_preview_login()
+        assert !app.is_error
+        assert app.password.is_empty()
+    }
+}

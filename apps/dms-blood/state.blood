@@ -1,0 +1,2463 @@
+namespace dms.shell
+
+pub const SHELL_VERSION: str = "0.2.0"
+pub const MAX_LAUNCHER_ITEMS: u64 = 200
+
+@derive(Copy, Eq, Show)
+pub enum ActivePopout {
+    None
+    Launcher
+    Clipboard
+    ControlCenter
+    AudioPanel
+    NetworkPanel
+    BatteryPanel
+    Notifications
+    Calendar
+    WallpaperPicker
+    WindowSwitcher
+    PowerMenu
+    Settings
+    TrayMenu
+    PolkitDialog
+}
+
+@derive(Copy, Eq, Show)
+pub enum SystemCmdKind {
+    Shutdown
+    Reboot
+    Logout
+    Suspend
+    Lock
+    Settings
+    Wallpaper
+    ToggleTheme
+    Calculator
+}
+
+@derive(Eq, Show)
+pub struct LauncherCommand {
+    pub kind: SystemCmdKind
+    pub title: str
+    pub subtitle: str
+    pub keywords: str
+}
+
+@derive(Copy, Eq, Show)
+pub enum SettingsTab {
+    Appearance
+    InterfaceStyle
+    Bar
+    Launcher
+    Motion
+    Network
+}
+
+@derive(Copy, Eq, Show)
+pub enum PamOwner {
+    None
+    Lock
+    DemoAuth
+}
+
+@derive(Eq, Show)
+pub struct PolkitPromptState {
+    pub action_message: str
+    pub username: str
+    pub password: str = ""
+    pub error: Option<str> = .None
+    pub verifying: bool = false
+    pub is_real_polkit: bool = false
+    pub tx_id: u32 = 0
+    pub prompt_label: str = "Enter password"
+    pub echo_on: bool = false
+}
+
+@derive(Eq, Show)
+pub struct TrayMenuEntry {
+    pub id: i32
+    pub label: str
+    pub enabled: bool = true
+    pub checked: bool = false
+    pub is_separator: bool = false
+    pub parent: i32 = -1
+    pub has_children: bool = false
+    pub has_toggle: bool = false
+    pub is_radio: bool = false
+}
+
+@derive(Copy, Eq, Show)
+pub enum LauncherMode {
+    Apps
+    Clipboard
+    Emoji
+    Dmenu
+}
+
+/// Side-effect actions emitted by the pure `DmsShell` state machine and executed by the live host loop.
+@derive(Eq, Show)
+pub enum ShellAction {
+    LaunchApp { app: dms.services.DesktopApp }
+    CopyClipboard { text: str }
+    FocusWorkspace { idx: u8 }
+    FocusWindow { id: u64 }
+    ToggleOverview
+    SwitchKeyboardLayout
+    SetVolume { percent: u8 }
+    SetMicVolume { percent: u8 }
+    ToggleMute
+    ToggleMicMute
+    SetBrightness { percent: f32 }
+    SetWifi { enabled: bool }
+    SetBluetooth { enabled: bool }
+    MediaControl { action: str }
+    Power { action: dms.services.PowerAction }
+    PersistConfig
+    PersistClipboard
+    ReloadConfigFromDisk
+    ReconfigureBar
+    SyncWallpaper { path: Option<str> }
+    ApplyDnsPreset { preset: str }
+    FlushDnsCache
+    ConnectWifi { ssid: str, password: Option<str> }
+    DisconnectWifi
+    RequestWifiScan
+    SubmitPolkitPassword { password: str }
+    CancelPolkit
+    ActivateTrayApp { index: i32, x: i32, y: i32 }
+    ClickTrayMenuItem { app_index: i32, item_id: i32 }
+    EngageSessionLock
+    VerifyLockPassword { password: str, owner: PamOwner }
+    CancelPamAuth { gen: u32 }
+    ReleaseSessionLock
+    DmenuFinished { selected: Option<str> }
+}
+
+pub struct DmsShell {
+    pub cfg: dms.core.DmsConfig
+    pub palette: dms.core.ThemePalette
+    pub dynamic_seed: Option<dms.core.Color> = .None
+    pub niri: dms.services.NiriState
+    pub apps: Vec<dms.services.DesktopApp>
+    pub wallpapers: Vec<str>
+    pub wallpaper_basenames: Vec<str> = []
+    pub wallpaper_idx: u64 = 0
+    pub audio: dms.services.AudioState
+    pub battery: Option<dms.services.BatteryState>
+    pub brightness: Option<dms.services.BrightnessState>
+    pub net: dms.services.NetworkTelemetry
+    pub net_status_seq: u32 = 0
+    pub clipboard: dms.services.ClipboardHistory
+    pub notifications: dms.services.NotificationStore
+    pub wifi_enabled: bool = true
+    pub bluetooth_enabled: bool = true
+    pub wifi_pw_target: Option<str> = .None
+    pub wifi_pw_input: str = ""
+    pub wifi_connect_ssid: str = ""
+    pub net_opened_from_cc: bool = false
+    pub settings_tab: SettingsTab = .Appearance
+    pub settings_bar_subtab: u8 = 0
+    pub media_playing: bool = false
+    pub media_title: str = "No Media Playing"
+    pub active_popout: ActivePopout = .None
+    pub popout_spring: dms.anim.Spring
+    pub osd_spring: dms.anim.Spring
+    pub osd_payload: Option<dms.core.OsdPayload> = .None
+    pub osd_remaining_ms: u64 = 0
+    pub toast_remaining_ms: u64 = 0
+    pub toast_spring: dms.anim.Spring
+    pub polkit: Option<PolkitPromptState> = .None
+    pub tray_items: Vec<TrayMenuEntry> = []
+    pub tray_path: Vec<i32> = []
+    pub tray_selected: u64 = 0
+    pub tray_menu_anchor_x: f32 = -1.0
+    pub launcher_query: str = ""
+    pub launcher_mode: LauncherMode = .Apps
+    pub launcher_selected: u64 = 0
+    pub launcher_scroll: u64 = 0
+    pub list_scroll: u64 = 0
+    pub dmenu_prompt: Option<str> = .None
+    pub dmenu_items: Vec<str> = []
+    pub dmenu_active: bool = false
+    pub calendar_month_offset: i32 = 0
+    pub hovered: Option<str> = .None
+    pub dragging_slider: Option<str> = .None
+    pub locked: bool = false
+    pub lock_pending: bool = false
+    pub lock_unlocking: bool = false
+    pub lock_verifying: bool = false
+    pub pam_gen: u32 = 0
+    pub pam_owner: PamOwner = .None
+    pub lock_password: str = ""
+    pub lock_error: Option<str> = .None
+    pub lock_spring: dms.anim.Spring
+    pub lock_shake: dms.anim.Spring
+    pub uptime_text: str = "up 0m"
+    pub power_profile: str = "Balanced"
+    pub preview_mode: bool = false
+    pub quit_requested: bool = false
+    pub tray_apps: Vec<dms.services.LiveTrayApp> = []
+    pub active_tray_idx: i32 = -1
+    pub surfaces: dms.wayland.SurfacePool
+    pub pending_actions: Vec<ShellAction> = []
+    pub niri_windows_rev: u64 = 0
+    pub cached_windows_rev: u64 = 1
+    pub cached_windows: Vec<dms.services.WindowInfo> = []
+    pub cached_calc_query: str = ""
+    pub cached_calc_val: Option<f64> = .None
+    pub launcher_cache_valid: bool = false
+    pub cached_l_query: str = ""
+    pub cached_l_mode: LauncherMode = .Apps
+    pub cached_apps_len: u64 = 0
+    pub cached_clip_len: u64 = 0
+    pub cached_cmd_matches: Vec<LauncherCommand> = []
+    pub cached_app_matches: Vec<dms.services.AppMatch> = []
+    pub cached_clip_matches: Vec<dms.services.ClipboardItem> = []
+    pub cached_emoji_matches: Vec<dms.services.EmojiEntry> = []
+    pub cached_dmenu_matches: Vec<str> = []
+}
+
+pub fn DmsShell.new(move cfg: dms.core.DmsConfig, preview_mode: bool) -> DmsShell {
+    let palette = dms.core.resolve_palette_with_seed(cfg, .None)
+    let spring_params = dms.anim.SpringParams.from_config(cfg.animations)
+    let shake_params = dms.anim.SpringParams {
+        stiffness: 1200.0
+        damping: 22.0
+        mass: 1.0
+        epsilon: 0.05
+    }
+    let sh = DmsShell {
+        cfg: move cfg
+        palette
+        niri: dms.services.NiriState.new()
+        apps: []
+        wallpapers: []
+        audio: dms.services.AudioState {}
+        battery: .None
+        brightness: .None
+        net: dms.services.NetworkTelemetry.new()
+        clipboard: dms.services.ClipboardHistory.new(64)
+        notifications: dms.services.NotificationStore.new()
+        popout_spring: dms.anim.Spring.new(0.0, spring_params)
+        osd_spring: dms.anim.Spring.new(0.0, dms.anim.SPRING_SNAPPY)
+        toast_spring: dms.anim.Spring.new(0.0, dms.anim.SPRING_SNAPPY)
+        lock_spring: dms.anim.Spring.new(0.0, dms.anim.SPRING_SNAPPY)
+        lock_shake: dms.anim.Spring.new(0.0, shake_params)
+        preview_mode
+        surfaces: dms.wayland.SurfacePool.new()
+    }
+    if sh.cfg.load_failed {
+        let err_msg = sh.cfg.load_error.clone() ?? "Invalid config.toml — loaded defaults"
+        let _ = sh.notifications.push("dms-blood", "Configuration Error", err_msg, .Critical, 0)
+    }
+    sh
+}
+
+pub fn DmsShell.refresh_palette(mut sh: DmsShell) {
+    sh.palette = dms.core.resolve_palette_with_seed(sh.cfg, sh.dynamic_seed)
+}
+
+/// Update the Network panel footer status and bump its sequence so the live host re-arms auto-expiry.
+pub fn DmsShell.set_net_status(mut sh: DmsShell, move msg: Option<str>) {
+    sh.net.status_msg = move msg
+    sh.net_status_seq += 1
+}
+
+pub fn DmsShell.set_dynamic_seed(mut sh: DmsShell, seed: Option<dms.core.Color>) {
+    sh.dynamic_seed = seed
+    sh.refresh_palette()
+}
+
+/// Replace `sh.wallpapers` and precompute display basenames once (zero per-frame string splitting!).
+pub fn DmsShell.set_wallpapers(mut sh: DmsShell, move paths: Vec<str>) {
+    let names: Vec<str> = Vec.with_capacity<str>(paths.len())
+    for p in paths {
+        let parts = p.split("/")
+        let fname = if parts.is_empty() { p.clone() } else { parts[parts.len() - 1].clone() }
+        names.push(move fname)
+    }
+    sh.wallpapers = move paths
+    sh.wallpaper_basenames = move names
+}
+
+pub fn DmsShell.invalidate_launcher_cache(mut sh: DmsShell) {
+    sh.launcher_cache_valid = false
+}
+
+priv fn builtin_launcher_commands() -> Vec<LauncherCommand> {
+    [
+        LauncherCommand { kind: .Calculator, title: "Calculator", subtitle: "Type any math expression (e.g. 2+2, =15*4)", keywords: "calc calculator math = compute" },
+        LauncherCommand { kind: .Shutdown, title: "Power Off", subtitle: "Shut down the system immediately", keywords: "shutdown power off poweroff halt turn off" },
+        LauncherCommand { kind: .Reboot, title: "Reboot", subtitle: "Restart the computer", keywords: "reboot restart system" },
+        LauncherCommand { kind: .Logout, title: "Log Out", subtitle: "End current Niri session", keywords: "logout log out sign out exit quit session" },
+        LauncherCommand { kind: .Suspend, title: "Suspend", subtitle: "Put system to sleep", keywords: "suspend sleep hibernate" },
+        LauncherCommand { kind: .Lock, title: "Lock Screen", subtitle: "Lock session with password", keywords: "lock screen lockscreen" },
+        LauncherCommand { kind: .Settings, title: "DMS Settings", subtitle: "Appearance, Glass, Bar, Launcher & Network", keywords: "settings preferences config appearance theme" },
+        LauncherCommand { kind: .Wallpaper, title: "Wallpaper Gallery", subtitle: "Browse and apply desktop wallpapers", keywords: "wallpaper background gallery theme" },
+        LauncherCommand { kind: .ToggleTheme, title: "Toggle Light / Dark Mode", subtitle: "Switch between light and dark color scheme", keywords: "light dark mode theme toggle" },
+    ]
+}
+
+priv fn ascii_lower_str(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        out.push_byte(if b >= 'A' && b <= 'Z' { b + 32 } else { b })
+    }
+    out.to_str() ?? ""
+}
+
+priv fn calc_expression_for_query(q: str) -> str {
+    let t = q.trim()
+    if t.starts_with("=") {
+        return t[1..t.len()].trim()
+    }
+    let low = ascii_lower_str(t)
+    if low.starts_with("calc ") {
+        return t[5..t.len()].trim()
+    }
+    t
+}
+
+priv fn match_builtin_commands(query: str) -> Vec<LauncherCommand> {
+    let q = ascii_lower_str(query.trim())
+    if q.is_empty() {
+        return []
+    }
+    let q_clean = if q.starts_with(">") { q[1..q.len()].trim() } else { q }
+    let out: Vec<LauncherCommand> = []
+    for cmd in builtin_launcher_commands() {
+        if q_clean.is_empty()
+            || ascii_lower_str(cmd.title).contains(q_clean)
+            || cmd.keywords.contains(q_clean)
+        {
+            out.push(cmd.clone())
+        }
+    }
+    out
+}
+
+pub fn DmsShell.ensure_launcher_cache(mut sh: DmsShell) {
+    if sh.launcher_cache_valid
+        && sh.cached_l_query == sh.launcher_query
+        && sh.cached_l_mode == sh.launcher_mode
+        && sh.cached_apps_len == sh.apps.len()
+        && sh.cached_clip_len == sh.clipboard.items.len()
+    {
+        return
+    }
+    sh.cached_l_query = sh.launcher_query.clone()
+    sh.cached_l_mode = sh.launcher_mode
+    sh.cached_apps_len = sh.apps.len()
+    sh.cached_clip_len = sh.clipboard.items.len()
+    sh.launcher_cache_valid = true
+    if sh.launcher_mode is .Apps && sh.cfg.launcher.show_calculator {
+        if sh.cached_calc_query != sh.launcher_query {
+            sh.cached_calc_query = sh.launcher_query.clone()
+            let expr = calc_expression_for_query(sh.launcher_query)
+            sh.cached_calc_val = if expr.is_empty() { .None } else { dms.services.evaluate_expression(expr) }
+        }
+    } else {
+        sh.cached_calc_query = ""
+        sh.cached_calc_val = .None
+    }
+    match sh.launcher_mode {
+        .Apps => {
+            sh.cached_cmd_matches = match_builtin_commands(sh.launcher_query)
+            sh.cached_app_matches = dms.services.search_apps(sh.apps, sh.launcher_query, sh.cfg.launcher.favorites, MAX_LAUNCHER_ITEMS)
+            sh.cached_clip_matches = []
+            sh.cached_emoji_matches = []
+            sh.cached_dmenu_matches = []
+        }
+        .Clipboard => {
+            sh.cached_cmd_matches = []
+            sh.cached_app_matches = []
+            sh.cached_clip_matches = sh.clipboard.search(sh.launcher_query)
+            sh.cached_emoji_matches = []
+            sh.cached_dmenu_matches = []
+        }
+        .Emoji => {
+            sh.cached_cmd_matches = []
+            sh.cached_app_matches = []
+            sh.cached_clip_matches = []
+            sh.cached_emoji_matches = dms.services.search_emoji(sh.launcher_query, MAX_LAUNCHER_ITEMS)
+            sh.cached_dmenu_matches = []
+        }
+        .Dmenu => {
+            sh.cached_cmd_matches = []
+            sh.cached_app_matches = []
+            sh.cached_clip_matches = []
+            sh.cached_emoji_matches = []
+            sh.cached_dmenu_matches = sh.filtered_dmenu_items()
+        }
+    }
+}
+
+pub fn DmsShell.take_actions(mut sh: DmsShell) -> Vec<ShellAction> {
+    std.mem.take(mut sh.pending_actions)
+}
+
+pub fn DmsShell.emit(mut sh: DmsShell, move act: ShellAction) {
+    sh.pending_actions.push(move act)
+}
+
+pub fn popout_surface_id(p: ActivePopout) -> Option<dms.wayland.SurfaceId> {
+    match p {
+        .None => .None
+        .Launcher => .Some(.Launcher)
+        .Clipboard => .Some(.Clipboard)
+        .ControlCenter => .Some(.ControlCenter)
+        .AudioPanel => .Some(.ControlCenter)
+        .NetworkPanel => .Some(.ControlCenter)
+        .BatteryPanel => .Some(.ControlCenter)
+        .Notifications => .Some(.NotificationCenter)
+        .Calendar => .Some(.Calendar)
+        .WallpaperPicker => .Some(.WallpaperPicker)
+        .WindowSwitcher => .Some(.WindowSwitcher)
+        .PowerMenu => .Some(.PowerMenu)
+        .Settings => .Some(.Settings)
+        .TrayMenu => .Some(.TrayMenu)
+        .PolkitDialog => .Some(.PolkitDialog)
+    }
+}
+
+pub fn popout_dimensions(sh: DmsShell, p: ActivePopout) -> (u32, u32) {
+    match p {
+        .Launcher => {
+            let lw = if sh.cfg.launcher.width_px < 440u32 { 440u32 } else if sh.cfg.launcher.width_px > 840u32 { 840u32 } else { sh.cfg.launcher.width_px }
+            if sh.cfg.launcher.compact_mode {
+                let cw = if lw > 480u32 { 480u32 } else { lw }
+                (cw, 394u32)
+            } else {
+                (lw, 464u32)
+            }
+        }
+        .Clipboard => (560, 440)
+        .ControlCenter => (384, 412)
+        .AudioPanel => (368, 336)
+        .NetworkPanel => (420, 520)
+        .BatteryPanel => (348, 324)
+        .Notifications => (384, 420)
+        .Calendar => (340, 368)
+        .WallpaperPicker => (760, 470)
+        .WindowSwitcher => (600, 340)
+        .PowerMenu => (640, 292)
+        .Settings => (860, 588)
+        .TrayMenu => tray_menu_desired_size(sh)
+        .PolkitDialog => (368, 188)
+        .None => (0, 0)
+    }
+}
+
+priv fn cancel_demo_auth_if_active(mut sh: DmsShell) {
+    if sh.pam_owner is .DemoAuth && sh.pam_gen > 0 {
+        sh.emit(.CancelPamAuth { gen: sh.pam_gen })
+        sh.pam_gen = 0
+        sh.pam_owner = .None
+    }
+    if sh.polkit is .Some(pk) && pk.is_real_polkit {
+        sh.emit(.CancelPolkit)
+    }
+    sh.polkit = .None
+}
+
+pub fn DmsShell.close_popout(mut sh: DmsShell) {
+    if sh.active_popout is .None {
+        return
+    }
+    if sh.active_popout is .PolkitDialog || sh.pam_owner is .DemoAuth {
+        cancel_demo_auth_if_active(mut sh)
+    }
+    if sh.active_popout is .NetworkPanel {
+        sh.wifi_pw_target = .None
+        sh.wifi_pw_input = ""
+        sh.net_opened_from_cc = false
+        sh.set_net_status(.None)
+    }
+    if sh.active_popout is .TrayMenu {
+        sh.tray_menu_anchor_x = -1.0
+        sh.tray_path.clear()
+    }
+    if sh.dmenu_active {
+        sh.dmenu_active = false
+        sh.emit(.DmenuFinished { selected: .None })
+    }
+    sh.dragging_slider = .None
+    sh.list_scroll = 0
+    sh.popout_spring.params = dms.anim.SPRING_POPOUT_CLOSE
+    // Immediately unmount on close so compositor backdrop blur (Frosted / Liquid Glass)
+    // never lingers as an empty blurred rectangle while pixels fade out.
+    sh.popout_spring.set_target(0.0, false)
+    sh.active_popout = .None
+}
+
+pub fn DmsShell.open_popout(mut sh: DmsShell, target: ActivePopout) {
+    if sh.locked {
+        return
+    }
+    if sh.active_popout == target && sh.popout_spring.target > 0.5 {
+        sh.close_popout()
+        return
+    }
+    if (sh.active_popout is .PolkitDialog || sh.pam_owner is .DemoAuth) && !(target is .PolkitDialog) {
+        cancel_demo_auth_if_active(mut sh)
+    }
+    if sh.active_popout is .NetworkPanel || target is .NetworkPanel {
+        sh.set_net_status(.None)
+    }
+    if !(target is .NetworkPanel) {
+        sh.wifi_pw_target = .None
+        sh.wifi_pw_input = ""
+        sh.net_opened_from_cc = false
+    }
+    if sh.dmenu_active && target != .Launcher {
+        sh.dmenu_active = false
+        sh.emit(.DmenuFinished { selected: .None })
+    }
+    sh.active_popout = target
+    sh.launcher_selected = 0
+    sh.launcher_scroll = 0
+    sh.list_scroll = 0
+    sh.dragging_slider = .None
+    sh.popout_spring.params = dms.anim.SpringParams.from_config(sh.cfg.animations)
+    sh.popout_spring.snap(0.0)
+    sh.popout_spring.set_target(1.0, sh.cfg.animations.enabled)
+    if target is .NetworkPanel {
+        sh.emit(.RequestWifiScan)
+    }
+}
+
+pub fn DmsShell.start_dmenu(mut sh: DmsShell, move prompt: Option<str>, move items: Vec<str>) {
+    sh.launcher_mode = .Dmenu
+    sh.dmenu_prompt = move prompt
+    sh.dmenu_items = move items
+    sh.dmenu_active = true
+    sh.launcher_query = ""
+    sh.launcher_selected = 0
+    sh.launcher_scroll = 0
+    sh.invalidate_launcher_cache()
+    if sh.active_popout != .Launcher {
+        sh.open_popout(.Launcher)
+    }
+}
+
+/// Push a notification into the store and show a floating toast popup when Notification Center is closed & DND is off.
+pub fn DmsShell.notify(
+    mut sh: DmsShell,
+    app_name: str,
+    summary: str,
+    body: str,
+    urgency: dms.services.NotificationUrgency,
+    now_ms: u64,
+) -> u32 {
+    let id = sh.notifications.push(app_name, summary, body, urgency, now_ms)
+    if sh.cfg.notifications.enabled && !sh.cfg.notifications.dnd && sh.active_popout != .Notifications {
+        sh.toast_remaining_ms = sh.cfg.notifications.timeout_ms
+        sh.toast_spring.set_target(1.0, sh.cfg.animations.enabled)
+    }
+    id
+}
+
+/// Open a Polkit authentication prompt dialog.
+pub fn DmsShell.open_polkit(mut sh: DmsShell, action_message: str, username: str) {
+    sh.polkit = .Some(PolkitPromptState {
+        action_message: action_message.clone()
+        username: username.clone()
+    })
+    sh.open_popout(.PolkitDialog)
+}
+
+/// Horizontal left edge for a tray context menu centered under the clicked icon, clamped to the screen.
+pub fn tray_menu_anchor_left(anchor_x: f32, menu_w: f32, screen_w: f32) -> f32 {
+    let max_left = std.f32.max(screen_w - menu_w - 8.0, 8.0)
+    std.f32.clamp(anchor_x - menu_w * 0.5, 8.0, max_left)
+}
+
+/// Parent flat row index of the submenu currently shown by the tray context menu (-1 = root).
+pub fn tray_menu_current_parent(sh: DmsShell) -> i32 {
+    if sh.tray_path.is_empty() {
+        -1
+    } else {
+        sh.tray_path[sh.tray_path.len() - 1]
+    }
+}
+
+/// Flat row indices of the siblings visible at the current tray menu path.
+pub fn tray_menu_active_indices(sh: DmsShell) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let parent = tray_menu_current_parent(sh)
+    for i in 0..sh.tray_items.len() {
+        if sh.tray_items[i].parent == parent {
+            out.push(i)
+        }
+    }
+    out
+}
+
+/// Desired layer-surface size of the tray context menu (width 256, dynamic height clamped 56..440).
+pub fn tray_menu_desired_size(sh: DmsShell) -> (u32, u32) {
+    let parent = tray_menu_current_parent(sh)
+    let back_h: f32 = if sh.tray_path.is_empty() { 0.0 } else { 32.0 }
+    let h: f32 = 22.0 + back_h
+    for i in 0..sh.tray_items.len() {
+        let item = sh.tray_items[i]
+        if item.parent != parent { continue }
+        h += if item.is_separator { 9.0 } else { 32.0 }
+    }
+    (256u32, std.f32.clamp(h, 56.0, 440.0).to_u32())
+}
+
+/// Largest starting position (within the active sibling list) that still fills the max-height
+/// tray menu without leaving blank trailing panel space. 0 when all active items fit.
+pub fn tray_menu_max_scroll(sh: DmsShell) -> u64 {
+    let active = tray_menu_active_indices(sh)
+    if active.is_empty() { return 0 }
+    let back_h: f32 = if sh.tray_path.is_empty() { 0.0 } else { 32.0 }
+    let budget: f32 = 440.0 - 20.0 - back_h
+    let total: f32 = 0.0
+    for i in 0..active.len() {
+        let item = sh.tray_items[active[i]]
+        total += if item.is_separator { 9.0 } else { 32.0 }
+    }
+    if total <= budget { return 0 }
+    let suffix: f32 = 0.0
+    let start: u64 = active.len()
+    let idx: u64 = active.len()
+    for _step in 0..active.len() {
+        idx -= 1
+        let item = sh.tray_items[active[idx]]
+        let h: f32 = if item.is_separator { 9.0 } else { 32.0 }
+        if suffix + h > budget {
+            break
+        }
+        suffix += h
+        start = idx
+    }
+    start
+}
+
+/// Adjust `list_scroll` so the keyboard-selected tray row stays visible within the max-height
+/// panel budget (used after keyboard navigation; mouse wheel remains free to scroll independently).
+priv fn tray_menu_ensure_selection_visible(mut sh: DmsShell) {
+    let active = tray_menu_active_indices(sh)
+    if active.is_empty() { return }
+    let sel = if sh.tray_selected >= active.len() { active.len() - 1 } else { sh.tray_selected }
+    let back_h: f32 = if sh.tray_path.is_empty() { 0.0 } else { 32.0 }
+    let budget: f32 = 440.0 - 20.0 - back_h
+    let start = sel
+    let item0 = sh.tray_items[active[sel]]
+    let load: f32 = if item0.is_separator { 9.0 } else { 32.0 }
+    while start > 0 {
+        let prev_item = sh.tray_items[active[start - 1]]
+        let ph: f32 = if prev_item.is_separator { 9.0 } else { 32.0 }
+        if load + ph > budget { break }
+        start -= 1
+        load += ph
+    }
+    let max_s = tray_menu_max_scroll(sh)
+    sh.list_scroll = if start > max_s { max_s } else { start }
+}
+
+priv fn tray_menu_move_selection(mut sh: DmsShell, delta: i32) -> bool {
+    let active = tray_menu_active_indices(sh)
+    let len = active.len()
+    if len == 0 { return false }
+    let idx = if sh.tray_selected >= len { len - 1 } else { sh.tray_selected }
+    for _step in 0..len {
+        if delta > 0 {
+            idx = if idx + 1 >= len { 0 } else { idx + 1 }
+        } else {
+            idx = if idx == 0 { len - 1 } else { idx - 1 }
+        }
+        let item = sh.tray_items[active[idx]]
+        if !item.is_separator && item.enabled {
+            sh.tray_selected = idx
+            tray_menu_ensure_selection_visible(mut sh)
+            return true
+        }
+    }
+    false
+}
+
+priv fn tray_menu_go_back(mut sh: DmsShell) -> bool {
+    let n = sh.tray_path.len()
+    if n == 0 { return false }
+    sh.tray_path.truncate(n - 1)
+    sh.tray_selected = 0
+    sh.list_scroll = 0
+    true
+}
+
+priv fn tray_menu_navigate_into(mut sh: DmsShell, row: u64) -> bool {
+    if row >= sh.tray_items.len() { return false }
+    let item = sh.tray_items[row]
+    if !item.enabled || item.is_separator { return false }
+    if item.has_children {
+        sh.tray_path.push(row.to_i32())
+        sh.tray_selected = 0
+        sh.list_scroll = 0
+        return true
+    }
+    if sh.active_tray_idx >= 0 {
+        sh.emit(.ClickTrayMenuItem { app_index: sh.active_tray_idx, item_id: item.id })
+    }
+    sh.close_popout()
+    true
+}
+
+priv fn tray_menu_activate_selected(mut sh: DmsShell) -> bool {
+    let active = tray_menu_active_indices(sh)
+    if active.is_empty() { return false }
+    let idx = if sh.tray_selected >= active.len() { active.len() - 1 } else { sh.tray_selected }
+    tray_menu_navigate_into(mut sh, active[idx])
+}
+
+/// Open the Material 3 Tray context menu with provided menu entries.
+pub fn DmsShell.open_tray_menu(mut sh: DmsShell, move items: Vec<TrayMenuEntry>) {
+    sh.tray_items = move items
+    sh.tray_path.clear()
+    sh.tray_selected = 0
+    sh.list_scroll = 0
+    if sh.active_popout is .TrayMenu && sh.popout_spring.target > 0.5 {
+        return
+    }
+    sh.open_popout(.TrayMenu)
+}
+
+pub fn DmsShell.show_osd(mut sh: DmsShell, move payload: dms.core.OsdPayload) {
+    if !sh.cfg.osd.enabled || sh.locked {
+        return
+    }
+    sh.osd_payload = .Some(move payload)
+    sh.osd_remaining_ms = sh.cfg.osd.timeout_ms
+    sh.osd_spring.set_target(1.0, sh.cfg.animations.enabled)
+}
+
+/// Request session lock. In preview mode locks immediately; in production waits for compositor lock engagement!
+pub fn DmsShell.lock_now(mut sh: DmsShell) {
+    if !sh.cfg.lock.enabled || sh.locked || sh.lock_pending {
+        return
+    }
+    sh.lock_password = ""
+    sh.lock_error = .None
+    sh.lock_verifying = false
+    sh.close_popout()
+    // Immediately dismiss any open popout/OSD/Polkit when locking so nothing lingers behind the lock screen!
+    sh.active_popout = .None
+    sh.popout_spring.snap(0.0)
+    sh.polkit = .None
+    sh.osd_payload = .None
+    sh.osd_remaining_ms = 0
+    sh.osd_spring.snap(0.0)
+    if sh.preview_mode {
+        sh.locked = true
+        sh.lock_pending = false
+        sh.lock_unlocking = false
+        sh.lock_spring.snap(0.0)
+        sh.lock_spring.set_target(1.0, sh.cfg.animations.enabled)
+    } else {
+        sh.lock_pending = true
+        sh.lock_unlocking = false
+    }
+    sh.emit(.EngageSessionLock)
+}
+
+/// Confirm compositor has established `ext-session-lock-v1` lock surfaces.
+pub fn DmsShell.confirm_session_lock(mut sh: DmsShell) {
+    sh.lock_pending = false
+    sh.locked = true
+    sh.lock_unlocking = false
+    sh.lock_verifying = false
+    sh.lock_password = ""
+    sh.lock_error = .None
+    sh.hovered = .None
+    sh.dragging_slider = .None
+    sh.lock_spring.snap(0.0)
+    sh.lock_spring.set_target(1.0, sh.cfg.animations.enabled)
+}
+
+/// Roll back pending lock if compositor refused or lacks `ext-session-lock-v1` (fail-closed with visible error).
+pub fn DmsShell.fail_session_lock(mut sh: DmsShell, reason: str) {
+    sh.lock_pending = false
+    sh.locked = false
+    sh.lock_unlocking = false
+    sh.lock_verifying = false
+    sh.lock_password = ""
+    sh.lock_spring.snap(0.0)
+    let _ = sh.notify("dms-blood", "Session Lock Unavailable", reason, .Critical, 0)
+}
+
+pub fn DmsShell.unlock_ok(mut sh: DmsShell) {
+    sh.lock_pending = false
+    sh.lock_verifying = false
+    sh.lock_password = ""
+    sh.lock_error = .None
+    sh.hovered = .None
+    if sh.cfg.animations.enabled && sh.locked {
+        // Smooth Noctalia-style spring dissolve & glide-up before releasing ext-session-lock-v1!
+        sh.lock_unlocking = true
+        sh.lock_spring.set_target(0.0, true)
+    } else {
+        sh.locked = false
+        sh.lock_unlocking = false
+        sh.lock_spring.snap(0.0)
+        sh.emit(.ReleaseSessionLock)
+    }
+}
+
+pub fn DmsShell.lock_auth_failed(mut sh: DmsShell, msg: str) {
+    sh.lock_verifying = false
+    sh.lock_password = ""
+    sh.lock_error = .Some(msg.clone())
+    sh.lock_shake.snap(0.0)
+    sh.lock_shake.impulse(560.0)
+}
+
+priv fn step_volume(cur: u8, delta: i32) -> u8 {
+    let next = cur.to_i32() + delta
+    if next < 0 { 0u8 } else if next > 150 { 150u8 } else { next.to_u8() }
+}
+
+/// Ordered list of open windows for the Window Switcher (cached by `niri_windows_rev`!).
+pub fn DmsShell.window_list(mut sh: DmsShell) -> Vec<dms.services.WindowInfo> {
+    if sh.cached_windows_rev == sh.niri_windows_rev && sh.cached_windows.len() == sh.niri.windows.len() {
+        return sh.cached_windows.clone()
+    }
+    let out: Vec<dms.services.WindowInfo> = []
+    let vals = sh.niri.windows.values_view()
+    for w in vals {
+        out.push(w.clone())
+    }
+    out.sort_by { a, b => a.id.cmp(b.id) }
+    sh.cached_windows = out.clone()
+    sh.cached_windows_rev = sh.niri_windows_rev
+    out
+}
+
+/// Filtered Dmenu items matching `launcher_query`.
+pub fn DmsShell.filtered_dmenu_items(sh: DmsShell) -> Vec<str> {
+    let q = sh.launcher_query.trim()
+    let out: Vec<str> = []
+    for item in sh.dmenu_items {
+        if q.is_empty() || dms.services.fuzzy_score(q, item) >= 0 {
+            out.push(item.clone())
+            if out.len() >= MAX_LAUNCHER_ITEMS { break }
+        }
+    }
+    out
+}
+
+/// Exact number of launcher rows that fit inside the 460px launcher panel (shared between renderer and navigation!).
+pub fn launcher_visible_rows(mut sh: DmsShell) -> u64 {
+    sh.ensure_launcher_cache()
+    let has_calc = sh.launcher_mode is .Apps
+        && sh.cfg.launcher.show_calculator
+        && sh.cached_calc_val is .Some(_)
+    let show_tabs = sh.cfg.launcher.show_mode_tabs && !(sh.launcher_mode is .Dmenu)
+    if has_calc && show_tabs {
+        4
+    } else if has_calc || show_tabs {
+        5
+    } else {
+        6
+    }
+}
+
+priv fn sync_launcher_scroll(mut sh: DmsShell) {
+    let vis = launcher_visible_rows(mut sh)
+    if sh.launcher_selected < sh.launcher_scroll {
+        sh.launcher_scroll = sh.launcher_selected
+    } else if sh.launcher_selected >= sh.launcher_scroll + vis {
+        sh.launcher_scroll = sh.launcher_selected - vis + 1
+    }
+}
+
+/// Handle one IPC request, mutating shell state, queuing real side-effect actions, and returning `IpcResponse`.
+pub fn DmsShell.handle_ipc(mut sh: DmsShell, move req: dms.core.IpcRequest, rss_kb: u64) -> dms.core.IpcResponse {
+    match move req {
+        .ToggleLauncher => {
+            sh.launcher_mode = .Apps
+            sh.launcher_query = ""
+            sh.launcher_selected = 0
+            sh.launcher_scroll = 0
+            sh.open_popout(.Launcher)
+            .Ok { message: .Some("toggled launcher") }
+        }
+        .OpenLauncher { clipboard } => {
+            sh.launcher_mode = if clipboard { .Clipboard } else { .Apps }
+            sh.launcher_query = ""
+            sh.launcher_selected = 0
+            sh.launcher_scroll = 0
+            sh.open_popout(.Launcher)
+            .Ok { message: .Some("opened launcher") }
+        }
+        .ToggleControlCenter => {
+            sh.open_popout(.ControlCenter)
+            .Ok { message: .Some("toggled control center") }
+        }
+        .ToggleNotifications => {
+            sh.open_popout(.Notifications)
+            .Ok { message: .Some("toggled notifications") }
+        }
+        .ToggleClipboard => {
+            sh.launcher_mode = .Clipboard
+            sh.open_popout(.Clipboard)
+            .Ok { message: .Some("toggled clipboard") }
+        }
+        .ToggleWallpaperPicker => {
+            sh.open_popout(.WallpaperPicker)
+            .Ok { message: .Some("toggled wallpaper picker") }
+        }
+        .NextWallpaper => {
+            if !sh.wallpapers.is_empty() {
+                sh.wallpaper_idx = (sh.wallpaper_idx + 1) % sh.wallpapers.len()
+                let wp = sh.wallpapers[sh.wallpaper_idx].clone()
+                sh.cfg.theme.wallpaper_path = .Some(wp.clone())
+                sh.emit(.SyncWallpaper { path: .Some(move wp) })
+                sh.emit(.PersistConfig)
+            }
+            .Ok { message: .Some("next wallpaper") }
+        }
+        .PrevWallpaper => {
+            if !sh.wallpapers.is_empty() {
+                sh.wallpaper_idx = if sh.wallpaper_idx == 0 {
+                    sh.wallpapers.len() - 1
+                } else {
+                    sh.wallpaper_idx - 1
+                }
+                let wp = sh.wallpapers[sh.wallpaper_idx].clone()
+                sh.cfg.theme.wallpaper_path = .Some(wp.clone())
+                sh.emit(.SyncWallpaper { path: .Some(move wp) })
+                sh.emit(.PersistConfig)
+            }
+            .Ok { message: .Some("prev wallpaper") }
+        }
+        .RandomWallpaper => {
+            if sh.wallpapers.len() > 1 {
+                let seed = std.perf.now_ns() ^ (sh.wallpaper_idx * 2654435761u64)
+                let next = seed % sh.wallpapers.len()
+                sh.wallpaper_idx = if next == sh.wallpaper_idx {
+                    (next + 1) % sh.wallpapers.len()
+                } else {
+                    next
+                }
+                let wp = sh.wallpapers[sh.wallpaper_idx].clone()
+                sh.cfg.theme.wallpaper_path = .Some(wp.clone())
+                sh.emit(.SyncWallpaper { path: .Some(move wp) })
+                sh.emit(.PersistConfig)
+            } else if sh.wallpapers.len() == 1 {
+                let wp = sh.wallpapers[0].clone()
+                sh.cfg.theme.wallpaper_path = .Some(wp.clone())
+                sh.emit(.SyncWallpaper { path: .Some(move wp) })
+                sh.emit(.PersistConfig)
+            }
+            .Ok { message: .Some("random wallpaper") }
+        }
+        .ToggleWindowSwitcher => {
+            sh.open_popout(.WindowSwitcher)
+            .Ok { message: .Some("toggled window switcher") }
+        }
+        .WindowSwitcherNext => {
+            if sh.active_popout != .WindowSwitcher {
+                sh.open_popout(.WindowSwitcher)
+            }
+            let n = sh.niri.windows.len()
+            if n > 0 {
+                sh.launcher_selected = (sh.launcher_selected + 1) % n
+            } else {
+                sh.launcher_selected = 0
+            }
+            .Ok { message: .Some("window switcher next") }
+        }
+        .WindowSwitcherPrev => {
+            if sh.active_popout != .WindowSwitcher {
+                sh.open_popout(.WindowSwitcher)
+            }
+            let n = sh.niri.windows.len()
+            if n > 0 {
+                sh.launcher_selected = if sh.launcher_selected == 0 { n - 1 } else { sh.launcher_selected - 1 }
+            } else {
+                sh.launcher_selected = 0
+            }
+            .Ok { message: .Some("window switcher prev") }
+        }
+        .Dmenu { prompt, items } => {
+            sh.start_dmenu(move prompt, move items)
+            .DmenuSelection { selected: .None }
+        }
+        .ToggleSettings => {
+            sh.open_popout(.Settings)
+            .Ok { message: .Some("toggled settings") }
+        }
+        .TogglePowerMenu => {
+            sh.open_popout(.PowerMenu)
+            .Ok { message: .Some("toggled power menu") }
+        }
+        .Lock => {
+            if !sh.cfg.lock.enabled {
+                .Error { message: "lock screen is disabled in config" }
+            } else {
+                sh.lock_now()
+                .Ok { message: .Some("lock requested") }
+            }
+        }
+        .VolumeUp => {
+            sh.audio.volume_percent = step_volume(sh.audio.volume_percent, 5)
+            sh.audio.muted = false
+            sh.emit(.SetVolume { percent: sh.audio.volume_percent })
+            sh.show_osd(.Volume { percent: sh.audio.volume_percent, muted: false })
+            .Ok { message: .Some("volume ${sh.audio.volume_percent}%") }
+        }
+        .VolumeDown => {
+            sh.audio.volume_percent = step_volume(sh.audio.volume_percent, -5)
+            sh.emit(.SetVolume { percent: sh.audio.volume_percent })
+            sh.show_osd(.Volume { percent: sh.audio.volume_percent, muted: sh.audio.muted })
+            .Ok { message: .Some("volume ${sh.audio.volume_percent}%") }
+        }
+        .VolumeMute => {
+            sh.audio.muted = !sh.audio.muted
+            sh.emit(.ToggleMute)
+            sh.show_osd(.Volume { percent: sh.audio.volume_percent, muted: sh.audio.muted })
+            .Ok { message: .Some(if sh.audio.muted { "muted" } else { "unmuted" }) }
+        }
+        .MicMute => {
+            sh.audio.mic_muted = !sh.audio.mic_muted
+            sh.emit(.ToggleMicMute)
+            sh.show_osd(.Mic { percent: sh.audio.mic_percent, muted: sh.audio.mic_muted })
+            .Ok { message: .Some(if sh.audio.mic_muted { "mic muted" } else { "mic unmuted" }) }
+        }
+        .BrightnessUp => {
+            let cur_pct: f32 = if sh.brightness is .Some(b) { b.percent } else { 0.5 }
+            let dev = if sh.brightness is .Some(b) { b.device.clone() } else { "backlight" }
+            let mx = if sh.brightness is .Some(b) { b.max_value } else { 100u32 }
+            let next = std.f32.clamp(cur_pct + 0.05, 0.02, 1.0)
+            sh.brightness = .Some(dms.services.BrightnessState { device: move dev, percent: next, max_value: mx })
+            sh.emit(.SetBrightness { percent: next })
+            let pct_u8 = std.f32.round(next * 100.0).to_u8()
+            sh.show_osd(.Brightness { percent: pct_u8 })
+            .Ok { message: .Some("brightness ${pct_u8}%") }
+        }
+        .BrightnessDown => {
+            let cur_pct: f32 = if sh.brightness is .Some(b) { b.percent } else { 0.5 }
+            let dev = if sh.brightness is .Some(b) { b.device.clone() } else { "backlight" }
+            let mx = if sh.brightness is .Some(b) { b.max_value } else { 100u32 }
+            let next = std.f32.clamp(cur_pct - 0.05, 0.0, 1.0)
+            sh.brightness = .Some(dms.services.BrightnessState { device: move dev, percent: next, max_value: mx })
+            sh.emit(.SetBrightness { percent: next })
+            let pct_u8 = std.f32.round(next * 100.0).to_u8()
+            sh.show_osd(.Brightness { percent: pct_u8 })
+            .Ok { message: .Some("brightness ${pct_u8}%") }
+        }
+        .MediaPlayPause => {
+            sh.media_playing = !sh.media_playing
+            sh.emit(.MediaControl { action: "play-pause" })
+            sh.show_osd(.Message { title: "Media", subtitle: .Some(if sh.media_playing { "Playing" } else { "Paused" }) })
+            .Ok { message: .Some("media play/pause") }
+        }
+        .MediaNext => {
+            sh.emit(.MediaControl { action: "next" })
+            sh.show_osd(.Message { title: "Media", subtitle: .Some("Next Track") })
+            .Ok { message: .Some("media next") }
+        }
+        .MediaPrev => {
+            sh.emit(.MediaControl { action: "previous" })
+            sh.show_osd(.Message { title: "Media", subtitle: .Some("Previous Track") })
+            .Ok { message: .Some("media prev") }
+        }
+        .ShowOsd { payload } => {
+            sh.show_osd(move payload)
+            .Ok { message: .None }
+        }
+        .SetTheme { name } => {
+            if name == "dynamic" {
+                sh.cfg.theme.mode = .Dynamic
+                sh.emit(.SyncWallpaper { path: sh.cfg.theme.wallpaper_path.clone() })
+            } else if dms.core.Color.from_hex(name) is .Some(_) {
+                sh.cfg.theme.mode = .Custom
+                sh.cfg.theme.custom_seed_hex = move name
+            } else {
+                sh.cfg.theme.mode = .Stock
+                sh.cfg.theme.stock_name = move name
+            }
+            sh.refresh_palette()
+            sh.emit(.PersistConfig)
+            .Ok { message: .Some("theme set to ${sh.palette.name}") }
+        }
+        .SetLauncherStyle { style } => {
+            if dms.core.LauncherStyle.from_str(style) is .Some(ls) {
+                sh.cfg.launcher.style = ls
+                sh.emit(.PersistConfig)
+                .Ok { message: .Some("launcher style set to ${ls.as_str()}") }
+            } else {
+                .Error { message: "unknown launcher style: ${style}" }
+            }
+        }
+        .ToggleLightMode => {
+            sh.cfg.theme.light_mode = !sh.cfg.theme.light_mode
+            sh.refresh_palette()
+            sh.emit(.PersistConfig)
+            .Ok { message: .Some(if sh.cfg.theme.light_mode { "light mode" } else { "dark mode" }) }
+        }
+        .SetWallpaper { path } => {
+            sh.cfg.theme.wallpaper_path = .Some(path.clone())
+            sh.emit(.SyncWallpaper { path: .Some(move path) })
+            sh.emit(.PersistConfig)
+            .Ok { message: .Some("wallpaper updated") }
+        }
+        .ReloadConfig => {
+            sh.emit(.ReloadConfigFromDisk)
+            .Ok { message: .Some("config reload queued") }
+        }
+        .Status => {
+            .Status {
+                version: SHELL_VERSION
+                rss_kb
+                theme: sh.palette.name.clone()
+                launcher_style: sh.cfg.launcher.style.as_str()
+                locked: sh.locked
+                workspaces: sh.niri.workspaces.len()
+                notifications: sh.notifications.items.len()
+            }
+        }
+        .Quit => {
+            sh.quit_requested = true
+            .Ok { message: .Some("quitting") }
+        }
+    }
+}
+
+/// Step all demand-driven springs and lazy surface lifecycle. Drops to 0 FPS once settled.
+pub fn DmsShell.tick(mut sh: DmsShell, dt_sec: f32) -> dms.wayland.TickResult {
+    let res = dms.wayland.TickResult {}
+    let dt_ms = std.f32.round(std.f32.clamp(dt_sec, 0.0, 0.1) * 1000.0).to_u64()
+
+    if sh.popout_spring.step(dt_sec) {
+        match sh.active_popout {
+            .Launcher => res.launcher = true
+            .Clipboard => res.clipboard = true
+            .ControlCenter | .AudioPanel | .NetworkPanel | .BatteryPanel => res.control_center = true
+            .Notifications => res.notification_center = true
+            .Calendar => res.calendar = true
+            .WallpaperPicker => res.wallpaper_picker = true
+            .WindowSwitcher => res.window_switcher = true
+            .PowerMenu => res.power_menu = true
+            .Settings => res.settings = true
+            .TrayMenu => res.tray_menu = true
+            .PolkitDialog => res.polkit = true
+            .None => ()
+        }
+    }
+    if sh.active_popout != .None && !sh.popout_spring.is_active() && sh.popout_spring.target <= 0.01 {
+        sh.active_popout = .None
+    }
+
+    if sh.lock_shake.step(dt_sec) {
+        res.lock = true
+    }
+    if sh.lock_spring.step(dt_sec) {
+        res.lock = true
+    }
+    if sh.lock_unlocking && sh.lock_spring.value <= 0.03 {
+        sh.locked = false
+        sh.lock_unlocking = false
+        sh.lock_spring.snap(0.0)
+        sh.emit(.ReleaseSessionLock)
+        res.lock = true
+    }
+
+    if sh.osd_remaining_ms > 0 {
+        if dt_ms >= sh.osd_remaining_ms {
+            sh.osd_remaining_ms = 0
+            sh.osd_spring.set_target(0.0, sh.cfg.animations.enabled)
+        } else {
+            sh.osd_remaining_ms -= dt_ms
+            res.merge_wake(.Some(sh.osd_remaining_ms))
+        }
+    }
+
+    if sh.osd_spring.step(dt_sec) {
+        res.osd = true
+    }
+    if sh.osd_payload is .Some(_) && !sh.osd_spring.is_active() && sh.osd_spring.target <= 0.01 {
+        sh.osd_payload = .None
+    }
+
+    if sh.toast_remaining_ms > 0 {
+        if dt_ms >= sh.toast_remaining_ms {
+            sh.toast_remaining_ms = 0
+            sh.toast_spring.set_target(0.0, sh.cfg.animations.enabled)
+        } else {
+            sh.toast_remaining_ms -= dt_ms
+            res.merge_wake(.Some(sh.toast_remaining_ms))
+        }
+    }
+    if sh.toast_spring.step(dt_sec) {
+        res.notification_popups = true
+    }
+
+    res
+}
+
+pub fn launcher_result_count(mut sh: DmsShell) -> u64 {
+    sh.ensure_launcher_cache()
+    match sh.launcher_mode {
+        .Apps => sh.cached_cmd_matches.len() + sh.cached_app_matches.len()
+        .Clipboard => {
+            let n = sh.cached_clip_matches.len()
+            if n > MAX_LAUNCHER_ITEMS { MAX_LAUNCHER_ITEMS } else { n }
+        }
+        .Emoji => sh.cached_emoji_matches.len()
+        .Dmenu => sh.cached_dmenu_matches.len()
+    }
+}
+
+/// Activate the currently selected item in Launcher or WindowSwitcher.
+pub fn DmsShell.activate_selected(mut sh: DmsShell) -> bool {
+    if sh.active_popout is .WindowSwitcher {
+        let wins = sh.window_list()
+        if !wins.is_empty() {
+            let idx = sh.launcher_selected % wins.len()
+            let wid = wins[idx].id
+            sh.emit(.FocusWindow { id: wid })
+            sh.close_popout()
+            return true
+        }
+        return false
+    }
+    if !(sh.active_popout is .Launcher) {
+        return false
+    }
+    sh.ensure_launcher_cache()
+    match sh.launcher_mode {
+        .Dmenu => {
+            let picked: Option<str> = if sh.launcher_selected < sh.cached_dmenu_matches.len() {
+                .Some(sh.cached_dmenu_matches[sh.launcher_selected].clone())
+            } else {
+                .None
+            }
+            sh.dmenu_active = false
+            sh.emit(.DmenuFinished { selected: move picked })
+            sh.close_popout()
+            true
+        }
+        .Apps => {
+            let cmd_n = sh.cached_cmd_matches.len()
+            if cmd_n == 0 && sh.cached_app_matches.is_empty() && sh.cfg.launcher.show_calculator {
+                if sh.cached_calc_val is .Some(val) {
+                    let s = dms.services.format_calc_result(val)
+                    sh.clipboard.push(s, 0)
+                    sh.invalidate_launcher_cache()
+                    sh.emit(.PersistClipboard)
+                    sh.emit(.CopyClipboard { text: move s })
+                    sh.close_popout()
+                    return true
+                }
+            }
+            if sh.launcher_selected < cmd_n {
+                let kind = sh.cached_cmd_matches[sh.launcher_selected].kind
+                match kind {
+                    .Shutdown => { sh.close_popout(); sh.emit(.Power { action: .PowerOff }) }
+                    .Reboot => { sh.close_popout(); sh.emit(.Power { action: .Reboot }) }
+                    .Logout => { sh.close_popout(); sh.emit(.Power { action: .Logout }) }
+                    .Suspend => { sh.close_popout(); sh.emit(.Power { action: .Suspend }) }
+                    .Lock => { sh.lock_now() }
+                    .Settings => { sh.open_popout(.Settings) }
+                    .Wallpaper => { sh.open_popout(.WallpaperPicker) }
+                    .ToggleTheme => {
+                        sh.cfg.theme.light_mode = !sh.cfg.theme.light_mode
+                        sh.refresh_palette()
+                        sh.emit(.PersistConfig)
+                        sh.close_popout()
+                    }
+                    .Calculator => {
+                        sh.launcher_query = "= "
+                        sh.launcher_selected = 0
+                        sh.launcher_scroll = 0
+                        sh.invalidate_launcher_cache()
+                    }
+                }
+                return true
+            }
+            let app_i = sh.launcher_selected - cmd_n
+            if app_i < sh.cached_app_matches.len() {
+                let app = sh.apps[sh.cached_app_matches[app_i].app_index].clone()
+                sh.emit(.LaunchApp { app: move app })
+                sh.close_popout()
+                return true
+            }
+            false
+        }
+        .Clipboard => {
+            if sh.launcher_selected < sh.cached_clip_matches.len() && sh.launcher_selected < MAX_LAUNCHER_ITEMS {
+                let txt = sh.cached_clip_matches[sh.launcher_selected].text.clone()
+                sh.emit(.CopyClipboard { text: move txt })
+                sh.close_popout()
+                return true
+            }
+            false
+        }
+        .Emoji => {
+            if sh.launcher_selected < sh.cached_emoji_matches.len() {
+                let g = sh.cached_emoji_matches[sh.launcher_selected].glyph.clone()
+                sh.clipboard.push(g, 0)
+                sh.invalidate_launcher_cache()
+                sh.emit(.CopyClipboard { text: g.clone() })
+                sh.show_osd(.Message { title: "Copied Emoji", subtitle: .Some(move g) })
+                sh.close_popout()
+                return true
+            }
+            false
+        }
+    }
+}
+
+priv fn submit_lock_password(mut sh: DmsShell) -> bool {
+    if sh.lock_verifying {
+        return false
+    }
+    if sh.lock_password.is_empty() {
+        sh.lock_auth_failed("Enter password to unlock")
+        return true
+    }
+    let pw = std.mem.take(mut sh.lock_password)
+    sh.lock_verifying = true
+    sh.pam_owner = .Lock
+    sh.lock_error = .None
+    sh.emit(.VerifyLockPassword { password: move pw, owner: .Lock })
+    true
+}
+
+priv fn submit_polkit_password(mut sh: DmsShell) -> bool {
+    let .Some(pk) = sh.polkit else { return false }
+    if pk.verifying {
+        return false
+    }
+    if pk.password.is_empty() {
+        let next_pk = pk.clone()
+        next_pk.error = .Some("Enter password")
+        sh.polkit = .Some(move next_pk)
+        return true
+    }
+    let next_pk = pk.clone()
+    let pw = std.mem.take(mut next_pk.password)
+    next_pk.verifying = true
+    next_pk.error = .None
+    let is_real = next_pk.is_real_polkit
+    sh.polkit = .Some(move next_pk)
+    if is_real {
+        sh.emit(.SubmitPolkitPassword { password: move pw })
+    } else {
+        sh.pam_owner = .DemoAuth
+        sh.emit(.VerifyLockPassword { password: move pw, owner: .DemoAuth })
+    }
+    true
+}
+
+/// Handle a Wayland keyboard event across Lock Screen, Polkit, Launcher, Window Switcher, and Popouts.
+pub fn DmsShell.handle_key(
+    mut sh: DmsShell,
+    keysym: u32,
+    utf8: str,
+    mods: dms.wayland.KeyModifiers,
+) -> bool {
+    // 1. Lock Screen takes exclusive keyboard focus!
+    if sh.locked {
+        if sh.lock_verifying || sh.lock_unlocking {
+            return false
+        }
+        if keysym == 0xff08 {
+            if !sh.lock_password.is_empty() {
+                let n = sh.lock_password.floor_char_boundary(sh.lock_password.len() - 1)
+                let cut: view str = sh.lock_password[0..n]
+                sh.lock_password = cut.to_owned()
+                sh.lock_error = .None
+                return true
+            }
+            return false
+        }
+        if keysym == 0xff0d || keysym == 0xff8d {
+            return submit_lock_password(mut sh)
+        }
+        if keysym == 0xff1b {
+            sh.lock_password = ""
+            sh.lock_error = .None
+            return true
+        }
+        if !utf8.is_empty() && !mods.ctrl && !mods.alt && !mods.super_key {
+            sh.lock_password.push(utf8)
+            sh.lock_error = .None
+            return true
+        }
+        return false
+    }
+
+    // 2. Demo Auth dialog (not Polkit) captures password input when active
+    if sh.active_popout is .PolkitDialog {
+        if keysym == 0xff1b {
+            cancel_demo_auth_if_active(mut sh)
+            sh.close_popout()
+            return true
+        }
+        if sh.polkit is .Some(pk) {
+            if pk.verifying { return false }
+            let next_pk = pk.clone()
+            if keysym == 0xff08 {
+                if !next_pk.password.is_empty() {
+                    let n = next_pk.password.floor_char_boundary(next_pk.password.len() - 1)
+                    let cut: view str = next_pk.password[0..n]
+                    next_pk.password = cut.to_owned()
+                    next_pk.error = .None
+                    sh.polkit = .Some(move next_pk)
+                    return true
+                }
+                return false
+            }
+            if keysym == 0xff0d || keysym == 0xff8d {
+                return submit_polkit_password(mut sh)
+            }
+            if !utf8.is_empty() && !mods.ctrl && !mods.alt && !mods.super_key {
+                next_pk.password.push(utf8)
+                next_pk.error = .None
+                sh.polkit = .Some(move next_pk)
+                return true
+            }
+        }
+        return false
+    }
+
+    // 2b. Network panel Wi-Fi password entry
+    if sh.active_popout is .NetworkPanel && sh.wifi_pw_target is .Some(target_ssid) {
+        if keysym == 0xff1b {
+            sh.wifi_pw_target = .None
+            sh.wifi_pw_input = ""
+            return true
+        }
+        if keysym == 0xff08 {
+            if !sh.wifi_pw_input.is_empty() {
+                let n = sh.wifi_pw_input.floor_char_boundary(sh.wifi_pw_input.len() - 1)
+                let cut: view str = sh.wifi_pw_input[0..n]
+                sh.wifi_pw_input = cut.to_owned()
+                return true
+            }
+            return false
+        }
+        if keysym == 0xff0d || keysym == 0xff8d {
+            let ssid = target_ssid.clone()
+            let pw = std.mem.take(mut sh.wifi_pw_input)
+            sh.wifi_pw_target = .None
+            sh.set_net_status(.Some("Connecting to ${ssid}..."))
+            sh.emit(.ConnectWifi { ssid: move ssid, password: .Some(move pw) })
+            return true
+        }
+        if !utf8.is_empty() && !mods.ctrl && !mods.alt && !mods.super_key {
+            sh.wifi_pw_input.push(utf8)
+            return true
+        }
+        return false
+    }
+
+    // 2c. Tray context menu keyboard navigation (Escape/Left back out of submenus first)
+    if sh.active_popout is .TrayMenu {
+        if keysym == 0xff1b {
+            if tray_menu_go_back(mut sh) {
+                return true
+            }
+            // Root menu: fall through to Escape handler below to close the popout.
+        } else if keysym == 0xff52 || keysym == 0x6b {
+            return tray_menu_move_selection(mut sh, -1)
+        } else if keysym == 0xff54 || keysym == 0x6a {
+            return tray_menu_move_selection(mut sh, 1)
+        } else if keysym == 0xff51 || keysym == 0xff08 {
+            return tray_menu_go_back(mut sh)
+        } else if keysym == 0xff53 || keysym == 0xff0d || keysym == 0xff8d {
+            return tray_menu_activate_selected(mut sh)
+        }
+    }
+
+    // 3. Escape closes active popout (or quits preview when no popout is open)
+    if keysym == 0xff1b {
+        if sh.active_popout != .None {
+            sh.close_popout()
+        } else if sh.preview_mode {
+            sh.quit_requested = true
+        }
+        return true
+    }
+
+    // 4. Launcher keyboard navigation + input
+    if sh.active_popout is .Launcher {
+        if keysym == 0xff09 {
+            if !(sh.launcher_mode is .Dmenu) {
+                sh.launcher_mode = match sh.launcher_mode {
+                    .Apps => .Clipboard
+                    .Clipboard => .Emoji
+                    .Emoji => .Apps
+                    .Dmenu => .Dmenu
+                }
+                sh.launcher_selected = 0
+                sh.launcher_scroll = 0
+                return true
+            }
+            return false
+        }
+        if keysym == 0xff52 {
+            if sh.launcher_selected > 0 {
+                sh.launcher_selected -= 1
+                sync_launcher_scroll(mut sh)
+                return true
+            }
+            return false
+        }
+        if keysym == 0xff54 {
+            let total = launcher_result_count(mut sh)
+            if total > 0 && sh.launcher_selected + 1 < total {
+                sh.launcher_selected += 1
+                sync_launcher_scroll(mut sh)
+                return true
+            }
+            return false
+        }
+        if keysym == 0xff0d || keysym == 0xff8d {
+            return sh.activate_selected()
+        }
+        if keysym == 0xff08 {
+            if !sh.launcher_query.is_empty() {
+                let n = sh.launcher_query.floor_char_boundary(sh.launcher_query.len() - 1)
+                let cut: view str = sh.launcher_query[0..n]
+                sh.launcher_query = cut.to_owned()
+                sh.launcher_selected = 0
+                sh.launcher_scroll = 0
+                return true
+            }
+            return false
+        }
+        if !utf8.is_empty() && !mods.ctrl && !mods.alt && !mods.super_key {
+            sh.launcher_query.push(utf8)
+            sh.launcher_selected = 0
+            sh.launcher_scroll = 0
+            return true
+        }
+        return false
+    }
+
+    // 5. Window Switcher keyboard navigation (with auto-scrolling!)
+    if sh.active_popout is .WindowSwitcher {
+        let total = sh.niri.windows.len()
+        if keysym == 0xff09 || keysym == 0xff54 || keysym == 0xff53 {
+            if total > 0 {
+                if mods.shift {
+                    sh.launcher_selected = if sh.launcher_selected == 0 { total - 1 } else { sh.launcher_selected - 1 }
+                } else {
+                    sh.launcher_selected = (sh.launcher_selected + 1) % total
+                }
+                if sh.launcher_selected < sh.list_scroll { sh.list_scroll = sh.launcher_selected }
+                if sh.launcher_selected >= sh.list_scroll + 5 { sh.list_scroll = sh.launcher_selected - 4 }
+                return true
+            }
+        } else if keysym == 0xff52 || keysym == 0xff51 {
+            if total > 0 {
+                sh.launcher_selected = if sh.launcher_selected == 0 { total - 1 } else { sh.launcher_selected - 1 }
+                if sh.launcher_selected < sh.list_scroll { sh.list_scroll = sh.launcher_selected }
+                if sh.launcher_selected >= sh.list_scroll + 5 { sh.list_scroll = sh.launcher_selected - 4 }
+                return true
+            }
+        } else if keysym == 0xff0d || keysym == 0xff8d {
+            return sh.activate_selected()
+        }
+    }
+
+    false
+}
+
+priv fn update_slider_from_x(mut sh: DmsShell, slider_id: str, rect: dms.ui.Rect, x: f32) -> bool {
+    let knob_r = std.f32.max(rect.h * 0.42, 6.0)
+    let track_x = rect.x + knob_r
+    let track_w = std.f32.max(rect.w - knob_r * 2.0, 4.0)
+    let ratio = std.f32.clamp((x - track_x) / track_w, 0.0, 1.0)
+    if slider_id == "cc:vol_slider" {
+        let pct = std.f32.round(ratio * 100.0).to_u8()
+        if pct != sh.audio.volume_percent || sh.audio.muted {
+            sh.audio.volume_percent = pct
+            sh.audio.muted = false
+            sh.emit(.SetVolume { percent: pct })
+            return true
+        }
+    } else if slider_id == "audio:mic_slider" {
+        let pct = std.f32.round(ratio * 100.0).to_u8()
+        if pct != sh.audio.mic_percent || sh.audio.mic_muted {
+            sh.audio.mic_percent = pct
+            sh.audio.mic_muted = false
+            sh.emit(.SetMicVolume { percent: pct })
+            return true
+        }
+    } else if slider_id == "cc:bright_slider" {
+        let next = std.f32.clamp(ratio, 0.0, 1.0)
+        let prev: f32 = if sh.brightness is .Some(b) { b.percent } else { 0.5 }
+        if std.f32.abs(next - prev) >= 0.005 {
+            let dev = if sh.brightness is .Some(b) { b.device.clone() } else { "backlight" }
+            let mx = if sh.brightness is .Some(b) { b.max_value } else { 100u32 }
+            sh.brightness = .Some(dms.services.BrightnessState { device: move dev, percent: next, max_value: mx })
+            sh.emit(.SetBrightness { percent: next })
+            return true
+        }
+    } else if slider_id == "settings:bar_opacity_slider" {
+        let next = std.f32.clamp(ratio, 0.0, 1.0)
+        if std.f32.abs(next - sh.cfg.bar.opacity) >= 0.005 {
+            sh.cfg.bar.opacity = next
+            if next <= 0.01 {
+                sh.cfg.bar.style = .Transparent
+            } else if sh.cfg.bar.style is .Transparent {
+                sh.cfg.bar.style = .Flat
+            }
+            sh.emit(.PersistConfig)
+            sh.emit(.ReconfigureBar)
+            return true
+        }
+    } else if slider_id == "settings:bar_height_slider" {
+        let h = (26u32 + std.f32.round(ratio * 22.0).to_u32())
+        if h != sh.cfg.bar.height {
+            sh.cfg.bar.height = h
+            sh.emit(.PersistConfig)
+            sh.emit(.ReconfigureBar)
+            return true
+        }
+    } else if slider_id == "settings:bar_margin_slider" {
+        let m = std.f32.round(ratio * 16.0).to_u32()
+        if m != sh.cfg.bar.margin {
+            sh.cfg.bar.margin = m
+            sh.emit(.PersistConfig)
+            sh.emit(.ReconfigureBar)
+            return true
+        }
+    } else if slider_id == "settings:launcher_width_slider" {
+        let w = 440u32 + std.f32.round(ratio * 400.0).to_u32()
+        if w != sh.cfg.launcher.width_px {
+            sh.cfg.launcher.width_px = w
+            sh.emit(.PersistConfig)
+            return true
+        }
+    } else if slider_id == "settings:launcher_offset_slider" {
+        let off = 40i32 + std.f32.round(ratio * 220.0).to_i32()
+        if off != sh.cfg.launcher.top_offset {
+            sh.cfg.launcher.top_offset = off
+            sh.emit(.PersistConfig)
+            return true
+        }
+    } else if slider_id == "settings:ws_width_slider" {
+        let aw = 24u32 + std.f32.round(ratio * 40.0).to_u32()
+        if aw != sh.cfg.bar.workspace_active_width {
+            sh.cfg.bar.workspace_active_width = aw
+            sh.emit(.PersistConfig)
+            return true
+        }
+    } else if slider_id == "settings:ws_spacing_slider" {
+        let sp = 2u32 + std.f32.round(ratio * 10.0).to_u32()
+        if sp != sh.cfg.bar.workspace_spacing {
+            sh.cfg.bar.workspace_spacing = sp
+            sh.emit(.PersistConfig)
+            return true
+        }
+    } else if slider_id == "settings:glass_opacity_slider" {
+        let next = std.f32.clamp(0.45 + ratio * 0.55, 0.45, 1.0)
+        if std.f32.abs(next - sh.cfg.theme.glass_opacity) >= 0.005 {
+            sh.cfg.theme.glass_opacity = next
+            sh.refresh_palette()
+            sh.emit(.PersistConfig)
+            return true
+        }
+    } else if slider_id == "settings:radius_slider" {
+        let next = std.f32.clamp(std.f32.round(ratio * 28.0), 0.0, 28.0)
+        if std.f32.abs(next - sh.cfg.theme.corner_radius) >= 0.5 {
+            sh.cfg.theme.corner_radius = next
+            sh.emit(.PersistConfig)
+            sh.emit(.ReconfigureBar)
+            return true
+        }
+    }
+    false
+}
+
+/// Update hover target or active slider drag on pointer motion (zero-alloc when hover target is unchanged!).
+pub fn DmsShell.handle_pointer_motion(mut sh: DmsShell, hits: dms.ui.HitMap, x: f32, y: f32) -> bool {
+    if sh.locked {
+        sh.dragging_slider = .None
+        let hit_lock = match hits.hit_test(x, y) {
+            .Some(v) if v == "lock:submit" => true
+            _ => false
+        }
+        let was_lock = if sh.hovered is .Some(h) { h == "lock:submit" } else { false }
+        if hit_lock != was_lock {
+            sh.hovered = if hit_lock { .Some("lock:submit") } else { .None }
+            return true
+        }
+        return false
+    }
+    if sh.dragging_slider is .Some(sid) {
+        let sid_owned = sid.clone()
+        if hits.find_rect(sid_owned) is .Some(rect) {
+            return update_slider_from_x(mut sh, sid_owned, rect, x)
+        }
+    }
+    match hits.hit_test(x, y) {
+        .Some(v) => {
+            if sh.hovered is .Some(prev) && prev == v {
+                return false
+            }
+            sh.hovered = .Some(v.to_owned())
+            true
+        }
+        .None => {
+            if sh.hovered is .None {
+                return false
+            }
+            sh.hovered = .None
+            true
+        }
+    }
+}
+
+/// Handle pointer release (ends active slider drags).
+pub fn DmsShell.handle_pointer_release(mut sh: DmsShell) {
+    sh.dragging_slider = .None
+}
+
+/// Handle pointer leave (clears hover highlight cleanly).
+pub fn DmsShell.handle_pointer_leave(mut sh: DmsShell) -> bool {
+    sh.dragging_slider = .None
+    if sh.hovered is .Some(_) {
+        sh.hovered = .None
+        return true
+    }
+    false
+}
+
+/// Handle vertical scroll events across Launcher, scrollable popouts, and bar volume (blocked while locked!).
+pub fn DmsShell.handle_scroll(mut sh: DmsShell, delta: i32) -> bool {
+    if sh.locked || delta == 0 {
+        return false
+    }
+    if sh.active_popout is .Launcher {
+        let total = launcher_result_count(mut sh)
+        if delta > 0 && total > 0 && sh.launcher_selected + 1 < total {
+            sh.launcher_selected += 1
+            sync_launcher_scroll(mut sh)
+            return true
+        } else if delta < 0 && sh.launcher_selected > 0 {
+            sh.launcher_selected -= 1
+            sync_launcher_scroll(mut sh)
+            return true
+        }
+        return false
+    }
+    if sh.active_popout is .WallpaperPicker {
+        let total_rows = (sh.wallpapers.len() + 2) / 3
+        if total_rows > 2 {
+            let max_s = total_rows - 2
+            if delta > 0 && sh.list_scroll < max_s { sh.list_scroll += 1; return true }
+            if delta < 0 && sh.list_scroll > 0 { sh.list_scroll -= 1; return true }
+        }
+        return false
+    }
+    if sh.active_popout is .Clipboard {
+        if sh.clipboard.items.len() > 7 {
+            let max_s = sh.clipboard.items.len() - 7
+            if delta > 0 && sh.list_scroll < max_s { sh.list_scroll += 1; return true }
+            if delta < 0 && sh.list_scroll > 0 { sh.list_scroll -= 1; return true }
+        }
+        return false
+    }
+    if sh.active_popout is .Notifications {
+        if sh.notifications.items.len() > 4 {
+            let max_s = sh.notifications.items.len() - 4
+            if delta > 0 && sh.list_scroll < max_s { sh.list_scroll += 1; return true }
+            if delta < 0 && sh.list_scroll > 0 { sh.list_scroll -= 1; return true }
+        }
+        return false
+    }
+    if sh.active_popout is .TrayMenu {
+        let max_s = tray_menu_max_scroll(sh)
+        let cur = if sh.list_scroll > max_s { max_s } else { sh.list_scroll }
+        if delta > 0 && cur < max_s { sh.list_scroll = cur + 1; return true }
+        if delta < 0 && cur > 0 { sh.list_scroll = cur - 1; return true }
+        if cur != sh.list_scroll { sh.list_scroll = cur; return true }
+        return false
+    }
+    if sh.active_popout is .WindowSwitcher {
+        if sh.niri.windows.len() > 5 {
+            let max_s = sh.niri.windows.len() - 5
+            if delta > 0 && sh.list_scroll < max_s { sh.list_scroll += 1; return true }
+            if delta < 0 && sh.list_scroll > 0 { sh.list_scroll -= 1; return true }
+        }
+        return false
+    }
+    if sh.active_popout is .NetworkPanel {
+        if sh.net.wifi_list.len() > 4 {
+            let max_s = sh.net.wifi_list.len() - 4
+            if delta > 0 && sh.list_scroll < max_s { sh.list_scroll += 1; return true }
+            if delta < 0 && sh.list_scroll > 0 { sh.list_scroll -= 1; return true }
+        }
+        return false
+    }
+    if sh.hovered is .Some(h) && h == "bar:volume" {
+        let step: i32 = if delta < 0 { 5 } else { -5 }
+        sh.audio.volume_percent = step_volume(sh.audio.volume_percent, step)
+        sh.emit(.SetVolume { percent: sh.audio.volume_percent })
+        sh.show_osd(.Volume { percent: sh.audio.volume_percent, muted: sh.audio.muted })
+        return true
+    }
+    if sh.hovered is .Some(h) && h == "bar:brightness" {
+        let cur: f32 = if sh.brightness is .Some(b) { b.percent } else { 0.5 }
+        let step: f32 = if delta < 0 { 0.05 } else { -0.05 }
+        let next = std.f32.clamp(cur + step, 0.0, 1.0)
+        if sh.brightness is .Some(b) {
+            sh.brightness = .Some(dms.services.BrightnessState { device: b.device.clone(), percent: next, max_value: b.max_value })
+        }
+        sh.emit(.SetBrightness { percent: next })
+        sh.show_osd(.Brightness { percent: std.f32.round(next * 100.0).to_u8() })
+        return true
+    }
+    if sh.cfg.bar.workspace_scroll && sh.hovered is .Some(h) && h.starts_with("bar:ws:") && !sh.niri.workspaces.is_empty() {
+        let n = sh.niri.workspaces.len()
+        let cur: u64 = 0
+        for i in 0..n {
+            if sh.niri.workspaces[i].is_active { cur = i; break }
+        }
+        let next_idx: Option<u64> = if delta > 0 {
+            if cur + 1 < n { .Some(cur + 1) } else if sh.cfg.niri.scroll_workspaces_wrap { .Some(0) } else { .None }
+        } else {
+            if cur > 0 { .Some(cur - 1) } else if sh.cfg.niri.scroll_workspaces_wrap { .Some(n - 1) } else { .None }
+        }
+        if next_idx is .Some(ni) {
+            sh.emit(.FocusWorkspace { idx: sh.niri.workspaces[ni].idx })
+            return true
+        }
+    }
+    false
+}
+
+/// Dispatch left-click against registered targets in the current frame's `HitMap` (strictly lock-isolated!).
+pub fn DmsShell.handle_click(mut sh: DmsShell, hits: dms.ui.HitMap, x: f32, y: f32) -> bool {
+    let target_owned: Option<str> = match hits.hit_test(x, y) {
+        .Some(v) => .Some(v.to_owned())
+        .None => .None
+    }
+    let .Some(id) = target_owned else {
+        return false
+    }
+
+    // Lock isolation: ONLY allow the lock screen's own submit button while locked!
+    if sh.locked {
+        if id == "lock:submit" {
+            return submit_lock_password(mut sh)
+        }
+        return false
+    }
+
+    // Sliders (click + begin drag)
+    if id == "cc:vol_slider" || id == "audio:mic_slider" || id == "cc:bright_slider"
+        || id == "settings:bar_opacity_slider" || id == "settings:bar_height_slider"
+        || id == "settings:bar_margin_slider" || id == "settings:glass_opacity_slider"
+        || id == "settings:radius_slider" || id == "settings:launcher_width_slider"
+        || id == "settings:launcher_offset_slider" || id == "settings:ws_width_slider"
+        || id == "settings:ws_spacing_slider"
+    {
+        sh.dragging_slider = .Some(id.clone())
+        if hits.find_rect(id) is .Some(rect) {
+            return update_slider_from_x(mut sh, id, rect, x)
+        }
+        return false
+    }
+
+    // Network DNS presets (`net:dns:<preset>`)
+    if id.starts_with("net:dns:") {
+        let preset: view str = id[8..]
+        sh.net.dns_preset = preset.to_owned()
+        sh.set_net_status(.Some("Applying DNS preset: ${preset}..."))
+        sh.emit(.ApplyDnsPreset { preset: preset.to_owned() })
+        return true
+    }
+
+    // Network Wi-Fi row click (`net:wifi_row:<idx>`)
+    if id.starts_with("net:wifi_row:") {
+        let rest: view str = id[13..]
+        if (try std.num.parse_u64(rest)).ok() is .Some(idx) && idx < sh.net.wifi_list.len() {
+            let entry = sh.net.wifi_list[idx]
+            if entry.active {
+                sh.emit(.DisconnectWifi)
+                sh.set_net_status(.Some("Disconnecting..."))
+            } else if entry.secured {
+                sh.wifi_pw_target = .Some(entry.ssid.clone())
+                sh.wifi_pw_input = ""
+            } else {
+                sh.set_net_status(.Some("Connecting to ${entry.ssid}..."))
+                sh.emit(.ConnectWifi { ssid: entry.ssid.clone(), password: .None })
+            }
+            return true
+        }
+    }
+
+    // Settings panel material (`settings:panel_style:<name>`)
+    if id.starts_with("settings:panel_style:") {
+        let name: view str = id[21..]
+        if dms.core.PanelStyle.from_str(name) is .Some(ps) {
+            sh.cfg.theme.panel_style = ps
+            sh.refresh_palette()
+            sh.emit(.PersistConfig)
+            sh.emit(.SyncWallpaper { path: sh.cfg.theme.wallpaper_path.clone() })
+            return true
+        }
+    }
+
+    // Settings bar styles (`settings:bar_style:<name>`)
+    if id.starts_with("settings:bar_style:") {
+        let name: view str = id[19..]
+        if dms.core.BarStyle.from_str(name) is .Some(bs) {
+            sh.cfg.bar.style = bs
+            if bs is .Transparent {
+                sh.cfg.bar.opacity = 0.0
+            } else if sh.cfg.bar.opacity < 0.25 {
+                sh.cfg.bar.opacity = 0.94
+            }
+            sh.emit(.PersistConfig)
+            sh.emit(.ReconfigureBar)
+            return true
+        }
+    }
+
+    // Settings workspace styles (`settings:ws_style:<name>`)
+    if id.starts_with("settings:ws_style:") {
+        let name: view str = id[18..]
+        if dms.core.WorkspaceIndicatorStyle.from_str(name) is .Some(ws) {
+            sh.cfg.bar.workspace_style = ws
+            sh.emit(.PersistConfig)
+            return true
+        }
+    }
+
+    // Settings display scale (`settings:scale:<val>`)
+    if id.starts_with("settings:scale:") {
+        let s: view str = id[15..]
+        sh.cfg.theme.scale_override = if s == "auto" {
+            .None
+        } else if s == "1.0" {
+            .Some(1.0)
+        } else if s == "1.25" {
+            .Some(1.25)
+        } else if s == "1.5" {
+            .Some(1.5)
+        } else {
+            sh.cfg.theme.scale_override
+        }
+        sh.emit(.PersistConfig)
+        sh.emit(.ReloadConfigFromDisk)
+        return true
+    }
+
+    // Settings bar module toggle (`settings:bar_mod:<name>`)
+    if id.starts_with("settings:bar_mod:") {
+        let m: view str = id[17..]
+        match m {
+            "launcher" => sh.cfg.bar.show_launcher = !sh.cfg.bar.show_launcher
+            "wallpaper" => sh.cfg.bar.show_wallpaper = !sh.cfg.bar.show_wallpaper
+            "window" => sh.cfg.bar.show_focused_window = !sh.cfg.bar.show_focused_window
+            "media" => sh.cfg.bar.show_media = !sh.cfg.bar.show_media
+            "theme" => sh.cfg.bar.show_theme_toggle = !sh.cfg.bar.show_theme_toggle
+            "notifications" => sh.cfg.bar.show_notifications = !sh.cfg.bar.show_notifications
+            "layout" => sh.cfg.bar.show_keyboard_layout = !sh.cfg.bar.show_keyboard_layout
+            "clipboard" => sh.cfg.bar.show_clipboard = !sh.cfg.bar.show_clipboard
+            "network" => sh.cfg.bar.show_network = !sh.cfg.bar.show_network
+            "bluetooth" => sh.cfg.bar.show_bluetooth = !sh.cfg.bar.show_bluetooth
+            "volume" => sh.cfg.bar.show_volume = !sh.cfg.bar.show_volume
+            "brightness" => sh.cfg.bar.show_brightness = !sh.cfg.bar.show_brightness
+            "battery" => sh.cfg.bar.show_battery = !sh.cfg.bar.show_battery
+            "control_center" => sh.cfg.bar.show_control_center = !sh.cfg.bar.show_control_center
+            "power" => sh.cfg.bar.show_power = !sh.cfg.bar.show_power
+            "tray" => sh.cfg.bar.show_tray = !sh.cfg.bar.show_tray
+            "labels" => sh.cfg.bar.show_labels = !sh.cfg.bar.show_labels
+            _ => return false
+        }
+        sh.emit(.PersistConfig)
+        return true
+    }
+
+    // Settings workspace indicator style (`settings:bar_ws:<style>`)
+    if id.starts_with("settings:bar_ws:") {
+        let ws: view str = id[16..]
+        match ws {
+            "pills" => sh.cfg.bar.workspace_style = .Pills
+            "dots" => sh.cfg.bar.workspace_style = .Dots
+            "lines" => sh.cfg.bar.workspace_style = .Lines
+            "cards" => sh.cfg.bar.workspace_style = .Cards
+            _ => return false
+        }
+        sh.emit(.PersistConfig)
+        return true
+    }
+
+    // Settings workspace label mode (`settings:ws_label:<mode>`)
+    if id.starts_with("settings:ws_label:") {
+        let lm: view str = id[18..]
+        match lm {
+            "numbers" => sh.cfg.bar.workspace_label_mode = .Numbers
+            "name" => sh.cfg.bar.workspace_label_mode = .Name
+            "none" => sh.cfg.bar.workspace_label_mode = .None
+            _ => return false
+        }
+        sh.emit(.PersistConfig)
+        return true
+    }
+
+    // Live StatusNotifierItem tray app click (`bar:tray_app:<idx>`) — passes real bar coordinates so popups align below the icon!
+    if id.starts_with("bar:tray_app:") {
+        let rest: view str = id[13..]
+        if (try std.num.parse_u64(rest)).ok() is .Some(idx) && idx < sh.tray_apps.len() {
+            let ax = if hits.find_rect(id) is .Some(ar) { ar.center_x().to_i32() } else { x.to_i32() }
+            let ay = sh.cfg.bar.effective_surface_height().to_i32() + 6
+            sh.emit(.ActivateTrayApp { index: idx.to_i32(), x: ax, y: ay })
+            return true
+        }
+    }
+
+    // Bar workspaces (`bar:ws:<idx>`)
+    if id.starts_with("bar:ws:") {
+        let rest: view str = id[7..]
+        if (try std.num.parse_u8(rest)).ok() is .Some(idx) {
+            sh.emit(.FocusWorkspace { idx })
+            return true
+        }
+    }
+
+    // Launcher rows (`launcher:row:<i>`)
+    if id.starts_with("launcher:row:") {
+        let rest: view str = id[13..]
+        if (try std.num.parse_u64(rest)).ok() is .Some(idx) {
+            sh.launcher_selected = idx
+            return sh.activate_selected()
+        }
+    }
+
+    // Wallpaper picker tile (`wall:pick:<i>`)
+    if id.starts_with("wall:pick:") {
+        let rest: view str = id[10..]
+        if (try std.num.parse_u64(rest)).ok() is .Some(idx) && idx < sh.wallpapers.len() {
+            sh.wallpaper_idx = idx
+            let wp = sh.wallpapers[idx].clone()
+            sh.cfg.theme.wallpaper_path = .Some(wp.clone())
+            sh.emit(.SyncWallpaper { path: .Some(move wp) })
+            sh.emit(.PersistConfig)
+            return true
+        }
+    }
+
+    // Window switcher click (`win:focus:<id>`)
+    if id.starts_with("win:focus:") {
+        let rest: view str = id[10..]
+        if (try std.num.parse_u64(rest)).ok() is .Some(wid) {
+            sh.emit(.FocusWindow { id: wid })
+            sh.close_popout()
+            return true
+        }
+    }
+
+    // Clipboard popout copy (`clip:copy:<i>`)
+    if id.starts_with("clip:copy:") {
+        let rest: view str = id[10..]
+        if (try std.num.parse_u64(rest)).ok() is .Some(idx) && idx < sh.clipboard.items.len() {
+            let txt = sh.clipboard.items[idx].text.clone()
+            sh.emit(.CopyClipboard { text: move txt })
+            sh.close_popout()
+            return true
+        }
+    }
+
+    // Notification dismiss (`notif:dismiss:<id>`)
+    if id.starts_with("notif:dismiss:") {
+        let rest: view str = id[14..]
+        if (try std.num.parse_u32(rest)).ok() is .Some(nid) {
+            return sh.notifications.dismiss(nid)
+        }
+    }
+
+    // Individual toast dismiss (`toast:dismiss:<id>`)
+    if id.starts_with("toast:dismiss:") {
+        let rest: view str = id[14..]
+        if (try std.num.parse_u32(rest)).ok() is .Some(nid) {
+            let _ = sh.notifications.dismiss(nid)
+            if sh.notifications.items.is_empty() {
+                sh.toast_remaining_ms = 0
+                sh.toast_spring.set_target(0.0, sh.cfg.animations.enabled)
+            }
+            return true
+        }
+    }
+
+    // Settings theme swatches (`settings:theme:<name>`)
+    if id.starts_with("settings:theme:") {
+        let name: view str = id[15..]
+        if name == "dynamic" {
+            sh.cfg.theme.mode = .Dynamic
+            sh.emit(.SyncWallpaper { path: sh.cfg.theme.wallpaper_path.clone() })
+        } else {
+            sh.cfg.theme.mode = .Stock
+            sh.cfg.theme.stock_name = name.to_owned()
+        }
+        sh.refresh_palette()
+        sh.emit(.PersistConfig)
+        return true
+    }
+
+    // Settings bar presets (`settings:bar_preset:<name>`)
+    if id.starts_with("settings:bar_preset:") {
+        let name: view str = id[20..]
+        if dms.core.BarPreset.from_str(name) is .Some(bp) {
+            sh.cfg.bar.apply_preset(bp)
+            sh.emit(.PersistConfig)
+            sh.emit(.ReconfigureBar)
+            return true
+        }
+    }
+
+    match id {
+        "bar:launcher" => { sh.launcher_mode = .Apps; sh.open_popout(.Launcher); true }
+        "bar:notifications" => { sh.open_popout(.Notifications); true }
+        "bar:network" => { sh.net_opened_from_cc = false; sh.open_popout(.NetworkPanel); true }
+        "bar:theme_toggle" => {
+            sh.cfg.theme.light_mode = !sh.cfg.theme.light_mode
+            sh.refresh_palette()
+            sh.emit(.PersistConfig)
+            true
+        }
+        "bar:control_center" | "bar:brightness" | "bar:bluetooth" => {
+            sh.open_popout(.ControlCenter)
+            true
+        }
+        "cc:open_network" => {
+            sh.net_opened_from_cc = true
+            sh.open_popout(.NetworkPanel)
+            true
+        }
+        "net:back" => {
+            if sh.net_opened_from_cc {
+                sh.net_opened_from_cc = false
+                sh.open_popout(.ControlCenter)
+            } else {
+                sh.close_popout()
+            }
+            true
+        }
+        "net:dns_flush" => {
+            sh.set_net_status(.Some("Flushed DNS cache"))
+            sh.emit(.FlushDnsCache)
+            true
+        }
+        "net:scan" => {
+            sh.net.wifi_scanning = true
+            sh.set_net_status(.Some("Scanning Wi-Fi networks..."))
+            sh.emit(.RequestWifiScan)
+            true
+        }
+        "net:wifi_toggle" => {
+            sh.wifi_enabled = !sh.wifi_enabled
+            sh.net.wifi_enabled = sh.wifi_enabled
+            sh.emit(.SetWifi { enabled: sh.wifi_enabled })
+            true
+        }
+        "net:wifi_disconnect" => {
+            sh.set_net_status(.Some("Disconnecting..."))
+            sh.emit(.DisconnectWifi)
+            true
+        }
+        "net:pw_cancel" => {
+            sh.wifi_pw_target = .None
+            sh.wifi_pw_input = ""
+            true
+        }
+        "net:pw_submit" => {
+            if sh.wifi_pw_target is .Some(target_ssid) {
+                let ssid = target_ssid.clone()
+                let pw = std.mem.take(mut sh.wifi_pw_input)
+                sh.wifi_pw_target = .None
+                sh.set_net_status(.Some("Connecting to ${ssid}..."))
+                sh.emit(.ConnectWifi { ssid: move ssid, password: .Some(move pw) })
+                return true
+            }
+            false
+        }
+        "bar:power" => { sh.open_popout(.PowerMenu); true }
+        "bar:battery" => { sh.open_popout(.BatteryPanel); true }
+        "bar:clipboard" => { sh.open_popout(.Clipboard); true }
+        "bar:calendar" => { sh.open_popout(.Calendar); true }
+        "bar:wallpaper" => { sh.open_popout(.WallpaperPicker); true }
+        "bar:settings" => { sh.open_popout(.Settings); true }
+        "bar:volume" => {
+            sh.open_popout(.AudioPanel)
+            true
+        }
+        "audio:mute" => {
+            sh.audio.muted = !sh.audio.muted
+            sh.emit(.ToggleMute)
+            true
+        }
+        "audio:mic_mute" => {
+            sh.audio.mic_muted = !sh.audio.mic_muted
+            sh.emit(.ToggleMicMute)
+            true
+        }
+        "audio:open_cc" => {
+            sh.open_popout(.ControlCenter)
+            true
+        }
+        "bar:layout" => { sh.emit(.SwitchKeyboardLayout); true }
+        "bar:media" => {
+            sh.media_playing = !sh.media_playing
+            sh.emit(.MediaControl { action: "play-pause" })
+            true
+        }
+        "launcher:tab:0" => { sh.launcher_mode = .Apps; sh.launcher_selected = 0; sh.launcher_scroll = 0; true }
+        "launcher:tab:1" => { sh.launcher_mode = .Clipboard; sh.launcher_selected = 0; sh.launcher_scroll = 0; true }
+        "launcher:tab:2" => { sh.launcher_mode = .Emoji; sh.launcher_selected = 0; sh.launcher_scroll = 0; true }
+        "launcher:calc:copy" => {
+            if sh.cached_calc_val is .Some(val) {
+                let s = dms.services.format_calc_result(val)
+                sh.clipboard.push(s, 0)
+                sh.emit(.PersistClipboard)
+                sh.emit(.CopyClipboard { text: move s })
+                sh.close_popout()
+                return true
+            }
+            false
+        }
+        "launcher:quick:calc" => {
+            sh.launcher_mode = .Apps
+            sh.launcher_query = "= "
+            sh.launcher_selected = 0
+            sh.launcher_scroll = 0
+            sh.invalidate_launcher_cache()
+            true
+        }
+        "cc:wifi" => {
+            sh.wifi_enabled = !sh.wifi_enabled
+            sh.emit(.SetWifi { enabled: sh.wifi_enabled })
+            true
+        }
+        "cc:bluetooth" => {
+            sh.bluetooth_enabled = !sh.bluetooth_enabled
+            sh.emit(.SetBluetooth { enabled: sh.bluetooth_enabled })
+            true
+        }
+        "cc:dnd" => {
+            sh.cfg.notifications.dnd = !sh.cfg.notifications.dnd
+            sh.emit(.PersistConfig)
+            true
+        }
+        "cc:light_mode" => {
+            sh.cfg.theme.light_mode = !sh.cfg.theme.light_mode
+            sh.refresh_palette()
+            sh.emit(.PersistConfig)
+            true
+        }
+        "cc:settings" => { sh.open_popout(.Settings); true }
+        "cc:media_prev" => { sh.emit(.MediaControl { action: "previous" }); true }
+        "cc:media_play" => {
+            sh.media_playing = !sh.media_playing
+            sh.emit(.MediaControl { action: "play-pause" })
+            true
+        }
+        "cc:media_next" => { sh.emit(.MediaControl { action: "next" }); true }
+        "power:lock" => { sh.lock_now(); true }
+        "power:logout" => { sh.close_popout(); sh.emit(.Power { action: .Logout }); true }
+        "power:suspend" => { sh.close_popout(); sh.emit(.Power { action: .Suspend }); true }
+        "power:hibernate" => { sh.close_popout(); sh.emit(.Power { action: .Hibernate }); true }
+        "power:reboot" => { sh.close_popout(); sh.emit(.Power { action: .Reboot }); true }
+        "power:reboot_bios" => { sh.close_popout(); sh.emit(.Power { action: .RebootBios }); true }
+        "power:shutdown" => { sh.close_popout(); sh.emit(.Power { action: .PowerOff }); true }
+        "power:profile" => {
+            sh.power_profile = match sh.power_profile {
+                "Balanced" => "Power Saver"
+                "Power Saver" => "Performance"
+                _ => "Balanced"
+            }
+            sh.emit(.Power { action: .CyclePowerProfile })
+            sh.show_osd(.Message { title: "Power Profile", subtitle: .Some(sh.power_profile.clone()) })
+            true
+        }
+        "power:settings" => { sh.open_popout(.Settings); true }
+        "power:close" => { sh.close_popout(); true }
+        "notif:clear" => { sh.notifications.clear_all(); sh.list_scroll = 0; true }
+        "clip:clear" => { sh.clipboard.clear(); sh.list_scroll = 0; sh.emit(.PersistClipboard); true }
+        "cal:prev" => { sh.calendar_month_offset -= 1; true }
+        "cal:next" => { sh.calendar_month_offset += 1; true }
+        "cal:today" => { sh.calendar_month_offset = 0; true }
+        "wall:next" => {
+            let _ = sh.handle_ipc(.NextWallpaper, 0)
+            true
+        }
+        "wall:prev" => {
+            let _ = sh.handle_ipc(.PrevWallpaper, 0)
+            true
+        }
+        "settings:tab:appearance" => { sh.settings_tab = .Appearance; true }
+        "settings:tab:interface" => { sh.settings_tab = .InterfaceStyle; true }
+        "settings:tab:bar" => { sh.settings_tab = .Bar; true }
+        "settings:tab:launcher" => { sh.settings_tab = .Launcher; true }
+        "settings:tab:motion" => { sh.settings_tab = .Motion; true }
+        "settings:tab:network" => { sh.settings_tab = .Network; true }
+        "settings:open_network_panel" => {
+            sh.open_popout(.NetworkPanel)
+            true
+        }
+        "settings:bar_subtab:0" => { sh.settings_bar_subtab = 0; true }
+        "settings:bar_subtab:1" => { sh.settings_bar_subtab = 1; true }
+        "settings:bar_subtab:2" => { sh.settings_bar_subtab = 2; true }
+        "settings:toggle_ws_show" => {
+            sh.cfg.bar.show_workspaces = !sh.cfg.bar.show_workspaces
+            sh.emit(.PersistConfig)
+            true
+        }
+        "settings:toggle_ws_hide_empty" => {
+            sh.cfg.bar.workspace_hide_empty = !sh.cfg.bar.workspace_hide_empty
+            sh.emit(.PersistConfig)
+            true
+        }
+        "settings:toggle_ws_icons" => {
+            sh.cfg.bar.workspace_show_icons = !sh.cfg.bar.workspace_show_icons
+            sh.emit(.PersistConfig)
+            true
+        }
+        "settings:toggle_ws_count" => {
+            sh.cfg.bar.workspace_show_count = !sh.cfg.bar.workspace_show_count
+            sh.emit(.PersistConfig)
+            true
+        }
+        "settings:toggle_ws_scroll" => {
+            sh.cfg.bar.workspace_scroll = !sh.cfg.bar.workspace_scroll
+            sh.emit(.PersistConfig)
+            true
+        }
+        "settings:toggle_ws_wrap" => {
+            sh.cfg.niri.scroll_workspaces_wrap = !sh.cfg.niri.scroll_workspaces_wrap
+            sh.emit(.PersistConfig)
+            true
+        }
+        "settings:toggle_bare_items" => {
+            sh.cfg.bar.bare_items = !sh.cfg.bar.bare_items
+            sh.emit(.PersistConfig)
+            true
+        }
+        "settings:toggle_clock_mono" => {
+            sh.cfg.bar.clock_mono = !sh.cfg.bar.clock_mono
+            sh.emit(.PersistConfig)
+            true
+        }
+        "settings:toggle_clock_12h" => {
+            sh.cfg.bar.use_12h_clock = !sh.cfg.bar.use_12h_clock
+            sh.cfg.bar.sync_clock_format()
+            sh.emit(.PersistConfig)
+            true
+        }
+        "settings:toggle_clock_date" => {
+            sh.cfg.bar.show_date = !sh.cfg.bar.show_date
+            sh.cfg.bar.sync_clock_format()
+            sh.emit(.PersistConfig)
+            true
+        }
+        "settings:toggle_launcher_tabs" => {
+            sh.cfg.launcher.show_mode_tabs = !sh.cfg.launcher.show_mode_tabs
+            sh.emit(.PersistConfig)
+            true
+        }
+        "settings:toggle_launcher_calc" => {
+            sh.cfg.launcher.show_calculator = !sh.cfg.launcher.show_calculator
+            sh.emit(.PersistConfig)
+            true
+        }
+        "settings:toggle_launcher_icons" => {
+            sh.cfg.launcher.show_icons = !sh.cfg.launcher.show_icons
+            sh.emit(.PersistConfig)
+            true
+        }
+        "settings:toggle_launcher_compact" => {
+            sh.cfg.launcher.compact_mode = !sh.cfg.launcher.compact_mode
+            sh.emit(.PersistConfig)
+            true
+        }
+        "settings:toggle_launcher_commands" => {
+            sh.cfg.launcher.show_commands = !sh.cfg.launcher.show_commands
+            sh.emit(.PersistConfig)
+            true
+        }
+        "settings:toggle_launcher_kind" => {
+            sh.cfg.launcher.show_kind_labels = !sh.cfg.launcher.show_kind_labels
+            sh.emit(.PersistConfig)
+            true
+        }
+        "settings:toggle_launcher_clipboard" => {
+            sh.cfg.launcher.show_clipboard = !sh.cfg.launcher.show_clipboard
+            sh.emit(.PersistConfig)
+            true
+        }
+        "settings:toggle_launcher_emoji" => {
+            sh.cfg.launcher.show_emoji = !sh.cfg.launcher.show_emoji
+            sh.emit(.PersistConfig)
+            true
+        }
+        "settings:toggle_bar_enabled" => {
+            sh.cfg.bar.enabled = !sh.cfg.bar.enabled
+            sh.emit(.PersistConfig)
+            sh.emit(.ReconfigureBar)
+            true
+        }
+        "settings:toggle_dnd" => {
+            sh.cfg.notifications.dnd = !sh.cfg.notifications.dnd
+            sh.emit(.PersistConfig)
+            true
+        }
+        "settings:toggle_osd" => {
+            sh.cfg.osd.enabled = !sh.cfg.osd.enabled
+            sh.emit(.PersistConfig)
+            true
+        }
+        "settings:open_wallpaper" => { sh.open_popout(.WallpaperPicker); true }
+        "settings:toggle_launcher_style" => {
+            sh.cfg.launcher.style = if sh.cfg.launcher.style is .Tinycast { .Dms } else { .Tinycast }
+            sh.emit(.PersistConfig)
+            true
+        }
+        "settings:toggle_light" => {
+            sh.cfg.theme.light_mode = !sh.cfg.theme.light_mode
+            sh.refresh_palette()
+            sh.emit(.PersistConfig)
+            true
+        }
+        "settings:toggle_bar_pos" => {
+            sh.cfg.bar.position = if sh.cfg.bar.position is .Top { .Bottom } else { .Top }
+            sh.emit(.PersistConfig)
+            sh.emit(.ReconfigureBar)
+            true
+        }
+        "settings:toggle_anim" => {
+            sh.cfg.animations.enabled = !sh.cfg.animations.enabled
+            sh.emit(.PersistConfig)
+            true
+        }
+        "settings:close" => { sh.close_popout(); true }
+        "tray:back" => { let _ = tray_menu_go_back(mut sh); true }
+        "polkit:cancel" => { cancel_demo_auth_if_active(mut sh); sh.close_popout(); true }
+        "polkit:auth" => submit_polkit_password(mut sh)
+        "toast:dismiss" => {
+            sh.toast_remaining_ms = 0
+            sh.toast_spring.set_target(0.0, sh.cfg.animations.enabled)
+            true
+        }
+        _ => {
+            if id.starts_with("tray:row:") && id.len() > 9 {
+                let row_s: view str = id[9..id.len()]
+                if (try std.num.parse_u64(row_s)).ok() is .Some(row) && row < sh.tray_items.len() {
+                    let _ = tray_menu_navigate_into(mut sh, row)
+                    return true
+                }
+            }
+            false
+        }
+    }
+}

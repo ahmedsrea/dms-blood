@@ -1,0 +1,452 @@
+namespace dms.services
+
+@derive(Eq, Show)
+pub struct WifiEntry {
+    pub ssid: str
+    pub signal: u8 = 0
+    pub secured: bool = true
+    pub active: bool = false
+}
+
+@derive(Eq, Show)
+pub struct NetDevStats {
+    pub iface: str
+    pub rx_bytes: u64 = 0
+    pub tx_bytes: u64 = 0
+}
+
+@derive(Eq, Show)
+pub struct NetworkTelemetry {
+    pub iface: str = ""
+    pub active_con_name: str = ""
+    pub ipv4: str = ""
+    pub ssid: str = ""
+    pub signal: u8 = 0
+    pub connected: bool = false
+    pub wifi_enabled: bool = true
+    pub rx_bytes_sec: u64 = 0
+    pub tx_bytes_sec: u64 = 0
+    pub rx_total_bytes: u64 = 0
+    pub tx_total_bytes: u64 = 0
+    pub usage_day_start: u64 = 0
+    pub last_saved_bytes: u64 = 0
+    pub last_rx_raw: u64 = 0
+    pub last_tx_raw: u64 = 0
+    pub last_sample_ns: u64 = 0
+    pub rx_history: [u64; 32] = [0; 32]
+    pub tx_history: [u64; 32] = [0; 32]
+    pub hist_len: u32 = 0
+    pub dns_servers: Vec<str> = []
+    pub dns_preset: str = "auto"
+    pub wifi_list: Vec<WifiEntry> = []
+    pub wifi_scanning: bool = false
+    pub status_msg: Option<str> = .None
+}
+
+pub const NET_USAGE_TTL_SECS: u64 = 86_400u64
+
+@derive(Copy, std.Json)
+priv struct PersistedNetUsage {
+    day_start: u64
+    rx: u64
+    tx: u64
+}
+
+pub fn net_usage_path() -> str needs { std.sys.Env } {
+    let xdg = std.sys.Env.var("XDG_CACHE_HOME") ?? ""
+    if !xdg.is_empty() {
+        return std.path.join(xdg, "dms-blood/net_usage.json")
+    }
+    let home = std.sys.Env.var("HOME") ?? "/tmp"
+    std.path.join(home, ".cache/dms-blood/net_usage.json")
+}
+
+/// Load persisted 24-hour download/upload totals from disk (resets automatically after 1 day).
+pub fn NetworkTelemetry.load_daily_usage(mut net: NetworkTelemetry, now_unix: u64) needs { std.sys.Fs, std.sys.Env } {
+    let path = net_usage_path()
+    let raw = (try std.sys.Fs.read_text(path)).ok() ?? ""
+    if !raw.is_empty() {
+        if (try std.json.decode<PersistedNetUsage>(raw)).ok() is .Some(saved) {
+            if saved.day_start > 0 && now_unix >= saved.day_start && (now_unix - saved.day_start) < NET_USAGE_TTL_SECS {
+                net.usage_day_start = saved.day_start
+                net.rx_total_bytes = saved.rx
+                net.tx_total_bytes = saved.tx
+                net.last_saved_bytes = saved.rx + saved.tx
+                return
+            }
+        }
+    }
+    net.usage_day_start = now_unix
+    net.rx_total_bytes = 0
+    net.tx_total_bytes = 0
+}
+
+/// Reset totals if 24 hours have elapsed since `usage_day_start`, then persist atomically only when changed (>= 4 KiB or reset).
+pub fn NetworkTelemetry.sync_daily_usage(mut net: NetworkTelemetry, now_unix: u64) -> bool needs { std.sys.Fs, std.sys.Env } {
+    let did_reset = false
+    if net.usage_day_start == 0 {
+        net.usage_day_start = now_unix
+        did_reset = true
+    } else if now_unix >= net.usage_day_start + NET_USAGE_TTL_SECS {
+        net.usage_day_start = now_unix
+        net.rx_total_bytes = 0
+        net.tx_total_bytes = 0
+        net.last_saved_bytes = 0
+        did_reset = true
+    }
+    let cur_sum = net.rx_total_bytes + net.tx_total_bytes
+    if !did_reset && cur_sum >= net.last_saved_bytes && (cur_sum - net.last_saved_bytes) < 4096u64 {
+        return true
+    }
+    let path = net_usage_path()
+    let dir = std.path.parent(path) ?? ""
+    if !dir.is_empty() {
+        if (try std.sys.Fs.make_dir_all(dir)).is_err() {
+            return false
+        }
+    }
+    let payload = std.json.encode(PersistedNetUsage {
+        day_start: net.usage_day_start,
+        rx: net.rx_total_bytes,
+        tx: net.tx_total_bytes,
+    })
+    let tmp = "${path}.tmp"
+    if (try std.sys.write_text(tmp, payload)).is_err() {
+        return false
+    }
+    if (try std.sys.Fs.rename(tmp, path)).is_ok() {
+        net.last_saved_bytes = cur_sum
+        return true
+    }
+    false
+}
+
+pub fn NetworkTelemetry.new() -> NetworkTelemetry {
+    NetworkTelemetry {}
+}
+
+priv fn parse_ascii_u64_token(s: str) -> u64 {
+    (try std.num.parse_u64(s.trim())).ok() ?? 0u64
+}
+
+/// Pure parser for Linux `/proc/net/dev`. Picks `preferred` if active, otherwise the highest-traffic non-loopback iface.
+pub fn parse_proc_net_dev(raw: str, preferred: str) -> Option<NetDevStats> {
+    let best_pref: Option<NetDevStats> = .None
+    let best_any: Option<NetDevStats> = .None
+    let best_total: u64 = 0
+
+    for line in raw.lines() {
+        let colon = try { line.find(":")? } catch { NotFound => continue }
+        let if_view: view str = line[0..colon]
+        let iface = if_view.trim()
+        if iface.is_empty() || iface == "lo" || iface.starts_with("docker") || iface.starts_with("veth") || iface.starts_with("br-") {
+            continue
+        }
+        let rest_owned = {
+            let rest_view: view str = line[colon + 1..]
+            rest_view.to_owned()
+        }
+        let fields: Vec<str> = []
+        for tok in rest_owned.split(" ") {
+            let t = tok.trim()
+            if !t.is_empty() {
+                fields.push(move t)
+                if fields.len() >= 10 { break }
+            }
+        }
+        if fields.len() < 9 { continue }
+        let rx = parse_ascii_u64_token(fields[0])
+        let tx = parse_ascii_u64_token(fields[8])
+        let stat = NetDevStats { iface: iface.clone(), rx_bytes: rx, tx_bytes: tx }
+        if !preferred.is_empty() && iface == preferred {
+            best_pref = .Some(move stat)
+            break
+        }
+        let sum = rx + tx
+        if best_any is .None || sum > best_total {
+            best_total = sum
+            best_any = .Some(move stat)
+        }
+    }
+    if best_pref is .Some(p) { .Some(move p) } else { best_any }
+}
+
+/// Update live RX/TX speeds, totals, and 32-sample fixed-array sparkline ring directly from `/proc/net/dev` (<50µs, zero subprocess!).
+pub fn sample_network_traffic(mut net: NetworkTelemetry, now_ns: u64) -> bool needs { std.sys.Fs } {
+    let raw = (try std.sys.Fs.read_text("/proc/net/dev")).ok() ?? ""
+    if raw.is_empty() {
+        return false
+    }
+    let .Some(st) = parse_proc_net_dev(raw, net.iface) else {
+        return false
+    }
+    let changed = false
+    if net.iface.is_empty() || net.iface != st.iface {
+        net.iface = st.iface.clone()
+        net.last_rx_raw = st.rx_bytes
+        net.last_tx_raw = st.tx_bytes
+        net.last_sample_ns = now_ns
+        net.rx_bytes_sec = 0
+        net.tx_bytes_sec = 0
+        changed = true
+    } else if now_ns > net.last_sample_ns && net.last_sample_ns > 0 {
+        let dt_ns = now_ns - net.last_sample_ns
+        let dt_sec = dt_ns.to_f64() / 1_000_000_000.0
+        if dt_sec >= 0.25 {
+            let drx = if st.rx_bytes >= net.last_rx_raw { st.rx_bytes - net.last_rx_raw } else { 0u64 }
+            let dtx = if st.tx_bytes >= net.last_tx_raw { st.tx_bytes - net.last_tx_raw } else { 0u64 }
+            let rx_rate = (drx.to_f64() / dt_sec).to_u64()
+            let tx_rate = (dtx.to_f64() / dt_sec).to_u64()
+            net.rx_bytes_sec = rx_rate
+            net.tx_bytes_sec = tx_rate
+            net.rx_total_bytes += drx
+            net.tx_total_bytes += dtx
+            net.last_rx_raw = st.rx_bytes
+            net.last_tx_raw = st.tx_bytes
+            net.last_sample_ns = now_ns
+            // Shift fixed 32-element sparkline history left in place (zero heap allocations!)
+            if net.hist_len < 32 {
+                let idx = net.hist_len.to_u64()
+                net.rx_history[idx] = rx_rate
+                net.tx_history[idx] = tx_rate
+                net.hist_len += 1
+            } else {
+                for i in 0..31u64 {
+                    net.rx_history[i] = net.rx_history[i + 1]
+                    net.tx_history[i] = net.tx_history[i + 1]
+                }
+                net.rx_history[31] = rx_rate
+                net.tx_history[31] = tx_rate
+            }
+            changed = true
+        }
+    } else {
+        net.last_rx_raw = st.rx_bytes
+        net.last_tx_raw = st.tx_bytes
+        net.last_sample_ns = now_ns
+    }
+
+    // Refresh DNS servers instantaneously from `/etc/resolv.conf`
+    let resolv = (try std.sys.Fs.read_text("/etc/resolv.conf")).ok() ?? ""
+    if !resolv.is_empty() {
+        let servers = parse_resolv_conf(resolv)
+        if servers != net.dns_servers {
+            net.dns_preset = detect_dns_preset(servers)
+            net.dns_servers = move servers
+            changed = true
+        }
+    }
+    changed
+}
+
+/// Pure parser for `/etc/resolv.conf` extracting active `nameserver` IP entries.
+pub fn parse_resolv_conf(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in raw.lines() {
+        let t = line.trim()
+        if t.is_empty() || t.starts_with("#") || t.starts_with(";") {
+            continue
+        }
+        if t.starts_with("nameserver ") || t.starts_with("nameserver\t") {
+            let after: view str = t[10..]
+            let ip = after.trim()
+            if !ip.is_empty() {
+                let sp = try { ip.find(" ")? } catch { NotFound => ip.len() }
+                let tb = try { ip.find("\t")? } catch { NotFound => ip.len() }
+                let cut = if tb < sp { tb } else { sp }
+                let ip_tok: view str = ip[0..cut]
+                let clean = ip_tok.trim()
+                if !clean.is_empty() && !out.contains(clean) {
+                    out.push(move clean)
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Detect named DNS preset from active nameserver list.
+pub fn detect_dns_preset(servers: Vec<str>) -> str {
+    if servers.is_empty() {
+        return "auto"
+    }
+    let first = servers[0]
+    if first == "1.1.1.1" || first == "1.0.0.1" {
+        "cloudflare"
+    } else if first == "9.9.9.9" || first == "149.112.112.112" {
+        "quad9"
+    } else if first == "8.8.8.8" || first == "8.8.4.4" {
+        "google"
+    } else if first == "94.140.14.14" || first == "94.140.15.15" {
+        "adguard"
+    } else if first.starts_with("127.") || first.starts_with("192.168.") || first.starts_with("10.") {
+        "auto"
+    } else {
+        "custom"
+    }
+}
+
+/// Split a `nmcli -t` line on unescaped `:` delimiters.
+priv fn split_nmcli_escaped(line: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let cur = std.bytes.Bytes.with_capacity(32)
+    let len = line.len()
+    loop (i: u64 = 0) {
+        if i >= len { break }
+        let b = line.byte(i)
+        if b == '\\' && i + 1 < len {
+            cur.push_byte(line.byte(i + 1))
+            continue(i + 2)
+        }
+        if b == ':' {
+            out.push(cur.to_str() ?? "")
+            cur.clear()
+            continue(i + 1)
+        }
+        cur.push_byte(b)
+        continue(i + 1)
+    }
+    out.push(cur.to_str() ?? "")
+    out
+}
+
+/// Parse `nmcli -t -f TYPE,NAME,DEVICE connection show --active`.
+pub fn parse_nmcli_active_info(raw: str) -> Option<(str, str, str)> {
+    let fallback: Option<(str, str, str)> = .None
+    for line in raw.lines() {
+        let t = line.trim()
+        if t.is_empty() { continue }
+        let parts = split_nmcli_escaped(t)
+        if parts.len() < 3 { continue }
+        let kind = parts[0]
+        let name = parts[1]
+        let dev = parts[2]
+        if dev.is_empty() || dev == "lo" || kind == "loopback" || kind == "bridge" { continue }
+        if kind.contains("wireless") || kind.contains("ethernet") {
+            return .Some((kind.clone(), name.clone(), dev.clone()))
+        }
+        if fallback is .None {
+            fallback = .Some((kind.clone(), name.clone(), dev.clone()))
+        }
+    }
+    fallback
+}
+
+/// Parse `nmcli -t -f IN-USE,SSID,SIGNAL,SECURITY dev wifi list` deduplicating by strongest SSID.
+pub fn parse_nmcli_wifi_list(raw: str) -> Vec<WifiEntry> {
+    let list: Vec<WifiEntry> = []
+    for line in raw.lines() {
+        let t = line.trim()
+        if t.is_empty() { continue }
+        let parts = split_nmcli_escaped(t)
+        if parts.len() < 4 { continue }
+        let active = parts[0].trim() == "*"
+        let ssid = parts[1].trim()
+        if ssid.is_empty() { continue }
+        let sig = (try std.num.parse_u8(parts[2].trim())).ok() ?? 0u8
+        let sec_s = parts[3].trim()
+        let secured = !sec_s.is_empty() && sec_s != "--"
+        let replaced = for i in 0..list.len() {
+            if list[i].ssid == ssid {
+                if active || (!list[i].active && sig > list[i].signal) {
+                    list[i] = WifiEntry { ssid: ssid.clone(), signal: sig, secured, active }
+                }
+                break true
+            }
+        } else {
+            false
+        }
+        if !replaced {
+            list.push(WifiEntry { ssid: ssid.clone(), signal: sig, secured, active })
+        }
+    }
+    list.sort_by { a, b =>
+        if a.active != b.active {
+            if a.active { .Less } else { .Greater }
+        } else {
+            b.signal.cmp(a.signal)
+        }
+    }
+    list
+}
+
+/// Format byte count or byte/s rate cleanly in Omarchy compact monospace style (`1.4M`, `420K`, `88B`).
+pub fn fmt_bytes_compact(bytes: u64) -> str {
+    if bytes >= 1_073_741_824u64 {
+        let tenths = (bytes * 10u64) / 1_073_741_824u64
+        "${tenths / 10}.${tenths % 10}G"
+    } else if bytes >= 1_048_576u64 {
+        let tenths = (bytes * 10u64) / 1_048_576u64
+        "${tenths / 10}.${tenths % 10}M"
+    } else if bytes >= 1024u64 {
+        let k = bytes / 1024u64
+        "${k}K"
+    } else {
+        "${bytes}B"
+    }
+}
+
+/// Apply DNS preset asynchronously via `nmcli` (falls back cleanly if no connection name).
+pub fn apply_dns_preset(con_name: str, preset: str) -> bool needs { SysNative } {
+    if con_name.is_empty() {
+        return false
+    }
+    let dns_val = match preset {
+        "cloudflare" => "1.1.1.1 1.0.0.1"
+        "quad9" => "9.9.9.9 149.112.112.112"
+        "google" => "8.8.8.8 8.8.4.4"
+        "adguard" => "94.140.14.14 94.140.15.15"
+        _ => ""
+    }
+    if dns_val.is_empty() {
+        // Reset to DHCP Auto
+        return spawn_detached(
+            "sh",
+            [
+                "-c",
+                "nmcli con mod \"$1\" ipv4.dns \"\" ipv4.ignore-auto-dns no && nmcli con up \"$1\" >/dev/null 2>&1 || true",
+                "dms-dns",
+                con_name.clone(),
+            ],
+        )
+    }
+    spawn_detached(
+        "sh",
+        [
+            "-c",
+            "nmcli con mod \"$1\" ipv4.dns \"$2\" ipv4.ignore-auto-dns yes && nmcli con up \"$1\" >/dev/null 2>&1 || true",
+            "dms-dns",
+            con_name.clone(),
+            dns_val,
+        ],
+    )
+}
+
+pub fn flush_dns_cache() -> bool needs { SysNative } {
+    spawn_detached("resolvectl", ["flush-caches"])
+}
+
+/// Start the non-blocking `nmcli` connection worker. Returns `true` only when the
+/// background worker started (the real connection result is polled via `poll_wifi_connect_async`).
+pub fn connect_wifi_network(ssid: str, password: Option<str>) -> bool needs { SysNative } {
+    if ssid.is_empty() {
+        return false
+    }
+    if password is .Some(pw) && !pw.is_empty() {
+        SysNative.nmcli_wifi_connect(ssid, pw) != 0
+    } else {
+        SysNative.nmcli_wifi_connect(ssid, "") != 0
+    }
+}
+
+/// Poll async Wi-Fi connect worker: 0=idle, 1=connecting, 2=connected, 3=failed.
+pub fn poll_wifi_connect_async() -> i32 needs { SysNative } {
+    SysNative.wifi_connect_poll()
+}
+
+pub fn disconnect_wifi_iface(iface: str) -> bool needs { SysNative } {
+    if iface.is_empty() {
+        return false
+    }
+    spawn_detached("nmcli", ["dev", "disconnect", iface.clone()])
+}

@@ -1,0 +1,3051 @@
+namespace dms.shell
+
+/// Cached backdrop Pixmap (caches BOTH wallpaper and procedural mesh at native HiDPI resolution!).
+pub struct BackdropCache {
+    pub width: u32 = 0
+    pub height: u32 = 0
+    pub phys_w: u32 = 0
+    pub phys_h: u32 = 0
+    pub palette_hash: u64 = 0
+    pub wallpaper_path: Option<str> = .None
+    pub failed_path: Option<str> = .None
+    pub wallpaper_fit: dms.core.WallpaperFit = .Cover
+    pub render_wallpaper: bool = true
+    pub pixmap: dms.ui.Pixmap
+}
+
+pub fn BackdropCache.new() -> BackdropCache {
+    BackdropCache { pixmap: dms.ui.Pixmap.new(0, 0) }
+}
+
+priv fn backdrop_palette_hash(pal: dms.core.ThemePalette) -> u64 {
+    let h: u64 = if pal.is_light { 1 } else { 0 }
+    (h << 48)
+        | (pal.primary.to_premul_argb8888().to_u64() << 16)
+        ^ pal.surface.to_premul_argb8888().to_u64()
+        ^ (pal.tertiary.to_premul_argb8888().to_u64() << 8)
+}
+
+/// Immediately release cached wallpaper pixels (e.g., on screen unlock so 4K lock RAM doesn't leak).
+pub fn BackdropCache.clear(mut cache: BackdropCache) {
+    cache.pixmap.resize(0, 0)
+    cache.width = 0
+    cache.height = 0
+    cache.phys_w = 0
+    cache.phys_h = 0
+    cache.palette_hash = 0
+    cache.wallpaper_path = .None
+    cache.failed_path = .None
+}
+
+/// Blit cached wallpaper or procedural mesh into `pm` (zero per-frame glow recomputation!).
+pub fn BackdropCache.render_into(
+    mut cache: BackdropCache,
+    mut pm: dms.ui.Pixmap,
+    pal: dms.core.ThemePalette,
+    theme_cfg: dms.core.ThemeConfig,
+) needs { dms.ui.FontNative } {
+    let phash = backdrop_palette_hash(pal)
+    let want_wp = theme_cfg.render_wallpaper && theme_cfg.wallpaper_path is .Some(_) && cache.failed_path != theme_cfg.wallpaper_path
+    let size_match = cache.width == pm.width && cache.height == pm.height && cache.phys_w == pm.phys_w && cache.phys_h == pm.phys_h
+    if !want_wp {
+        if !size_match || cache.wallpaper_path is .Some(_) || cache.palette_hash != phash {
+            cache.width = pm.width
+            cache.height = pm.height
+            cache.phys_w = pm.phys_w
+            cache.phys_h = pm.phys_h
+            cache.palette_hash = phash
+            cache.wallpaper_path = .None
+            cache.render_wallpaper = false
+            cache.pixmap.resize_scaled(pm.width, pm.height, pm.dpr)
+            render_backdrop(mut cache.pixmap, pal)
+        }
+        pm.blit_from(cache.pixmap)
+        return
+    }
+    if !size_match
+        || cache.wallpaper_path != theme_cfg.wallpaper_path
+        || cache.wallpaper_fit != theme_cfg.wallpaper_fit
+        || !cache.render_wallpaper
+    {
+        cache.width = pm.width
+        cache.height = pm.height
+        cache.phys_w = pm.phys_w
+        cache.phys_h = pm.phys_h
+        cache.palette_hash = phash
+        cache.wallpaper_path = theme_cfg.wallpaper_path.clone()
+        cache.wallpaper_fit = theme_cfg.wallpaper_fit
+        cache.render_wallpaper = true
+        cache.failed_path = .None
+        cache.pixmap.resize_scaled(pm.width, pm.height, pm.dpr)
+        let loaded = if theme_cfg.wallpaper_path is .Some(wp) {
+            cache.pixmap.load_wallpaper(wp, theme_cfg.wallpaper_fit)
+        } else {
+            false
+        }
+        if !loaded {
+            cache.failed_path = theme_cfg.wallpaper_path.clone()
+            cache.wallpaper_path = .None
+            cache.render_wallpaper = false
+            render_backdrop(mut cache.pixmap, pal)
+        }
+    }
+    pm.blit_from(cache.pixmap)
+}
+
+/// Render an ambient Material 3 mesh backdrop (deep gradient + soft primary & tertiary glows).
+pub fn render_backdrop(mut pm: dms.ui.Pixmap, pal: dms.core.ThemePalette) {
+    let w = pm.width.to_f32()
+    let h = pm.height.to_f32()
+    let top_col = if pal.is_light {
+        pal.surface_container_low
+    } else {
+        pal.surface_container_lowest
+    }
+    let bot_col = if pal.is_light {
+        pal.primary_container.lerp(pal.surface, 0.65)
+    } else {
+        pal.surface_container.lerp(pal.primary_container, 0.25)
+    }
+    pm.fill_gradient_v(dms.ui.Rect.new(0.0, 0.0, w, h), 0.0, top_col, bot_col)
+    let glow_a1: f32 = if pal.is_light { 0.22 } else { 0.16 }
+    let glow_a2: f32 = if pal.is_light { 0.16 } else { 0.11 }
+    pm.fill_radial_glow(w * 0.22, h * 0.26, w * 0.42, pal.primary.with_alpha(glow_a1))
+    pm.fill_radial_glow(w * 0.78, h * 0.74, w * 0.38, pal.tertiary.with_alpha(glow_a2))
+}
+
+priv fn is_hovered(sh: DmsShell, id: str) -> bool {
+    if sh.hovered is .Some(h) { h == id } else { false }
+}
+
+priv fn char_count(s: str) -> u64 {
+    let n: u64 = 0
+    for _ in s.chars() { n += 1 }
+    n
+}
+
+priv fn repeat_dots(n: u64) -> str {
+    let count = if n > 28 { 28u64 } else { n }
+    let out = std.bytes.Bytes.with_capacity(count * 3)
+    for _ in 0..count { out.push_str("•") }
+    out.to_str() ?? ""
+}
+
+/// Layer-shell surface height including shadow allowance, aligned to 4px so 1.25x/1.5x/2x scale with ZERO blur!
+pub fn bar_surface_height(cfg: dms.core.BarConfig) -> u32 {
+    let shadow_pad: u32 = match cfg.style {
+        .Flat | .Transparent => 0
+        .Docked | .Floating | .Pill => 16
+    }
+    let raw = cfg.effective_surface_height() + shadow_pad
+    ((raw + 3) / 4) * 4
+}
+
+/// Compute exact bar bounding rectangle from `BarConfig` — shared between layout, rendering, and layer-shell sizing.
+pub fn bar_bounds(cfg: dms.core.BarConfig, surface_w: f32, surface_h: f32) -> dms.ui.Rect {
+    let bar_h = cfg.height.to_f32()
+    let margin = cfg.effective_margin().to_f32()
+    let bar_y = match cfg.position {
+        .Top => margin
+        .Bottom => std.f32.max(surface_h - bar_h - margin, 0.0)
+    }
+    match cfg.style {
+        .Flat | .Transparent => dms.ui.Rect.new(0.0, bar_y, surface_w, bar_h)
+        .Docked => dms.ui.Rect.new(12.0, bar_y, std.f32.max(surface_w - 24.0, 40.0), bar_h)
+        .Floating => dms.ui.Rect.new(14.0, bar_y, std.f32.max(surface_w - 28.0, 40.0), bar_h)
+        .Pill => dms.ui.Rect.new(16.0, bar_y, std.f32.max(surface_w - 32.0, 40.0), bar_h)
+    }
+}
+
+priv fn glass_opts(sh: DmsShell, alpha: f32, sx: f32, sy: f32, out_w: f32, out_h: f32, sample_existing: bool) -> dms.ui.PanelSurfaceOptions {
+    dms.ui.PanelSurfaceOptions {
+        style: sh.cfg.theme.panel_style
+        screen_x: sx
+        screen_y: sy
+        out_w
+        out_h
+        alpha
+        sample_existing
+    }
+}
+
+priv fn draw_panel_auto(
+    mut pm: dms.ui.Pixmap,
+    sh: DmsShell,
+    rect: dms.ui.Rect,
+    radius: f32,
+    pal: dms.core.ThemePalette,
+    alpha: f32,
+) needs { dms.ui.FontNative } {
+    // When rendering inside a full-screen preview/lock framebuffer (width >= 900 && height >= 560),
+    // sample the already-drawn wallpaper behind `rect`; in isolated layer popout surfaces, sample the 230 KiB thumbnail!
+    let sample_existing = sh.preview_mode
+    let opts = glass_opts(sh, alpha, rect.x, rect.y, pm.width.to_f32(), pm.height.to_f32(), sample_existing)
+    dms.ui.draw_panel_surface(mut pm, rect, radius, pal, opts)
+}
+
+/// Render the top/bottom status bar honoring every `BarConfig` flag, Noctalia Clear bare mode, `clock_mono`, `opacity`, and position.
+pub fn render_bar(
+    mut pm: dms.ui.Pixmap,
+    mut hits: dms.ui.HitMap,
+    sh: DmsShell,
+    clock_str: str,
+) needs { dms.ui.FontNative } {
+    let w = pm.width.to_f32()
+    let h = pm.height.to_f32()
+    let pal = sh.palette
+    let r = bar_bounds(sh.cfg.bar, w, h)
+    let bar_h = r.h
+    let is_clear = (sh.cfg.bar.style is .Transparent) || sh.cfg.bar.opacity <= 0.01
+    let is_bare = sh.cfg.bar.bare_items || is_clear
+    let bg = pal.glass_surface.with_alpha(sh.cfg.bar.opacity)
+    let shadow_a: f32 = if pal.is_light { 0.10 } else { 0.26 }
+
+    match sh.cfg.bar.style {
+        .Transparent => {
+            if sh.cfg.bar.opacity > 0.01 {
+                pm.fill_rect_native(r, bg)
+            }
+        }
+        .Flat => {
+            pm.fill_rect_native(r, bg)
+        }
+        .Docked => {
+            pm.draw_soft_shadow_native(r, 12.0, 10.0, 2.0, shadow_a)
+            pm.fill_rounded_rect_native(r, 12.0, bg)
+            pm.stroke_rounded_rect_native(r, 12.0, 1.0, pal.glass_border)
+        }
+        .Floating => {
+            let rad = std.f32.min(sh.cfg.theme.corner_radius, bar_h * 0.5)
+            pm.draw_soft_shadow_native(r, rad, 12.0, 3.0, shadow_a)
+            pm.fill_rounded_rect_native(r, rad, bg)
+            pm.stroke_rounded_rect_native(r, rad, 1.0, pal.glass_border)
+        }
+        .Pill => {
+            pm.draw_soft_shadow_native(r, bar_h * 0.5, 12.0, 3.0, shadow_a)
+            pm.fill_rounded_rect_native(r, bar_h * 0.5, bg)
+            pm.stroke_rounded_rect_native(r, bar_h * 0.5, 1.0, pal.glass_border)
+        }
+    }
+
+    let pad_v = std.f32.clamp(bar_h * 0.14, 3.0, 6.0)
+    let item_h = std.f32.max(bar_h - pad_v * 2.0, 18.0)
+    let item_y = r.y + (bar_h - item_h) * 0.5
+    let bare_fg = if is_clear {
+        if pal.is_light { dms.core.Color.rgb(18, 36, 48) } else { dms.core.Color.rgb(248, 250, 252) }
+    } else {
+        pal.on_surface
+    }
+    let bare_hover = if pal.is_light {
+        dms.core.Color.rgba(15, 23, 42, 28)
+    } else {
+        dms.core.Color.rgba(255, 255, 255, 36)
+    }
+
+    // Reserve centered clock bounds FIRST so left and right clusters never collide with the clock!
+    let clock_w = if sh.cfg.bar.clock_mono {
+        std.f32.max(dms.ui.measure_text_mono(clock_str, 12.5, true) + 22.0, 88.0)
+    } else {
+        std.f32.max(dms.ui.measure_text_ft(clock_str, 12.0, true) + 26.0, 96.0)
+    }
+    let clock_r = dms.ui.Rect.new((w - clock_w) * 0.5, item_y, clock_w, item_h)
+    let left_limit = clock_r.x - 10.0
+    let right_limit = clock_r.right() + 10.0
+    let cx = r.x + (if is_bare { 16.0 } else { 10.0 })
+
+    // Left: Launcher button (magnifying glass in bare/Noctalia Clear mode, grid pill otherwise)
+    if sh.cfg.bar.show_launcher {
+        let lr = if is_bare {
+            dms.ui.Rect.new(cx, item_y, item_h, item_h)
+        } else {
+            dms.ui.Rect.new(cx, item_y, item_h + 6.0, item_h)
+        }
+        if is_bare {
+            if sh.active_popout is .Launcher || is_hovered(sh, "bar:launcher") {
+                pm.fill_rounded_rect_native(lr, item_h * 0.5, bare_hover)
+            }
+            dms.ui.draw_icon(mut pm, .Search, lr.inset(4.5), bare_fg)
+        } else {
+            let lbg = if sh.active_popout is .Launcher || is_hovered(sh, "bar:launcher") {
+                pal.primary
+            } else {
+                pal.primary_container
+            }
+            let lfg = if sh.active_popout is .Launcher || is_hovered(sh, "bar:launcher") {
+                pal.on_primary
+            } else {
+                pal.on_primary_container
+            }
+            pm.fill_rounded_rect_native(lr, item_h * 0.5, lbg)
+            dms.ui.draw_icon(mut pm, .AppGrid, lr.inset(4.5), lfg)
+        }
+        hits.push("bar:launcher", lr)
+        cx += lr.w + (if is_bare { 6.0 } else { 8.0 })
+    }
+
+    // Wallpaper gallery button ALWAYS sits on the LEFT beside Launcher (matching Noctalia in every bar style!)
+    if sh.cfg.bar.show_wallpaper && cx + item_h <= left_limit {
+        let wpr = dms.ui.Rect.new(cx, item_y, item_h, item_h)
+        let wp_act = sh.active_popout is .WallpaperPicker
+        if is_bare {
+            if wp_act || is_hovered(sh, "bar:wallpaper") {
+                pm.fill_rounded_rect_native(wpr, item_h * 0.5, bare_hover)
+            }
+            dms.ui.draw_icon(mut pm, .Wallpaper, wpr.inset(4.5), bare_fg)
+        } else {
+            let wp_bg = if wp_act { pal.primary_container } else if is_hovered(sh, "bar:wallpaper") { pal.surface_container_highest } else { pal.surface_container_high.with_alpha(0.85) }
+            let wp_fg = if wp_act { pal.on_primary_container } else { pal.on_surface }
+            pm.fill_rounded_rect_native(wpr, item_h * 0.5, wp_bg)
+            dms.ui.draw_icon(mut pm, .Wallpaper, wpr.inset(4.5), wp_fg)
+        }
+        hits.push("bar:wallpaper", wpr)
+        cx += wpr.w + 8.0
+    }
+
+    // Real Niri workspaces (honoring all Noctalia-style workspace options!)
+    let ws_draw_count = if sh.cfg.bar.show_workspaces {
+        if !sh.niri.workspaces.is_empty() {
+            sh.niri.workspaces.len()
+        } else if sh.preview_mode {
+            if is_bare { 2u64 } else { 4u64 }
+        } else {
+            0u64
+        }
+    } else {
+        0u64
+    }
+    let ws_gap = sh.cfg.bar.workspace_spacing.to_f32()
+    let active_pill_w = sh.cfg.bar.workspace_active_width.to_f32()
+    for i in 0..ws_draw_count {
+        let (ws_id, ws_idx, ws_active, ws_urgent, ws_base_lbl) = if !sh.niri.workspaces.is_empty() {
+            let ws = sh.niri.workspaces[i]
+            let lbl = match sh.cfg.bar.workspace_label_mode {
+                .Numbers => "${ws.idx}"
+                .Name => if ws.name is .Some(nm) && !nm.is_empty() { nm.clone() } else { "${ws.idx}" }
+                .None => ""
+            }
+            (ws.id, ws.idx, ws.is_active, ws.is_urgent, move lbl)
+        } else {
+            let lbl = match sh.cfg.bar.workspace_label_mode {
+                .None => ""
+                _ => "${i + 1}"
+            }
+            (i + 1, (i + 1).to_u8(), i == 0, false, move lbl)
+        }
+        // Gather windows on this workspace (for hide_empty, app icons, and window count)
+        let win_count: u64 = 0
+        let win_icons: Vec<str> = []
+        if !sh.niri.workspaces.is_empty() {
+            for w in sh.niri.windows.values() {
+                if w.workspace_id is .Some(wid) && wid == ws_id {
+                    win_count += 1
+                    if sh.cfg.bar.workspace_show_icons && win_icons.len() < 3 && !w.app_id.is_empty() {
+                        win_icons.push(w.app_id.clone())
+                    }
+                }
+            }
+        }
+        let has_windows = win_count > 0 || (!sh.niri.workspaces.is_empty() && sh.niri.workspaces[i].active_window_id is .Some(_))
+        if sh.cfg.bar.workspace_hide_empty && !ws_active && !ws_urgent && !has_windows {
+            continue
+        }
+        let ws_label = if sh.cfg.bar.workspace_show_count && win_count > 0 {
+            if ws_base_lbl.is_empty() { "${win_count}" } else { "${ws_base_lbl}·${win_count}" }
+        } else {
+            ws_base_lbl
+        }
+        let icons_extra: f32 = if !win_icons.is_empty() { win_icons.len().to_f32() * 16.0 + 4.0 } else { 0.0 }
+        let label_min_w: f32 = if !ws_label.is_empty() { dms.ui.measure_text_ft(ws_label, 11.0, ws_active) + 14.0 } else { 0.0 }
+        let base_w: f32 = if ws_active {
+            std.f32.max(active_pill_w, label_min_w)
+        } else {
+            std.f32.max(if is_bare { item_h } else { 24.0 }, label_min_w)
+        }
+        let ws_w: f32 = match sh.cfg.bar.workspace_style {
+            .Dots => if win_icons.is_empty() { if ws_active { 18.0 } else { 14.0 } } else { base_w + icons_extra }
+            .Lines => if win_icons.is_empty() { if ws_active { active_pill_w } else { 20.0 } } else { base_w + icons_extra }
+            _ => base_w + icons_extra
+        }
+        if cx + ws_w > left_limit { break }
+        let wr = dms.ui.Rect.new(cx, item_y, ws_w, item_h)
+        if is_bare {
+            let pill_bg = if ws_urgent {
+                pal.error.with_alpha(0.85)
+            } else if ws_active {
+                if pal.is_light { dms.core.Color.rgba(222, 238, 250, 215) } else { dms.core.Color.rgba(72, 92, 108, 175) }
+            } else {
+                if pal.is_light { dms.core.Color.rgba(210, 224, 236, 150) } else { dms.core.Color.rgba(52, 62, 74, 165) }
+            }
+            let pill_fg = if ws_urgent { pal.on_error } else { bare_fg }
+            match sh.cfg.bar.workspace_style {
+                .Dots => {
+                    let r = if ws_active { item_h * 0.34 } else { item_h * 0.22 }
+                    pm.fill_circle_native(wr.center_x(), wr.center_y(), r, if ws_active { pal.primary } else { pill_bg })
+                }
+                .Lines => {
+                    let lh = if ws_active { 4.0 } else { 2.5 }
+                    pm.fill_rounded_rect_native(dms.ui.Rect.new(wr.x + 2.0, wr.center_y() - lh * 0.5, std.f32.max(wr.w - 4.0, 4.0), lh), lh * 0.5, if ws_active { pal.primary } else { pill_bg })
+                }
+                .Cards => {
+                    pm.fill_rounded_rect_native(wr, 6.0, pill_bg)
+                    if !ws_label.is_empty() {
+                        let tr = if win_icons.is_empty() { wr } else { dms.ui.Rect.new(wr.x + 6.0, wr.y, wr.w - icons_extra - 6.0, wr.h) }
+                        pm.draw_text_ft(ws_label, tr, 11.5, ws_active, pill_fg, if win_icons.is_empty() { .Center } else { .Left })
+                    }
+                }
+                .Pills => {
+                    pm.fill_rounded_rect_native(wr, item_h * 0.5, pill_bg)
+                    if !ws_label.is_empty() {
+                        let tr = if win_icons.is_empty() { wr } else { dms.ui.Rect.new(wr.x + 8.0, wr.y, wr.w - icons_extra - 8.0, wr.h) }
+                        pm.draw_text_ft(ws_label, tr, 11.5, ws_active, pill_fg, if win_icons.is_empty() { .Center } else { .Left })
+                    }
+                }
+            }
+        } else {
+            let ws_state: dms.ui.WorkspaceVisualState = if ws_urgent {
+                .Urgent
+            } else if ws_active {
+                .Active
+            } else {
+                .Inactive
+            }
+            let draw_lbl = if win_icons.is_empty() { ws_label.clone() } else { "" }
+            dms.ui.draw_workspace_indicator_ft(mut pm, wr, sh.cfg.bar.workspace_style, ws_state, draw_lbl, pal)
+            if !win_icons.is_empty() && !ws_label.is_empty() {
+                let lfg = if ws_urgent { pal.on_error } else if ws_active { pal.on_primary } else { pal.on_surface_variant }
+                pm.draw_text_ft(ws_label, dms.ui.Rect.new(wr.x + 8.0, wr.y, wr.w - icons_extra - 8.0, wr.h), 11.0, ws_active, lfg, .Left)
+            }
+        }
+        if !win_icons.is_empty() {
+            let ix = wr.right() - icons_extra + 2.0
+            for wi in 0..win_icons.len() {
+                let ir = dms.ui.Rect.new(ix + wi.to_f32() * 16.0, wr.center_y() - 7.0, 14.0, 14.0)
+                let _ = pm.draw_app_icon(win_icons[wi], ir, 1.0)
+            }
+        }
+        hits.push("bar:ws:${ws_idx}", wr)
+        cx += ws_w + ws_gap
+    }
+
+    // Focused window pill (strictly clamped against left_limit)
+    if sh.cfg.bar.show_focused_window {
+        if sh.niri.focused_window() is .Some(win) && !win.title.is_empty() {
+            let avail = left_limit - (cx + 4.0)
+            if avail >= 64.0 {
+                let fw_w = std.f32.min(std.f32.clamp(dms.ui.measure_text_ft(win.title, 11.5, false) + 20.0, 64.0, 210.0), avail)
+                let fr = dms.ui.Rect.new(cx + 4.0, item_y, fw_w, item_h)
+                if is_bare {
+                    pm.draw_text_ft(win.title, fr, 11.5, false, bare_fg.mul_alpha(0.9), .Left)
+                } else {
+                    dms.ui.draw_pill_ft(mut pm, fr, pal.surface_container_high.with_alpha(0.75), pal.glass_border, win.title, pal.on_surface_variant, 11.5, false)
+                }
+                cx += fw_w + 8.0
+            }
+        }
+    }
+
+    // Media chip (strictly clamped against left_limit)
+    if sh.cfg.bar.show_media && sh.media_playing {
+        let mtext = if sh.cfg.bar.show_labels { sh.media_title.clone() } else { "▶" }
+        let avail = left_limit - (cx + 4.0)
+        if avail >= 44.0 {
+            let mw = std.f32.min(std.f32.clamp(dms.ui.measure_text_ft(mtext, 11.0, false) + 24.0, 44.0, 160.0), avail)
+            let mr = dms.ui.Rect.new(cx + 4.0, item_y, mw, item_h)
+            if is_bare {
+                pm.draw_text_ft(mtext, mr, 11.0, true, bare_fg, .Center)
+            } else {
+                dms.ui.draw_pill_ft(mut pm, mr, pal.primary_container.with_alpha(0.75), pal.glass_border, mtext, pal.on_primary_container, 11.0, true)
+            }
+            hits.push("bar:media", mr)
+        }
+    }
+
+    // Center: Date & Clock (bare monospace typography in Noctalia Clear mode, pill in other modes)
+    if is_bare {
+        if sh.active_popout is .Calendar || is_hovered(sh, "bar:calendar") {
+            pm.fill_rounded_rect_native(clock_r, item_h * 0.5, bare_hover)
+        }
+        if sh.cfg.bar.clock_mono {
+            pm.draw_text_mono(clock_str, clock_r, 12.5, true, bare_fg, .Center)
+        } else {
+            pm.draw_text_ft(clock_str, clock_r, 12.5, true, bare_fg, .Center)
+        }
+    } else {
+        let clock_bg = if sh.active_popout is .Calendar { pal.primary_container } else { pal.surface_container_high.with_alpha(0.85) }
+        let clock_fg = if sh.active_popout is .Calendar { pal.on_primary_container } else { pal.on_surface }
+        pm.fill_rounded_rect_native(clock_r, item_h * 0.5, clock_bg)
+        pm.stroke_rounded_rect_native(clock_r, item_h * 0.5, 1.0, pal.glass_border)
+        if sh.cfg.bar.clock_mono {
+            pm.draw_text_mono(clock_str, clock_r, 12.0, true, clock_fg, .Center)
+        } else {
+            pm.draw_text_ft(clock_str, clock_r, 12.0, true, clock_fg, .Center)
+        }
+    }
+    hits.push("bar:calendar", clock_r)
+
+    // Right status cluster (built right-to-left with strict right_limit collision guard and unique hit IDs!)
+    let rx = r.right() - (if is_bare { 16.0 } else { 10.0 })
+    let item_gap: f32 = if is_bare { 4.0 } else { 6.0 }
+
+    if sh.cfg.bar.show_power && rx - item_h >= right_limit {
+        let pr = dms.ui.Rect.new(rx - item_h, item_y, item_h, item_h)
+        if is_bare {
+            if is_hovered(sh, "bar:power") { pm.fill_rounded_rect_native(pr, item_h * 0.5, bare_hover) }
+            dms.ui.draw_icon(mut pm, .Power, pr.inset(4.5), bare_fg)
+        } else {
+            pm.fill_rounded_rect_native(pr, item_h * 0.5, pal.error.with_alpha(0.18))
+            dms.ui.draw_icon(mut pm, .Power, pr.inset(4.5), pal.error)
+        }
+        hits.push("bar:power", pr)
+        rx -= item_h + item_gap
+    }
+
+    if sh.cfg.bar.show_control_center && rx - item_h >= right_limit {
+        let ccr = dms.ui.Rect.new(rx - item_h, item_y, item_h, item_h)
+        let cc_active = sh.active_popout is .ControlCenter
+        if is_bare {
+            if cc_active || is_hovered(sh, "bar:control_center") { pm.fill_rounded_rect_native(ccr, item_h * 0.5, bare_hover) }
+            dms.ui.draw_icon(mut pm, .Settings, ccr.inset(4.5), bare_fg)
+        } else {
+            pm.fill_rounded_rect_native(ccr, item_h * 0.5, if cc_active { pal.primary_container } else { pal.surface_container_high.with_alpha(0.85) })
+            dms.ui.draw_icon(mut pm, .Settings, ccr.inset(4.5), if cc_active { pal.on_primary_container } else { pal.on_surface })
+        }
+        hits.push("bar:control_center", ccr)
+        rx -= item_h + item_gap
+    }
+
+    if sh.cfg.bar.show_battery {
+        if sh.battery is .Some(bat) {
+            let blabel = "${bat.percent}%"
+            let bw: f32 = if sh.cfg.bar.show_labels && !is_bare { 58.0 } else { item_h }
+            if rx - bw >= right_limit {
+                let br = dms.ui.Rect.new(rx - bw, item_y, bw, item_h)
+                let bfg = if bat.percent <= 15 && !bat.charging {
+                    pal.error
+                } else if bat.charging && !is_bare {
+                    pal.success
+                } else {
+                    bare_fg
+                }
+                if is_bare {
+                    if is_hovered(sh, "bar:battery") { pm.fill_rounded_rect_native(br, item_h * 0.5, bare_hover) }
+                } else {
+                    pm.fill_rounded_rect_native(br, item_h * 0.5, pal.surface_container_high.with_alpha(0.85))
+                }
+                if sh.cfg.bar.show_labels && !is_bare {
+                    dms.ui.draw_icon(mut pm, .Battery, dms.ui.Rect.new(br.x + 6.0, br.center_y() - 7.0, 14.0, 14.0), bfg)
+                    pm.draw_text_ft(blabel, dms.ui.Rect.new(br.x + 23.0, br.y, br.w - 27.0, br.h), 11.0, true, pal.on_surface, .Left)
+                } else {
+                    dms.ui.draw_icon(mut pm, .Battery, br.inset(4.5), bfg)
+                }
+                hits.push("bar:battery", br)
+                rx -= bw + item_gap
+            }
+        }
+    }
+
+    if sh.cfg.bar.show_brightness {
+        if sh.brightness is .Some(br) {
+            let pct = std.f32.round(br.percent * 100.0).to_u32()
+            let blab = "${pct}%"
+            let bw: f32 = if sh.cfg.bar.show_labels && !is_bare { 56.0 } else { item_h }
+            if rx - bw >= right_limit {
+                let br_r = dms.ui.Rect.new(rx - bw, item_y, bw, item_h)
+                if is_bare {
+                    if is_hovered(sh, "bar:brightness") { pm.fill_rounded_rect_native(br_r, item_h * 0.5, bare_hover) }
+                    dms.ui.draw_icon(mut pm, .Brightness, br_r.inset(4.5), bare_fg)
+                } else {
+                    pm.fill_rounded_rect_native(br_r, item_h * 0.5, pal.surface_container_high.with_alpha(0.85))
+                    if sh.cfg.bar.show_labels {
+                        dms.ui.draw_icon(mut pm, .Brightness, dms.ui.Rect.new(br_r.x + 6.0, br_r.center_y() - 7.0, 14.0, 14.0), pal.warning)
+                        pm.draw_text_ft(blab, dms.ui.Rect.new(br_r.x + 22.0, br_r.y, br_r.w - 26.0, br_r.h), 11.0, true, pal.on_surface, .Left)
+                    } else {
+                        dms.ui.draw_icon(mut pm, .Brightness, br_r.inset(4.5), pal.warning)
+                    }
+                }
+                hits.push("bar:brightness", br_r)
+                rx -= bw + item_gap
+            }
+        }
+    }
+
+    if sh.cfg.bar.show_volume {
+        let vlabel = if sh.audio.muted { "Muted" } else { "${sh.audio.volume_percent}%" }
+        let vw: f32 = if sh.cfg.bar.show_labels && !is_bare {
+            std.f32.max(dms.ui.measure_text_ft(vlabel, 11.0, true) + 32.0, 58.0)
+        } else {
+            item_h
+        }
+        if rx - vw >= right_limit {
+            let vr = dms.ui.Rect.new(rx - vw, item_y, vw, item_h)
+            let vic: dms.ui.IconKind = if sh.audio.muted { .VolumeMuted } else { .VolumeHigh }
+            if is_bare {
+                if is_hovered(sh, "bar:volume") { pm.fill_rounded_rect_native(vr, item_h * 0.5, bare_hover) }
+                dms.ui.draw_icon(mut pm, vic, vr.inset(4.5), bare_fg)
+            } else {
+                pm.fill_rounded_rect_native(vr, item_h * 0.5, pal.surface_container_high.with_alpha(0.85))
+                if sh.cfg.bar.show_labels {
+                    dms.ui.draw_icon(mut pm, vic, dms.ui.Rect.new(vr.x + 6.0, vr.center_y() - 7.0, 14.0, 14.0), pal.primary)
+                    pm.draw_text_ft(vlabel, dms.ui.Rect.new(vr.x + 22.0, vr.y, vr.w - 26.0, vr.h), 11.0, true, pal.on_surface, .Left)
+                } else {
+                    dms.ui.draw_icon(mut pm, vic, vr.inset(4.5), pal.primary)
+                }
+            }
+            hits.push("bar:volume", vr)
+            rx -= vw + item_gap
+        }
+    }
+
+    if sh.cfg.bar.show_network && rx - item_h >= right_limit {
+        let nwr = dms.ui.Rect.new(rx - item_h, item_y, item_h, item_h)
+        if is_bare {
+            if sh.active_popout is .NetworkPanel || is_hovered(sh, "bar:network") { pm.fill_rounded_rect_native(nwr, item_h * 0.5, bare_hover) }
+            dms.ui.draw_icon(mut pm, .Wifi, nwr.inset(4.5), if sh.wifi_enabled { bare_fg } else { bare_fg.mul_alpha(0.45) })
+        } else {
+            pm.fill_rounded_rect_native(nwr, item_h * 0.5, if sh.active_popout is .NetworkPanel { pal.primary_container } else { pal.surface_container_high.with_alpha(0.85) })
+            dms.ui.draw_icon(mut pm, .Wifi, nwr.inset(4.5), if sh.wifi_enabled { pal.on_surface } else { pal.on_surface_variant.mul_alpha(0.5) })
+        }
+        hits.push("bar:network", nwr)
+        rx -= item_h + item_gap
+    }
+
+    if sh.cfg.bar.show_bluetooth && rx - item_h >= right_limit {
+        let btr = dms.ui.Rect.new(rx - item_h, item_y, item_h, item_h)
+        if is_bare {
+            if is_hovered(sh, "bar:bluetooth") { pm.fill_rounded_rect_native(btr, item_h * 0.5, bare_hover) }
+            dms.ui.draw_icon(mut pm, .Bluetooth, btr.inset(4.5), if sh.bluetooth_enabled { bare_fg } else { bare_fg.mul_alpha(0.45) })
+        } else {
+            pm.fill_rounded_rect_native(btr, item_h * 0.5, pal.surface_container_high.with_alpha(0.85))
+            dms.ui.draw_icon(mut pm, .Bluetooth, btr.inset(4.5), if sh.bluetooth_enabled { pal.info } else { pal.on_surface_variant.mul_alpha(0.5) })
+        }
+        hits.push("bar:bluetooth", btr)
+        rx -= item_h + item_gap
+    }
+
+    if sh.cfg.bar.show_clipboard && rx - item_h >= right_limit {
+        let cl = dms.ui.Rect.new(rx - item_h, item_y, item_h, item_h)
+        let cl_act = sh.active_popout is .Clipboard
+        if is_bare {
+            if cl_act || is_hovered(sh, "bar:clipboard") { pm.fill_rounded_rect_native(cl, item_h * 0.5, bare_hover) }
+            dms.ui.draw_icon(mut pm, .Clipboard, cl.inset(4.5), bare_fg)
+        } else {
+            pm.fill_rounded_rect_native(cl, item_h * 0.5, if cl_act { pal.primary_container } else { pal.surface_container_high.with_alpha(0.85) })
+            dms.ui.draw_icon(mut pm, .Clipboard, cl.inset(4.5), if cl_act { pal.on_primary_container } else { pal.on_surface_variant })
+        }
+        hits.push("bar:clipboard", cl)
+        rx -= item_h + item_gap
+    }
+
+    if sh.cfg.bar.show_keyboard_layout {
+        let kl = sh.niri.current_keyboard_layout_short()
+        if !kl.is_empty() && rx - 30.0 >= right_limit {
+            let kw = 30.0f32
+            let kr = dms.ui.Rect.new(rx - kw, item_y, kw, item_h)
+            if is_bare {
+                if is_hovered(sh, "bar:layout") { pm.fill_rounded_rect_native(kr, item_h * 0.5, bare_hover) }
+                pm.draw_text_ft(kl, kr, 11.5, true, bare_fg, .Center)
+            } else {
+                dms.ui.draw_pill_ft(mut pm, kr, pal.surface_container_high.with_alpha(0.85), dms.core.COLOR_TRANSPARENT, kl, pal.on_surface, 11.0, true)
+            }
+            hits.push("bar:layout", kr)
+            rx -= kw + item_gap
+        }
+    }
+
+    if sh.cfg.bar.show_notifications && rx - item_h >= right_limit {
+        let nr = dms.ui.Rect.new(rx - item_h, item_y, item_h, item_h)
+        let unread = sh.notifications.unread_count() > 0
+        let nicon: dms.ui.IconKind = if sh.cfg.notifications.dnd { .BellOff } else { .Bell }
+        if is_bare {
+            if unread || sh.active_popout is .Notifications || is_hovered(sh, "bar:notifications") {
+                pm.fill_rounded_rect_native(nr, item_h * 0.5, bare_hover)
+            }
+            dms.ui.draw_icon(mut pm, nicon, nr.inset(4.5), bare_fg)
+        } else {
+            let nbg = if unread || sh.active_popout is .Notifications { pal.primary_container } else { pal.surface_container_high.with_alpha(0.85) }
+            let nfg = if unread || sh.active_popout is .Notifications { pal.on_primary_container } else { pal.on_surface }
+            pm.fill_rounded_rect_native(nr, item_h * 0.5, nbg)
+            dms.ui.draw_icon(mut pm, nicon, nr.inset(4.5), nfg)
+        }
+        if unread {
+            pm.fill_circle_native(nr.right() - 4.0, nr.y + 4.0, 2.8, pal.primary)
+        }
+        hits.push("bar:notifications", nr)
+        rx -= item_h + item_gap
+    }
+
+    if sh.cfg.bar.show_theme_toggle && rx - item_h >= right_limit {
+        let tr = dms.ui.Rect.new(rx - item_h, item_y, item_h, item_h)
+        let tic: dms.ui.IconKind = if sh.cfg.theme.light_mode { .Moon } else { .Sun }
+        if is_bare {
+            if is_hovered(sh, "bar:theme_toggle") { pm.fill_rounded_rect_native(tr, item_h * 0.5, bare_hover) }
+            dms.ui.draw_icon(mut pm, tic, tr.inset(4.5), bare_fg)
+        } else {
+            pm.fill_rounded_rect_native(tr, item_h * 0.5, pal.surface_container_high.with_alpha(0.85))
+            dms.ui.draw_icon(mut pm, tic, tr.inset(4.5), pal.on_surface)
+        }
+        hits.push("bar:theme_toggle", tr)
+        rx -= item_h + item_gap
+    }
+
+    // Real D-Bus StatusNotifierItem (SNI) System Tray Icons (e.g. Falak, Throne, Discord, etc.)
+    if sh.cfg.bar.show_tray && !sh.tray_apps.is_empty() {
+        for ti in 0..sh.tray_apps.len() {
+            if rx - item_h < right_limit { break }
+            let ta = sh.tray_apps[ti]
+            let tr = dms.ui.Rect.new(rx - item_h, item_y, item_h, item_h)
+            let tid = "bar:tray_app:${ti}"
+            if is_bare {
+                if is_hovered(sh, tid) { pm.fill_rounded_rect_native(tr, item_h * 0.5, bare_hover) }
+            } else {
+                pm.fill_rounded_rect_native(tr, item_h * 0.5, if is_hovered(sh, tid) { pal.surface_container_highest } else { pal.surface_container_high.with_alpha(0.85) })
+            }
+            let ic_name = if !ta.icon_name.is_empty() { ta.icon_name.clone() } else { ta.id.clone() }
+            let tray_fg = if is_bare { bare_fg } else { pal.on_surface }
+            if !pm.draw_tray_icon(ic_name, tr.inset(4.0), tray_fg) {
+                let lbl = if !ta.title.is_empty() { app_monogram(ta.title) } else { app_monogram(ta.id) }
+                pm.draw_text_ft(lbl, tr, 11.0, true, tray_fg, .Center)
+            }
+            hits.push(move tid, tr)
+            rx -= item_h + item_gap
+        }
+    }
+}
+
+priv fn animated_palette(sh: DmsShell, spring_val: f32) -> (dms.core.ThemePalette, f32) {
+    let t = std.f32.clamp(spring_val, 0.0, 1.0)
+    let pal = sh.palette.clone()
+    sh.palette.mul_alpha_into(t, mut pal)
+    (move pal, t)
+}
+
+priv fn app_monogram(name: str) -> str {
+    if name.is_empty() { return "A" }
+    let b = name.byte(0)
+    let up = if b >= 'a' && b <= 'z' { b - 32 } else { b }
+    let out = std.bytes.Bytes.with_capacity(1)
+    out.push_byte(up)
+    out.to_str() ?? "A"
+}
+
+/// Render the polished Dux / Noctalia Launcher (Apps, Built-in System Commands, Inline Calculator, Clipboard, Emoji, Dmenu).
+pub fn render_launcher(
+    mut pm: dms.ui.Pixmap,
+    mut hits: dms.ui.HitMap,
+    mut sh: DmsShell,
+    rect: dms.ui.Rect,
+) needs { dms.ui.FontNative } {
+    let (pal, t) = animated_palette(sh, sh.popout_spring.value)
+    if t <= 0.01 { return }
+    let is_tinycast = sh.cfg.launcher.style is .Tinycast
+    let radius: f32 = 24.0
+    let slide_y = (1.0 - t) * 10.0
+
+    sh.ensure_launcher_cache()
+    let calc_val: Option<f64> = sh.cached_calc_val
+    let cmd_n = sh.cached_cmd_matches.len()
+
+    let total_rows: u64 = match sh.launcher_mode {
+        .Apps => cmd_n + sh.cached_app_matches.len()
+        .Clipboard => if sh.cached_clip_matches.len() > MAX_LAUNCHER_ITEMS { MAX_LAUNCHER_ITEMS } else { sh.cached_clip_matches.len() }
+        .Emoji => sh.cached_emoji_matches.len()
+        .Dmenu => sh.cached_dmenu_matches.len()
+    }
+    let max_vis = launcher_visible_rows(mut sh)
+    let vis_rows = if total_rows > max_vis { max_vis } else { total_rows }
+    let start_row = if total_rows > vis_rows && sh.launcher_scroll + vis_rows > total_rows {
+        total_rows - vis_rows
+    } else if total_rows <= vis_rows {
+        0u64
+    } else {
+        sh.launcher_scroll
+    }
+
+    let is_compact = sh.cfg.launcher.compact_mode
+    let show_tabs = sh.cfg.launcher.show_mode_tabs && !(sh.launcher_mode is .Dmenu)
+    let header_h: f32 = 18.0 + 50.0 + 12.0 + (if show_tabs { 38.0 } else { 6.0 })
+    let calc_h: f32 = if calc_val is .Some(_) { 70.0 } else { 0.0 }
+    let row_h: f32 = if is_compact { 40.0 } else { 54.0 }
+    let row_gap: f32 = if is_compact { 4.0 } else { 6.0 }
+    let rows_h: f32 = if total_rows == 0 && calc_val is .None { 56.0 } else { vis_rows.to_f32() * (row_h + row_gap) }
+    let desired_h = std.f32.clamp(header_h + calc_h + rows_h + 46.0, 210.0, rect.h)
+    let panel = dms.ui.Rect.new(rect.x, rect.y + slide_y, rect.w, desired_h)
+
+    // Clean Dux / Material 3 container (Frosted & LiquidGlass use live Niri GPU blur!)
+    if !(sh.cfg.theme.panel_style is .Solid) {
+        draw_panel_auto(mut pm, sh, panel, radius, pal, t)
+    } else {
+        let sa: f32 = (if pal.is_light { 0.16 } else { 0.42 }) * t
+        pm.draw_soft_shadow_native(panel, radius, 24.0, 8.0, sa)
+        let bg_col = if pal.is_light { pal.surface_container_low.with_alpha(t) } else { pal.surface_container_lowest.with_alpha(t) }
+        pm.fill_rounded_rect_native(panel, radius, bg_col)
+        pm.stroke_rounded_rect_native(panel, radius, 1.0, pal.outline_variant.mul_alpha(0.55 * t))
+    }
+
+    let card_bg = if sh.cfg.theme.panel_style is .LiquidGlass {
+        pal.surface_container_lowest.with_alpha(if pal.is_light { 0.84 } else { 0.80 })
+    } else if sh.cfg.theme.panel_style is .Frosted {
+        pal.surface_container_lowest.with_alpha(if pal.is_light { 0.82 } else { 0.76 })
+    } else if pal.is_light {
+        pal.surface_container_lowest
+    } else {
+        pal.surface_container
+    }
+
+    // Pill Search Bar (Dux Screenshot 5 aesthetic!)
+    let search_r = dms.ui.Rect.new(panel.x + 18.0, panel.y + 18.0, panel.w - 36.0, 50.0)
+    pm.fill_rounded_rect_native(search_r, 25.0, card_bg)
+    pm.stroke_rounded_rect_native(search_r, 25.0, 1.5, pal.primary.with_alpha(0.65 * t))
+    dms.ui.draw_icon(mut pm, .Search, dms.ui.Rect.new(search_r.x + 16.0, search_r.center_y() - 9.5, 19.0, 19.0), pal.primary)
+
+    let prompt_text = if !sh.launcher_query.is_empty() {
+        sh.launcher_query.clone()
+    } else if sh.launcher_mode is .Dmenu && sh.dmenu_prompt is .Some(p) {
+        p.clone()
+    } else if sh.launcher_mode is .Clipboard {
+        "Search clipboard history..."
+    } else if sh.launcher_mode is .Emoji {
+        "Search emojis..."
+    } else {
+        "Search apps, math (2+2), shutdown, reboot..."
+    }
+    let prompt_fg = if sh.launcher_query.is_empty() { pal.on_surface_variant } else { pal.on_surface }
+    pm.draw_text_ft(prompt_text, dms.ui.Rect.new(search_r.x + 46.0, search_r.y, search_r.w - 112.0, search_r.h), 15.0, !sh.launcher_query.is_empty(), prompt_fg, .Left)
+    dms.ui.draw_pill_ft(mut pm, dms.ui.Rect.new(search_r.right() - 56.0, search_r.center_y() - 12.0, 42.0, 24.0), pal.surface_container_high, dms.core.COLOR_TRANSPARENT, "Esc", pal.on_surface_variant, 10.5, true)
+
+    let y = search_r.bottom() + 12.0
+
+    // Mode Tabs (left) + Quick Noctalia Action Chips: Calc, Lock, Logout, Reboot, Power Off (right)
+    if show_tabs {
+        let tabs: [str; 3] = ["Apps", "Clipboard", "Emoji"]
+        let tab_ids: [str; 3] = ["launcher:tab:0", "launcher:tab:1", "launcher:tab:2"]
+        let tx = panel.x + 18.0
+        for i in 0..3u64 {
+            let active_tab = (i == 0 && sh.launcher_mode is .Apps)
+                || (i == 1 && sh.launcher_mode is .Clipboard)
+                || (i == 2 && sh.launcher_mode is .Emoji)
+            let tw = dms.ui.measure_text_ft(tabs[i], 11.5, active_tab) + 26.0
+            let tr = dms.ui.Rect.new(tx, y, tw, 28.0)
+            let hov_t = is_hovered(sh, tab_ids[i])
+            let tbg = if active_tab { pal.primary_container } else if hov_t { pal.surface_container_high } else { card_bg }
+            let tfg = if active_tab { pal.on_primary_container } else { pal.on_surface_variant }
+            let tbd = if active_tab { pal.primary.with_alpha(0.35 * t) } else { pal.outline_variant.mul_alpha(0.28 * t) }
+            dms.ui.draw_pill_ft(mut pm, tr, tbg, tbd, tabs[i], tfg, 11.5, active_tab)
+            hits.push(tab_ids[i].clone(), tr)
+            tx += tw + 8.0
+        }
+
+        // Quick action icon buttons on right (Calc, Lock, Logout, Reboot, Shutdown)
+        let q_specs: [(dms.ui.IconKind, str, bool); 5] = [
+            (.Calculator, "launcher:quick:calc", false),
+            (.Lock, "power:lock", false),
+            (.Logout, "power:logout", false),
+            (.Restart, "power:reboot", false),
+            (.Power, "power:shutdown", true),
+        ]
+        let qx = panel.right() - 18.0 - 5.0 * 32.0 - 4.0 * 6.0
+        if qx > tx + 8.0 {
+            for qi in 0..5u64 {
+                let (qic, qid, is_danger) = q_specs[qi]
+                let qr = dms.ui.Rect.new(qx + qi.to_f32() * 38.0, y, 32.0, 28.0)
+                let hov = is_hovered(sh, qid)
+                let qbg = if hov {
+                    if is_danger { pal.error.with_alpha(0.20 * t) } else { pal.primary_container }
+                } else {
+                    card_bg
+                }
+                let qfg = if is_danger {
+                    pal.error
+                } else if hov {
+                    pal.primary
+                } else {
+                    pal.on_surface_variant
+                }
+                pm.fill_rounded_rect_native(qr, 14.0, qbg)
+                pm.stroke_rounded_rect_native(qr, 14.0, 1.0, if hov { qfg.with_alpha(0.45 * t) } else { pal.outline_variant.mul_alpha(0.25 * t) })
+                dms.ui.draw_icon(mut pm, qic, dms.ui.Rect.new(qr.center_x() - 7.5, qr.center_y() - 7.5, 15.0, 15.0), qfg)
+                hits.push(qid.clone(), qr)
+            }
+        }
+        y += 38.0
+    } else {
+        y += 6.0
+    }
+
+    // Live Calculator Result Card
+    if calc_val is .Some(val) {
+        let calc_r = dms.ui.Rect.new(panel.x + 18.0, y, panel.w - 36.0, 60.0)
+        pm.fill_rounded_rect_native(calc_r, 16.0, pal.primary_container)
+        pm.stroke_rounded_rect_native(calc_r, 16.0, 1.2, pal.primary.with_alpha(0.45 * t))
+        pm.fill_circle_native(calc_r.x + 30.0, calc_r.center_y(), 18.0, pal.primary)
+        dms.ui.draw_icon(mut pm, .Calculator, dms.ui.Rect.new(calc_r.x + 21.0, calc_r.center_y() - 9.0, 18.0, 18.0), pal.on_primary)
+        let formatted = "= ${dms.services.format_calc_result(val)}"
+        pm.draw_text_ft(formatted, dms.ui.Rect.new(calc_r.x + 58.0, calc_r.y + 8.0, calc_r.w - 154.0, 26.0), 20.0, true, pal.on_primary_container, .Left)
+        pm.draw_text_ft("Calculator · Press Enter to copy", dms.ui.Rect.new(calc_r.x + 58.0, calc_r.y + 36.0, calc_r.w - 154.0, 16.0), 11.0, false, pal.on_primary_container.mul_alpha(0.78), .Left)
+        let copy_r = dms.ui.Rect.new(calc_r.right() - 82.0, calc_r.center_y() - 14.0, 66.0, 28.0)
+        dms.ui.draw_pill_ft(mut pm, copy_r, pal.primary, dms.core.COLOR_TRANSPARENT, "Copy", pal.on_primary, 11.5, true)
+        hits.push("launcher:calc:copy", copy_r)
+        y += 70.0
+    }
+
+    // Scrollable results list (System Commands + Apps / Clipboard / Emoji / Dmenu)
+    let footer_top = panel.bottom() - 38.0
+    if total_rows == 0 && calc_val is .None {
+        pm.draw_text_ft("No matching apps or commands", dms.ui.Rect.new(panel.x + 20.0, y + 12.0, panel.w - 40.0, 28.0), 13.5, false, pal.on_surface_variant, .Center)
+    } else {
+        for v in 0..vis_rows {
+            if y + row_h > footer_top - 4.0 { break }
+            let i = start_row + v
+            let row_r = dms.ui.Rect.new(panel.x + 18.0, y, panel.w - 36.0, row_h)
+            let selected = i == sh.launcher_selected
+            let rid = "launcher:row:${i}"
+            let hov = is_hovered(sh, rid)
+            if selected {
+                pm.fill_rounded_rect_native(row_r, 15.0, pal.primary_container)
+                pm.stroke_rounded_rect_native(row_r, 15.0, 1.2, pal.primary.with_alpha(0.45 * t))
+            } else if hov {
+                pm.fill_rounded_rect_native(row_r, 15.0, card_bg)
+                pm.stroke_rounded_rect_native(row_r, 15.0, 1.0, pal.outline_variant.mul_alpha(0.35 * t))
+            } else if !is_tinycast {
+                pm.fill_rounded_rect_native(row_r, 15.0, card_bg.with_alpha(0.72 * t))
+            }
+            let title_fg = if selected { pal.on_primary_container } else { pal.on_surface }
+            let sub_fg = if selected { pal.on_primary_container.mul_alpha(0.8) } else { pal.on_surface_variant }
+
+            match sh.launcher_mode {
+                .Apps => {
+                    if i < cmd_n {
+                        let cmd = sh.cached_cmd_matches[i]
+                        let is_danger = cmd.kind is .Shutdown
+                        let ic_kind: dms.ui.IconKind = match cmd.kind {
+                            .Shutdown => .Power
+                            .Reboot => .Restart
+                            .Logout => .Logout
+                            .Suspend => .Suspend
+                            .Lock => .Lock
+                            .Settings => .Settings
+                            .Wallpaper => .Wallpaper
+                            .ToggleTheme => if sh.cfg.theme.light_mode { .Moon } else { .Sun }
+                            .Calculator => .Calculator
+                        }
+                        let c_bg = if is_danger {
+                            pal.error.with_alpha(0.18 * t)
+                        } else if selected {
+                            pal.primary
+                        } else {
+                            pal.primary_container
+                        }
+                        let c_fg = if is_danger {
+                            pal.error
+                        } else if selected {
+                            pal.on_primary
+                        } else {
+                            pal.primary
+                        }
+                        let c_rad: f32 = if is_compact { 14.0 } else { 18.0 }
+                        let c_ic: f32 = if is_compact { 14.0 } else { 18.0 }
+                        pm.fill_circle_native(row_r.x + (if is_compact { 22.0 } else { 28.0 }), row_r.center_y(), c_rad, c_bg)
+                        dms.ui.draw_icon(mut pm, ic_kind, dms.ui.Rect.new(row_r.x + (if is_compact { 22.0 } else { 28.0 }) - c_ic * 0.5, row_r.center_y() - c_ic * 0.5, c_ic, c_ic), c_fg)
+                        let ctx: f32 = if is_compact { row_r.x + 44.0 } else { row_r.x + 58.0 }
+                        if is_compact {
+                            pm.draw_text_ft(cmd.title, dms.ui.Rect.new(ctx, row_r.y, row_r.w - 122.0, row_r.h), 13.0, true, if is_danger && !selected { pal.error } else { title_fg }, .Left)
+                        } else {
+                            pm.draw_text_ft(cmd.title, dms.ui.Rect.new(ctx, row_r.y + 8.0, row_r.w - 140.0, 20.0), 14.0, true, if is_danger && !selected { pal.error } else { title_fg }, .Left)
+                            pm.draw_text_ft(cmd.subtitle, dms.ui.Rect.new(ctx, row_r.y + 29.0, row_r.w - 140.0, 16.0), 11.5, false, sub_fg, .Left)
+                        }
+                        dms.ui.draw_pill_ft(mut pm, dms.ui.Rect.new(row_r.right() - 74.0, row_r.center_y() - 11.0, 60.0, 22.0), if selected { pal.primary } else { pal.surface_container_high }, dms.core.COLOR_TRANSPARENT, "System", if selected { pal.on_primary } else { pal.on_surface_variant }, 10.5, true)
+                    } else {
+                        let app = sh.apps[sh.cached_app_matches[i - cmd_n].app_index]
+                        let tile_sz: f32 = if is_compact { 28.0 } else { 38.0 }
+                        let tile_rad: f32 = if is_compact { 8.0 } else { 11.0 }
+                        if sh.cfg.launcher.show_icons {
+                            let tile_r = dms.ui.Rect.new(row_r.x + 8.0, row_r.center_y() - tile_sz * 0.5, tile_sz, tile_sz)
+                            pm.fill_rounded_rect_native(tile_r, tile_rad, if selected { pal.surface_container_lowest.with_alpha(0.75 * t) } else { pal.surface_container_high.with_alpha(0.7 * t) })
+                            let icon_r = tile_r.inset(if is_compact { 2.5 } else { 4.0 })
+                            if !pm.draw_app_icon(app.icon, icon_r, t) {
+                                let badge_bg = if selected { pal.primary } else { pal.primary_container }
+                                let badge_fg = if selected { pal.on_primary } else { pal.on_primary_container }
+                                pm.fill_rounded_rect_native(tile_r, tile_rad, badge_bg)
+                                pm.draw_text_ft(app_monogram(app.name), tile_r, if is_compact { 12.5 } else { 15.0 }, true, badge_fg, .Center)
+                            }
+                        }
+                        let tx = if sh.cfg.launcher.show_icons { row_r.x + (if is_compact { 44.0 } else { 58.0 }) } else { row_r.x + 16.0 }
+                        if !is_compact && !app.generic_name.is_empty() {
+                            pm.draw_text_ft(app.name, dms.ui.Rect.new(tx, row_r.y + 8.0, row_r.w - 140.0, 20.0), 14.0, true, title_fg, .Left)
+                            pm.draw_text_ft(app.generic_name, dms.ui.Rect.new(tx, row_r.y + 29.0, row_r.w - 140.0, 16.0), 11.5, false, sub_fg, .Left)
+                        } else {
+                            pm.draw_text_ft(app.name, dms.ui.Rect.new(tx, row_r.y, row_r.w - 122.0, row_r.h), if is_compact { 13.0 } else { 14.0 }, true, title_fg, .Left)
+                        }
+                        if selected {
+                            dms.ui.draw_pill_ft(mut pm, dms.ui.Rect.new(row_r.right() - 62.0, row_r.center_y() - 11.0, 48.0, 22.0), pal.primary, dms.core.COLOR_TRANSPARENT, "↵", pal.on_primary, 11.5, true)
+                        } else if sh.cfg.launcher.show_kind_labels {
+                            let klabel = if app.terminal { "Term" } else { "App" }
+                            dms.ui.draw_pill_ft(mut pm, dms.ui.Rect.new(row_r.right() - 64.0, row_r.center_y() - 11.0, 50.0, 22.0), pal.surface_container_high, dms.core.COLOR_TRANSPARENT, klabel, pal.on_surface_variant, 10.5, false)
+                        }
+                    }
+                }
+                .Clipboard => {
+                    let item = sh.cached_clip_matches[i]
+                    if item.text.starts_with("[IMG]") && item.text.len() > 5 {
+                        let img_p: view str = item.text[5..item.text.len()]
+                        let thumb_r = dms.ui.Rect.new(row_r.x + 10.0, row_r.y + 6.0, 62.0, row_r.h - 12.0)
+                        if !pm.draw_wallpaper_thumb(img_p.to_owned(), thumb_r, 8.0, t) {
+                            pm.fill_rounded_rect_native(thumb_r, 8.0, pal.surface_container_high)
+                            dms.ui.draw_icon(mut pm, .Wallpaper, thumb_r.inset(10.0), pal.primary)
+                        }
+                        pm.draw_text_ft("Screenshot / Image", dms.ui.Rect.new(thumb_r.right() + 12.0, row_r.y + 8.0, row_r.w - 160.0, 20.0), 13.5, true, title_fg, .Left)
+                        pm.draw_text_ft("Click to auto-paste into active input", dms.ui.Rect.new(thumb_r.right() + 12.0, row_r.y + 28.0, row_r.w - 160.0, 16.0), 11.0, false, sub_fg, .Left)
+                        dms.ui.draw_pill_ft(mut pm, dms.ui.Rect.new(row_r.right() - 68.0, row_r.center_y() - 11.0, 54.0, 22.0), pal.primary_container, dms.core.COLOR_TRANSPARENT, "PNG", pal.on_primary_container, 10.5, true)
+                    } else {
+                        pm.draw_text_ft(item.text, dms.ui.Rect.new(row_r.x + 16.0, row_r.y, row_r.w - 92.0, row_r.h), 13.5, selected, title_fg, .Left)
+                        dms.ui.draw_pill_ft(mut pm, dms.ui.Rect.new(row_r.right() - 68.0, row_r.center_y() - 11.0, 54.0, 22.0), pal.surface_container_high, dms.core.COLOR_TRANSPARENT, "Clip", pal.on_surface_variant, 10.5, false)
+                    }
+                }
+                .Emoji => {
+                    let em = sh.cached_emoji_matches[i]
+                    pm.draw_text_ft("${em.glyph}  ${em.name}", dms.ui.Rect.new(row_r.x + 16.0, row_r.y, row_r.w - 92.0, row_r.h), 14.0, selected, title_fg, .Left)
+                    dms.ui.draw_pill_ft(mut pm, dms.ui.Rect.new(row_r.right() - 68.0, row_r.center_y() - 11.0, 54.0, 22.0), pal.surface_container_high, dms.core.COLOR_TRANSPARENT, "Emoji", pal.on_surface_variant, 10.5, false)
+                }
+                .Dmenu => {
+                    pm.draw_text_ft(sh.cached_dmenu_matches[i], dms.ui.Rect.new(row_r.x + 16.0, row_r.y, row_r.w - 92.0, row_r.h), 14.0, selected, title_fg, .Left)
+                    dms.ui.draw_pill_ft(mut pm, dms.ui.Rect.new(row_r.right() - 72.0, row_r.center_y() - 11.0, 58.0, 22.0), pal.surface_container_high, dms.core.COLOR_TRANSPARENT, "Select", pal.on_surface_variant, 10.5, false)
+                }
+            }
+            hits.push(move rid, row_r)
+            y += row_h + row_gap
+        }
+    }
+
+    // Bottom keyboard-hint footer bar
+    pm.fill_rect_native(dms.ui.Rect.new(panel.x + 18.0, footer_top, panel.w - 36.0, 1.0), pal.outline_variant.mul_alpha(0.32 * t))
+    let fy = footer_top + 8.0
+    dms.ui.draw_keycap_ft(mut pm, dms.ui.Rect.new(panel.x + 18.0, fy, 24.0, 22.0), "↵", pal)
+    let enter_hint = if sh.launcher_mode is .Dmenu { "Select" } else { "Open" }
+    pm.draw_text_ft(enter_hint, dms.ui.Rect.new(panel.x + 48.0, fy, 52.0, 22.0), 11.0, false, pal.on_surface_variant, .Left)
+    if sh.launcher_mode is .Dmenu {
+        dms.ui.draw_keycap_ft(mut pm, dms.ui.Rect.new(panel.x + 104.0, fy, 32.0, 22.0), "Esc", pal)
+        pm.draw_text_ft("Cancel", dms.ui.Rect.new(panel.x + 142.0, fy, 64.0, 22.0), 11.0, false, pal.on_surface_variant, .Left)
+    } else {
+        dms.ui.draw_keycap_ft(mut pm, dms.ui.Rect.new(panel.x + 104.0, fy, 32.0, 22.0), "Tab", pal)
+        pm.draw_text_ft("Mode", dms.ui.Rect.new(panel.x + 142.0, fy, 52.0, 22.0), 11.0, false, pal.on_surface_variant, .Left)
+    }
+    let right_hint = if total_rows > vis_rows {
+        "${sh.launcher_selected + 1} / ${total_rows}"
+    } else {
+        "${total_rows} items"
+    }
+    pm.draw_text_ft(right_hint, dms.ui.Rect.new(panel.right() - 140.0, fy, 122.0, 22.0), 11.0, true, pal.primary.mul_alpha(0.85), .Right)
+
+    // Crisp hover tooltip ("alt" label) over hovered Launcher quick buttons & mode tabs!
+    if sh.hovered is .Some(hv) {
+        let alt_text = match hv {
+            "launcher:quick:calc" => "Calculator (= math)"
+            "power:lock" => "Lock Screen"
+            "power:logout" => "Log Out"
+            "power:reboot" => "Reboot System"
+            "power:shutdown" => "Power Off"
+            "launcher:tab:0" => "Applications & Commands"
+            "launcher:tab:1" => "Clipboard History (Text & Screenshots)"
+            "launcher:tab:2" => "Emoji Picker"
+            _ => ""
+        }
+        if !alt_text.is_empty() && hits.find_rect(hv) is .Some(ar) {
+            let tw = dms.ui.measure_text_ft(alt_text, 11.0, true) + 20.0
+            let tx = std.f32.clamp(ar.center_x() - tw * 0.5, panel.x + 12.0, panel.right() - tw - 12.0)
+            let ty = ar.bottom() + 6.0
+            let tip_r = dms.ui.Rect.new(tx, ty, tw, 24.0)
+            pm.fill_rounded_rect_native(tip_r, 8.0, if pal.is_light { dms.core.Color.rgb(30, 28, 38) } else { dms.core.Color.rgb(240, 238, 248) })
+            pm.draw_text_ft(alt_text, tip_r, 11.0, true, if pal.is_light { dms.core.Color.rgb(248, 248, 252) } else { dms.core.Color.rgb(20, 18, 28) }, .Center)
+        }
+    }
+}
+
+/// Render the Material 3 Expressive Control Center (quick toggles + interactive sliders + media strip).
+pub fn render_control_center(
+    mut pm: dms.ui.Pixmap,
+    mut hits: dms.ui.HitMap,
+    sh: DmsShell,
+    rect: dms.ui.Rect,
+) needs { dms.ui.FontNative } {
+    let (pal, t) = animated_palette(sh, sh.popout_spring.value)
+    if t <= 0.01 { return }
+    let r = dms.ui.Rect.new(rect.x, rect.y + (1.0 - t) * 8.0, rect.w, rect.h)
+    draw_panel_auto(mut pm, sh, r, 22.0, pal, t)
+
+    // Header + Settings + Power buttons
+    pm.draw_text_ft("Control Center", dms.ui.Rect.new(r.x + 20.0, r.y + 16.0, 180.0, 26.0), 16.0, true, pal.on_surface, .Left)
+    let set_r = dms.ui.Rect.new(r.right() - 86.0, r.y + 14.0, 30.0, 30.0)
+    pm.fill_rounded_rect_native(set_r, 15.0, pal.surface_container_high)
+    dms.ui.draw_icon(mut pm, .Settings, set_r.inset(6.0), pal.on_surface)
+    hits.push("cc:settings", set_r)
+
+    let pwr_r = dms.ui.Rect.new(r.right() - 48.0, r.y + 14.0, 30.0, 30.0)
+    pm.fill_rounded_rect_native(pwr_r, 15.0, pal.error.with_alpha(0.18 * t))
+    dms.ui.draw_icon(mut pm, .Power, pwr_r.inset(6.0), pal.error)
+    hits.push("bar:power", pwr_r)
+
+    let tile_w = (r.w - 48.0) * 0.5
+    let tile_h = 62.0f32
+
+    // 2x2 Expressive Quick Toggle Tiles (Wi-Fi tile chevron opens Omarchy Internet Panel!)
+    let t1 = dms.ui.Rect.new(r.x + 18.0, r.y + 56.0, tile_w, tile_h)
+    pm.fill_rounded_rect_native(t1, 16.0, if sh.wifi_enabled { pal.primary_container } else { pal.surface_container_high })
+    dms.ui.draw_icon(mut pm, .Wifi, dms.ui.Rect.new(t1.x + 14.0, t1.center_y() - 11.0, 22.0, 22.0), if sh.wifi_enabled { pal.on_primary_container } else { pal.on_surface_variant })
+    pm.draw_text_ft("Wi-Fi", dms.ui.Rect.new(t1.x + 44.0, t1.y + 11.0, t1.w - 72.0, 20.0), 13.0, true, if sh.wifi_enabled { pal.on_primary_container } else { pal.on_surface }, .Left)
+    pm.draw_text_ft(if sh.wifi_enabled { "Network ›" } else { "Off" }, dms.ui.Rect.new(t1.x + 44.0, t1.y + 32.0, t1.w - 72.0, 18.0), 11.0, false, if sh.wifi_enabled { pal.on_primary_container.mul_alpha(0.78) } else { pal.on_surface_variant }, .Left)
+    let net_chev = dms.ui.Rect.new(t1.right() - 28.0, t1.y + 8.0, 22.0, t1.h - 16.0)
+    dms.ui.draw_icon(mut pm, .ChevronRight, dms.ui.Rect.new(net_chev.center_x() - 6.0, net_chev.center_y() - 6.0, 12.0, 12.0), if sh.wifi_enabled { pal.on_primary_container } else { pal.on_surface_variant })
+    hits.push("cc:wifi", dms.ui.Rect.new(t1.x, t1.y, t1.w - 28.0, t1.h))
+    hits.push("cc:open_network", net_chev)
+
+    let t2 = dms.ui.Rect.new(t1.right() + 12.0, r.y + 56.0, tile_w, tile_h)
+    pm.fill_rounded_rect_native(t2, 16.0, if sh.bluetooth_enabled { pal.primary_container } else { pal.surface_container_high })
+    dms.ui.draw_icon(mut pm, .Bluetooth, dms.ui.Rect.new(t2.x + 14.0, t2.center_y() - 11.0, 22.0, 22.0), if sh.bluetooth_enabled { pal.on_primary_container } else { pal.on_surface_variant })
+    pm.draw_text_ft("Bluetooth", dms.ui.Rect.new(t2.x + 44.0, t2.y + 11.0, t2.w - 52.0, 20.0), 13.0, true, if sh.bluetooth_enabled { pal.on_primary_container } else { pal.on_surface }, .Left)
+    pm.draw_text_ft(if sh.bluetooth_enabled { "Active" } else { "Off" }, dms.ui.Rect.new(t2.x + 44.0, t2.y + 32.0, t2.w - 52.0, 18.0), 11.0, false, if sh.bluetooth_enabled { pal.on_primary_container.mul_alpha(0.78) } else { pal.on_surface_variant }, .Left)
+    hits.push("cc:bluetooth", t2)
+
+    let t3 = dms.ui.Rect.new(r.x + 18.0, t1.bottom() + 12.0, tile_w, tile_h)
+    pm.fill_rounded_rect_native(t3, 16.0, if sh.cfg.notifications.dnd { pal.primary_container } else { pal.surface_container_high })
+    dms.ui.draw_icon(mut pm, .BellOff, dms.ui.Rect.new(t3.x + 14.0, t3.center_y() - 11.0, 22.0, 22.0), if sh.cfg.notifications.dnd { pal.on_primary_container } else { pal.on_surface_variant })
+    pm.draw_text_ft("Quiet Mode", dms.ui.Rect.new(t3.x + 44.0, t3.y + 11.0, t3.w - 52.0, 20.0), 13.0, true, if sh.cfg.notifications.dnd { pal.on_primary_container } else { pal.on_surface }, .Left)
+    pm.draw_text_ft(if sh.cfg.notifications.dnd { "Silenced" } else { "Alerts On" }, dms.ui.Rect.new(t3.x + 44.0, t3.y + 32.0, t3.w - 52.0, 18.0), 11.0, false, if sh.cfg.notifications.dnd { pal.on_primary_container.mul_alpha(0.78) } else { pal.on_surface_variant }, .Left)
+    hits.push("cc:dnd", t3)
+
+    let t4 = dms.ui.Rect.new(t3.right() + 12.0, t1.bottom() + 12.0, tile_w, tile_h)
+    pm.fill_rounded_rect_native(t4, 16.0, if sh.cfg.theme.light_mode { pal.primary_container } else { pal.surface_container_high })
+    let theme_icon: dms.ui.IconKind = if sh.cfg.theme.light_mode { .Sun } else { .Moon }
+    dms.ui.draw_icon(mut pm, theme_icon, dms.ui.Rect.new(t4.x + 14.0, t4.center_y() - 11.0, 22.0, 22.0), if sh.cfg.theme.light_mode { pal.on_primary_container } else { pal.primary })
+    pm.draw_text_ft("Appearance", dms.ui.Rect.new(t4.x + 44.0, t4.y + 11.0, t4.w - 52.0, 20.0), 13.0, true, if sh.cfg.theme.light_mode { pal.on_primary_container } else { pal.on_surface }, .Left)
+    pm.draw_text_ft(if sh.cfg.theme.light_mode { "Light M3" } else { "Dark M3" }, dms.ui.Rect.new(t4.x + 44.0, t4.y + 32.0, t4.w - 52.0, 18.0), 11.0, false, if sh.cfg.theme.light_mode { pal.on_primary_container.mul_alpha(0.78) } else { pal.on_surface_variant }, .Left)
+    hits.push("cc:light_mode", t4)
+
+    // Interactive Sliders card
+    let sliders_card = dms.ui.Rect.new(r.x + 18.0, t3.bottom() + 14.0, r.w - 36.0, 118.0)
+    dms.ui.draw_card(mut pm, sliders_card, 16.0, pal)
+
+    let vol_y = sliders_card.y + 14.0
+    dms.ui.draw_icon(mut pm, if sh.audio.muted { .VolumeMuted } else { .VolumeHigh }, dms.ui.Rect.new(sliders_card.x + 14.0, vol_y, 18.0, 18.0), pal.primary)
+    pm.draw_text_ft("Volume", dms.ui.Rect.new(sliders_card.x + 38.0, vol_y, 120.0, 18.0), 12.5, true, pal.on_surface, .Left)
+    pm.draw_text_ft("${sh.audio.volume_percent}%", dms.ui.Rect.new(sliders_card.right() - 62.0, vol_y, 48.0, 18.0), 12.0, true, pal.on_surface_variant, .Right)
+    let vol_sr = dms.ui.Rect.new(sliders_card.x + 14.0, vol_y + 24.0, sliders_card.w - 28.0, 18.0)
+    dms.ui.draw_slider(mut pm, vol_sr, std.f32.clamp(sh.audio.volume_percent.to_f32() / 100.0, 0.0, 1.0), pal)
+    hits.push("cc:vol_slider", vol_sr)
+
+    let br_y = vol_y + 52.0
+    let br_val: f32 = if sh.brightness is .Some(b) { b.percent } else { 0.5 }
+    let br_pct = std.f32.round(br_val * 100.0).to_u32()
+    dms.ui.draw_icon(mut pm, .Brightness, dms.ui.Rect.new(sliders_card.x + 14.0, br_y, 18.0, 18.0), pal.warning)
+    pm.draw_text_ft("Display Brightness", dms.ui.Rect.new(sliders_card.x + 38.0, br_y, 160.0, 18.0), 12.5, true, pal.on_surface, .Left)
+    pm.draw_text_ft("${br_pct}%", dms.ui.Rect.new(sliders_card.right() - 62.0, br_y, 48.0, 18.0), 12.0, true, pal.on_surface_variant, .Right)
+    let br_sr = dms.ui.Rect.new(sliders_card.x + 14.0, br_y + 24.0, sliders_card.w - 28.0, 18.0)
+    dms.ui.draw_slider(mut pm, br_sr, br_val, pal)
+    hits.push("cc:bright_slider", br_sr)
+
+    // Media Controls strip
+    let media_card = dms.ui.Rect.new(r.x + 18.0, sliders_card.bottom() + 12.0, r.w - 36.0, 56.0)
+    dms.ui.draw_card(mut pm, media_card, 16.0, pal)
+    pm.draw_text_ft(sh.media_title, dms.ui.Rect.new(media_card.x + 14.0, media_card.y + 8.0, media_card.w - 134.0, 22.0), 12.5, true, pal.on_surface, .Left)
+    pm.draw_text_ft(if sh.media_playing { "Playing" } else { "Paused" }, dms.ui.Rect.new(media_card.x + 14.0, media_card.y + 30.0, 100.0, 16.0), 10.5, false, pal.on_surface_variant, .Left)
+    let m_prev = dms.ui.Rect.new(media_card.right() - 112.0, media_card.center_y() - 14.0, 28.0, 28.0)
+    let m_play = dms.ui.Rect.new(media_card.right() - 78.0, media_card.center_y() - 15.0, 30.0, 30.0)
+    let m_next = dms.ui.Rect.new(media_card.right() - 42.0, media_card.center_y() - 14.0, 28.0, 28.0)
+    dms.ui.draw_pill_ft(mut pm, m_prev, pal.surface_container_high, dms.core.COLOR_TRANSPARENT, "‹", pal.on_surface, 14.0, true)
+    dms.ui.draw_pill_ft(mut pm, m_play, pal.primary_container, dms.core.COLOR_TRANSPARENT, if sh.media_playing { "❚❚" } else { "▶" }, pal.on_primary_container, 11.0, true)
+    dms.ui.draw_pill_ft(mut pm, m_next, pal.surface_container_high, dms.core.COLOR_TRANSPARENT, "›", pal.on_surface, 14.0, true)
+    hits.push("cc:media_prev", m_prev)
+    hits.push("cc:media_play", m_play)
+    hits.push("cc:media_next", m_next)
+}
+
+/// Render the spring-animated floating OSD pill (alpha & rise driven by `sh.osd_spring.value`).
+pub fn render_osd(mut pm: dms.ui.Pixmap, sh: DmsShell, rect: dms.ui.Rect) needs { dms.ui.FontNative } {
+    let .Some(payload) = sh.osd_payload else { return }
+    let (pal, t) = animated_palette(sh, sh.osd_spring.value)
+    if t <= 0.01 { return }
+    let r = dms.ui.Rect.new(rect.x, rect.y + (1.0 - t) * 12.0, rect.w, rect.h)
+    draw_panel_auto(mut pm, sh, r, r.h * 0.5, pal, t)
+    let icon_r = dms.ui.Rect.new(r.x + 18.0, r.center_y() - 11.0, 22.0, 22.0)
+    let bar_r = dms.ui.Rect.new(r.x + 50.0, r.center_y() - 8.0, r.w - 112.0, 16.0)
+
+    match payload {
+        .Volume { percent, muted } => {
+            dms.ui.draw_icon(mut pm, if muted { .VolumeMuted } else { .VolumeHigh }, icon_r, pal.primary)
+            dms.ui.draw_slider(mut pm, bar_r, std.f32.clamp(percent.to_f32() / 100.0, 0.0, 1.0), pal)
+            pm.draw_text_ft("${percent}%", dms.ui.Rect.new(r.right() - 56.0, r.y, 42.0, r.h), 13.0, true, pal.on_surface, .Right)
+        }
+        .Mic { percent, muted } => {
+            dms.ui.draw_icon(mut pm, if muted { .VolumeMuted } else { .VolumeHigh }, icon_r, pal.secondary)
+            dms.ui.draw_slider(mut pm, bar_r, std.f32.clamp(percent.to_f32() / 100.0, 0.0, 1.0), pal)
+            pm.draw_text_ft("${percent}%", dms.ui.Rect.new(r.right() - 56.0, r.y, 42.0, r.h), 13.0, true, pal.on_surface, .Right)
+        }
+        .Brightness { percent } => {
+            dms.ui.draw_icon(mut pm, .Brightness, icon_r, pal.warning)
+            dms.ui.draw_slider(mut pm, bar_r, std.f32.clamp(percent.to_f32() / 100.0, 0.0, 1.0), pal)
+            pm.draw_text_ft("${percent}%", dms.ui.Rect.new(r.right() - 56.0, r.y, 42.0, r.h), 13.0, true, pal.on_surface, .Right)
+        }
+        .CapsLock { active } => {
+            dms.ui.draw_icon(mut pm, .Lock, icon_r, pal.info)
+            pm.draw_text_ft(if active { "Caps Lock On" } else { "Caps Lock Off" }, dms.ui.Rect.new(r.x + 50.0, r.y, r.w - 68.0, r.h), 13.5, true, pal.on_surface, .Left)
+        }
+        .KeyboardLayout { name } => {
+            pm.draw_text_ft("Layout: ${name}", r.inset(14.0), 13.5, true, pal.on_surface, .Center)
+        }
+        .Message { title, subtitle } => {
+            let text = if subtitle is .Some(sub) { "${title} · ${sub}" } else { title.clone() }
+            pm.draw_text_ft(text, r.inset(14.0), 13.5, true, pal.on_surface, .Center)
+        }
+    }
+}
+
+/// Render the dedicated Audio & Media Panel (Output volume slider + mute, Mic input slider + mute, Media controls).
+pub fn render_audio_panel(
+    mut pm: dms.ui.Pixmap,
+    mut hits: dms.ui.HitMap,
+    sh: DmsShell,
+    rect: dms.ui.Rect,
+) needs { dms.ui.FontNative } {
+    let (pal, t) = animated_palette(sh, sh.popout_spring.value)
+    if t <= 0.01 { return }
+    let r = dms.ui.Rect.new(rect.x, rect.y + (1.0 - t) * 8.0, rect.w, rect.h)
+    draw_panel_auto(mut pm, sh, r, 22.0, pal, t)
+
+    // Header
+    pm.draw_text_ft("Audio", dms.ui.Rect.new(r.x + 20.0, r.y + 16.0, 140.0, 26.0), 16.5, true, pal.on_surface, .Left)
+    let cc_btn = dms.ui.Rect.new(r.right() - 122.0, r.y + 15.0, 104.0, 26.0)
+    dms.ui.draw_pill_ft(mut pm, cc_btn, pal.surface_container_high, pal.glass_border, "Control Center", pal.on_surface_variant, 10.5, true)
+    hits.push("audio:open_cc", cc_btn)
+
+    // 1. Output Volume Card
+    let out_card = dms.ui.Rect.new(r.x + 16.0, r.y + 54.0, r.w - 32.0, 86.0)
+    dms.ui.draw_card(mut pm, out_card, 16.0, pal)
+    let vic: dms.ui.IconKind = if sh.audio.muted { .VolumeMuted } else { .VolumeHigh }
+    let mute_r = dms.ui.Rect.new(out_card.x + 12.0, out_card.y + 12.0, 32.0, 32.0)
+    pm.fill_rounded_rect_native(mute_r, 16.0, if sh.audio.muted { pal.error.with_alpha(0.22 * t) } else { pal.primary_container })
+    dms.ui.draw_icon(mut pm, vic, mute_r.inset(7.0), if sh.audio.muted { pal.error } else { pal.on_primary_container })
+    hits.push("audio:mute", mute_r)
+
+    pm.draw_text_ft("Output Volume", dms.ui.Rect.new(out_card.x + 52.0, out_card.y + 12.0, 150.0, 18.0), 13.0, true, pal.on_surface, .Left)
+    pm.draw_text_ft(if sh.audio.muted { "Muted (click icon to unmute)" } else { "Default Audio Sink" }, dms.ui.Rect.new(out_card.x + 52.0, out_card.y + 30.0, 180.0, 14.0), 10.5, false, pal.on_surface_variant, .Left)
+    let vtxt = if sh.audio.muted { "Muted" } else { "${sh.audio.volume_percent}%" }
+    pm.draw_text_mono(vtxt, dms.ui.Rect.new(out_card.right() - 68.0, out_card.y + 16.0, 56.0, 20.0), 12.5, true, if sh.audio.muted { pal.error } else { pal.primary }, .Right)
+
+    let vsl = dms.ui.Rect.new(out_card.x + 14.0, out_card.y + 54.0, out_card.w - 28.0, 22.0)
+    dms.ui.draw_slider(mut pm, vsl, if sh.audio.muted { 0.0 } else { sh.audio.volume_percent.to_f32() / 100.0 }, pal)
+    hits.push("cc:vol_slider", vsl)
+
+    // 2. Microphone Input Card
+    let mic_card = dms.ui.Rect.new(r.x + 16.0, out_card.bottom() + 12.0, r.w - 32.0, 86.0)
+    dms.ui.draw_card(mut pm, mic_card, 16.0, pal)
+    let mic_r = dms.ui.Rect.new(mic_card.x + 12.0, mic_card.y + 12.0, 32.0, 32.0)
+    pm.fill_rounded_rect_native(mic_r, 16.0, if sh.audio.mic_muted { pal.error.with_alpha(0.22 * t) } else { pal.primary_container })
+    dms.ui.draw_icon(mut pm, if sh.audio.mic_muted { .VolumeMuted } else { .VolumeHigh }, mic_r.inset(7.0), if sh.audio.mic_muted { pal.error } else { pal.on_primary_container })
+    hits.push("audio:mic_mute", mic_r)
+
+    pm.draw_text_ft("Microphone", dms.ui.Rect.new(mic_card.x + 52.0, mic_card.y + 12.0, 150.0, 18.0), 13.0, true, pal.on_surface, .Left)
+    pm.draw_text_ft(if sh.audio.mic_muted { "Muted (click icon to unmute)" } else { "Default Audio Source" }, dms.ui.Rect.new(mic_card.x + 52.0, mic_card.y + 30.0, 180.0, 14.0), 10.5, false, pal.on_surface_variant, .Left)
+    let mtxt = if sh.audio.mic_muted { "Muted" } else { "${sh.audio.mic_percent}%" }
+    pm.draw_text_mono(mtxt, dms.ui.Rect.new(mic_card.right() - 68.0, mic_card.y + 16.0, 56.0, 20.0), 12.5, true, if sh.audio.mic_muted { pal.error } else { pal.primary }, .Right)
+
+    let msl = dms.ui.Rect.new(mic_card.x + 14.0, mic_card.y + 54.0, mic_card.w - 28.0, 22.0)
+    dms.ui.draw_slider(mut pm, msl, if sh.audio.mic_muted { 0.0 } else { sh.audio.mic_percent.to_f32() / 100.0 }, pal)
+    hits.push("audio:mic_slider", msl)
+
+    // 3. Media Playback Strip
+    let med_card = dms.ui.Rect.new(r.x + 16.0, mic_card.bottom() + 12.0, r.w - 32.0, 70.0)
+    dms.ui.draw_card(mut pm, med_card, 16.0, pal)
+    pm.draw_text_ft("Media Playback", dms.ui.Rect.new(med_card.x + 14.0, med_card.y + 10.0, 160.0, 16.0), 10.5, true, pal.primary, .Left)
+    pm.draw_text_ft(sh.media_title, dms.ui.Rect.new(med_card.x + 14.0, med_card.y + 28.0, med_card.w - 134.0, 22.0), 12.5, true, pal.on_surface, .Left)
+    let prev_b = dms.ui.Rect.new(med_card.right() - 108.0, med_card.center_y() - 14.0, 28.0, 28.0)
+    let play_b = dms.ui.Rect.new(med_card.right() - 74.0, med_card.center_y() - 16.0, 32.0, 32.0)
+    let next_b = dms.ui.Rect.new(med_card.right() - 36.0, med_card.center_y() - 14.0, 28.0, 28.0)
+    dms.ui.draw_pill_ft(mut pm, prev_b, pal.surface_container_high, dms.core.COLOR_TRANSPARENT, "‹", pal.on_surface, 14.0, true)
+    dms.ui.draw_pill_ft(mut pm, play_b, pal.primary, dms.core.COLOR_TRANSPARENT, if sh.media_playing { "❚❚" } else { "▶" }, pal.on_primary, 11.0, true)
+    dms.ui.draw_pill_ft(mut pm, next_b, pal.surface_container_high, dms.core.COLOR_TRANSPARENT, "›", pal.on_surface, 14.0, true)
+    hits.push("cc:media_prev", prev_b)
+    hits.push("cc:media_play", play_b)
+    hits.push("cc:media_next", next_b)
+}
+
+/// Render the Notification Center panel with per-item dismiss buttons.
+pub fn render_notifications(
+    mut pm: dms.ui.Pixmap,
+    mut hits: dms.ui.HitMap,
+    sh: DmsShell,
+    rect: dms.ui.Rect,
+) needs { dms.ui.FontNative } {
+    let (pal, t) = animated_palette(sh, sh.popout_spring.value)
+    if t <= 0.01 { return }
+    let r = dms.ui.Rect.new(rect.x, rect.y + (1.0 - t) * 8.0, rect.w, rect.h)
+    draw_panel_auto(mut pm, sh, r, 22.0, pal, t)
+    pm.draw_text_ft("Notifications", dms.ui.Rect.new(r.x + 20.0, r.y + 16.0, 180.0, 26.0), 16.0, true, pal.on_surface, .Left)
+    let clear_r = dms.ui.Rect.new(r.right() - 86.0, r.y + 15.0, 68.0, 28.0)
+    dms.ui.draw_pill_ft(mut pm, clear_r, pal.surface_container_high, pal.glass_border, "Clear all", pal.on_surface, 11.5, true)
+    hits.push("notif:clear", clear_r)
+
+    let y = r.y + 56.0
+    if sh.notifications.items.is_empty() {
+        pm.draw_text_ft("All caught up", r, 14.0, false, pal.on_surface_variant, .Center)
+        return
+    }
+    let total_n = sh.notifications.items.len()
+    let start_n = if total_n > 4 && sh.list_scroll + 4 > total_n { total_n - 4 } else if total_n <= 4 { 0u64 } else { sh.list_scroll }
+    for idx in start_n..total_n {
+        if y + 74.0 > r.bottom() - 14.0 { break }
+        let item = sh.notifications.items[idx]
+        let card = dms.ui.Rect.new(r.x + 16.0, y, r.w - 32.0, 70.0)
+        dms.ui.draw_card(mut pm, card, 14.0, pal)
+        let app_col = if item.urgency is .Critical { pal.error } else { pal.primary }
+        pm.draw_text_ft(item.app_name, dms.ui.Rect.new(card.x + 14.0, card.y + 8.0, card.w - 56.0, 15.0), 10.5, true, app_col, .Left)
+        pm.draw_text_ft(item.summary, dms.ui.Rect.new(card.x + 14.0, card.y + 24.0, card.w - 52.0, 20.0), 13.5, true, pal.on_surface, .Left)
+        pm.draw_text_ft(item.body, dms.ui.Rect.new(card.x + 14.0, card.y + 45.0, card.w - 28.0, 18.0), 12.0, false, pal.on_surface_variant, .Left)
+        let dis_r = dms.ui.Rect.new(card.right() - 28.0, card.y + 8.0, 20.0, 20.0)
+        dms.ui.draw_pill_ft(mut pm, dis_r, pal.surface_container_high, dms.core.COLOR_TRANSPARENT, "×", pal.on_surface_variant, 12.0, true)
+        hits.push("notif:dismiss:${item.id}", dis_r)
+        y += 78.0
+    }
+    if total_n > 4 {
+        pm.draw_text_ft("${start_n + 1}–${if start_n + 4 > total_n { total_n } else { start_n + 4 }} of ${total_n} (scroll)", dms.ui.Rect.new(r.x + 20.0, r.bottom() - 22.0, r.w - 40.0, 16.0), 10.5, false, pal.on_surface_variant, .Right)
+    }
+}
+
+/// Render dedicated Battery & Power Telemetry Panel (live wattage, battery health, Wh capacity, estimate, CPU governor, brightness).
+pub fn render_battery_panel(
+    mut pm: dms.ui.Pixmap,
+    mut hits: dms.ui.HitMap,
+    sh: DmsShell,
+    rect: dms.ui.Rect,
+) needs { dms.ui.FontNative } {
+    let (pal, t) = animated_palette(sh, sh.popout_spring.value)
+    if t <= 0.01 { return }
+    let r = dms.ui.Rect.new(rect.x, rect.y + (1.0 - t) * 8.0, rect.w, rect.h)
+    draw_panel_auto(mut pm, sh, r, 22.0, pal, t)
+
+    let card_bg = if sh.cfg.theme.panel_style is .LiquidGlass {
+        pal.surface_container_lowest.with_alpha(if pal.is_light { 0.84 } else { 0.80 })
+    } else if sh.cfg.theme.panel_style is .Frosted {
+        pal.surface_container_lowest.with_alpha(if pal.is_light { 0.82 } else { 0.76 })
+    } else if pal.is_light {
+        pal.surface_container_lowest
+    } else {
+        pal.surface_container
+    }
+
+    let pct_u: u8 = if sh.battery is .Some(b) { b.percent } else { 100u8 }
+    let status_s: str = if sh.battery is .Some(b) { b.status.clone() } else { "AC Power" }
+    let is_low = sh.battery is .Some(b) && b.percent <= 20 && !b.charging
+    let accent = if is_low { pal.error } else if sh.battery is .Some(b) && b.charging { pal.success } else { pal.primary }
+
+    // 1. Header with charge percentage + status badge + charge progress bar
+    let hdr = dms.ui.Rect.new(r.x + 16.0, r.y + 16.0, r.w - 32.0, 82.0)
+    pm.fill_rounded_rect_native(hdr, 16.0, card_bg)
+    pm.fill_circle_native(hdr.x + 26.0, hdr.y + 28.0, 16.0, accent.with_alpha(0.18))
+    dms.ui.draw_icon(mut pm, .Battery, dms.ui.Rect.new(hdr.x + 18.0, hdr.y + 20.0, 16.0, 16.0), accent)
+    pm.draw_text_ft("Battery & Power", dms.ui.Rect.new(hdr.x + 50.0, hdr.y + 12.0, 145.0, 18.0), 13.5, true, pal.on_surface, .Left)
+    pm.draw_text_ft(status_s, dms.ui.Rect.new(hdr.x + 50.0, hdr.y + 30.0, 145.0, 16.0), 11.0, false, pal.on_surface_variant, .Left)
+    pm.draw_text_mono("${pct_u}%", dms.ui.Rect.new(hdr.right() - 84.0, hdr.y + 14.0, 70.0, 28.0), 22.0, true, accent, .Right)
+
+    let bar_r = dms.ui.Rect.new(hdr.x + 14.0, hdr.bottom() - 16.0, hdr.w - 28.0, 6.0)
+    pm.fill_rounded_rect_native(bar_r, 3.0, pal.outline_variant.mul_alpha(0.35))
+    let fill_w = std.f32.max(bar_r.w * (pct_u.to_f32() / 100.0), 6.0)
+    pm.fill_rounded_rect_native(dms.ui.Rect.new(bar_r.x, bar_r.y, fill_w, bar_r.h), 3.0, accent)
+
+    // 2. 2x2 Live Sysfs Telemetry Grid (Power Draw, Health, Capacity Wh, Estimate / Voltage)
+    let (watt_s, health_s, cap_s, est_lbl, est_val, gov_s) = if sh.battery is .Some(b) {
+        let w_str = if b.power_uw > 0 {
+            let w10 = (b.power_uw + 50_000u64) / 100_000u64
+            "${w10 / 10u64}.${w10 % 10u64} W"
+        } else {
+            "—"
+        }
+        let h_str = if b.energy_full_uwh > 0 && b.energy_design_uwh > 0 {
+            let hp = (b.energy_full_uwh * 100u64 + b.energy_design_uwh / 2u64) / b.energy_design_uwh
+            "${if hp > 100u64 { 100u64 } else { hp }}%"
+        } else {
+            "—"
+        }
+        let c_str = if b.energy_full_uwh > 0 {
+            let n10 = (b.energy_now_uwh + 50_000u64) / 100_000u64
+            let f10 = (b.energy_full_uwh + 50_000u64) / 100_000u64
+            "${n10 / 10u64}.${n10 % 10u64} / ${f10 / 10u64}.${f10 % 10u64} Wh"
+        } else {
+            "—"
+        }
+        let (el, ev) = if b.power_uw > 100_000u64 && b.status == "Discharging" && b.energy_now_uwh > 0 {
+            let mins = (b.energy_now_uwh * 60u64) / b.power_uw
+            ("REMAINING", "~${mins / 60u64}h ${mins % 60u64}m")
+        } else if b.power_uw > 100_000u64 && b.charging && b.energy_full_uwh > b.energy_now_uwh {
+            let mins = ((b.energy_full_uwh - b.energy_now_uwh) * 60u64) / b.power_uw
+            ("TO FULL", "~${mins / 60u64}h ${mins % 60u64}m")
+        } else if b.voltage_uv > 0 {
+            let v10 = (b.voltage_uv + 50_000u64) / 100_000u64
+            ("VOLTAGE", "${v10 / 10u64}.${v10 % 10u64} V")
+        } else {
+            ("VOLTAGE", "—")
+        }
+        let g_str = if !b.governor.is_empty() { b.governor.clone() } else { "default" }
+        (move w_str, move h_str, move c_str, el, move ev, move g_str)
+    } else {
+        ("—", "—", "AC Connected", "VOLTAGE", "—", "default")
+    }
+
+    let gy = hdr.bottom() + 10.0
+    let gg = 8.0f32
+    let gw = (r.w - 32.0 - gg) * 0.5
+    let gh = 52.0f32
+    let cells: [(str, str); 4] = [
+        ("POWER DRAW", watt_s),
+        ("HEALTH", health_s),
+        ("CAPACITY", cap_s),
+        (est_lbl, est_val),
+    ]
+    for i in 0..4u64 {
+        let (cl, cv) = cells[i]
+        let col = i % 2
+        let row = i / 2
+        let cr = dms.ui.Rect.new(r.x + 16.0 + col.to_f32() * (gw + gg), gy + row.to_f32() * (gh + gg), gw, gh)
+        pm.fill_rounded_rect_native(cr, 12.0, card_bg)
+        pm.draw_text_mono(cl, dms.ui.Rect.new(cr.x + 12.0, cr.y + 8.0, cr.w - 24.0, 14.0), 9.0, true, pal.on_surface_variant, .Left)
+        pm.draw_text_mono(cv, dms.ui.Rect.new(cr.x + 12.0, cr.y + 24.0, cr.w - 24.0, 20.0), 13.0, true, pal.on_surface, .Left)
+    }
+
+    // 3. System CPU Governor + Uptime Strip
+    let info_y = gy + 2.0 * (gh + gg) + 2.0
+    let info_r = dms.ui.Rect.new(r.x + 16.0, info_y, r.w - 32.0, 34.0)
+    pm.fill_rounded_rect_native(info_r, 11.0, card_bg)
+    pm.draw_text_mono("CPU: ${gov_s}", dms.ui.Rect.new(info_r.x + 12.0, info_r.y, (info_r.w - 24.0) * 0.5, info_r.h), 10.5, true, pal.primary, .Left)
+    pm.draw_text_mono(sh.uptime_text, dms.ui.Rect.new(info_r.x + 12.0 + (info_r.w - 24.0) * 0.5, info_r.y, (info_r.w - 24.0) * 0.5, info_r.h), 10.5, false, pal.on_surface_variant, .Right)
+
+    // 4. Quick Display Brightness Slider (save battery right here!)
+    let br_y = info_r.bottom() + 10.0
+    let br_card = dms.ui.Rect.new(r.x + 16.0, br_y, r.w - 32.0, 48.0)
+    pm.fill_rounded_rect_native(br_card, 14.0, card_bg)
+    let br_v: f32 = if sh.brightness is .Some(b) { b.percent } else { 0.5 }
+    let br_pct = std.f32.round(br_v * 100.0).to_u32()
+    dms.ui.draw_icon(mut pm, .Brightness, dms.ui.Rect.new(br_card.x + 12.0, br_card.center_y() - 8.0, 16.0, 16.0), pal.warning)
+    let br_tr = dms.ui.Rect.new(br_card.x + 36.0, br_card.center_y() - 9.0, br_card.w - 86.0, 18.0)
+    dms.ui.draw_slider(mut pm, br_tr, br_v, pal)
+    hits.push("cc:bright_slider", br_tr)
+    pm.draw_text_mono("${br_pct}%", dms.ui.Rect.new(br_card.right() - 44.0, br_card.y, 34.0, br_card.h), 11.0, true, pal.on_surface, .Right)
+}
+
+/// Render the rich Power & System Panel (live uptime, battery status, 5 power cards + Hibernate/UEFI/Profile/Settings)!
+pub fn render_power_menu(
+    mut pm: dms.ui.Pixmap,
+    mut hits: dms.ui.HitMap,
+    sh: DmsShell,
+    rect: dms.ui.Rect,
+) needs { dms.ui.FontNative } {
+    let (pal, t) = animated_palette(sh, sh.popout_spring.value)
+    if t <= 0.01 { return }
+    let r = dms.ui.Rect.new(rect.x, rect.y + (1.0 - t) * 8.0, rect.w, rect.h)
+    draw_panel_auto(mut pm, sh, r, 24.0, pal, t)
+
+    let card_bg = if sh.cfg.theme.panel_style is .LiquidGlass {
+        pal.surface_container_lowest.with_alpha(if pal.is_light { 0.84 } else { 0.80 })
+    } else if sh.cfg.theme.panel_style is .Frosted {
+        pal.surface_container_lowest.with_alpha(if pal.is_light { 0.82 } else { 0.76 })
+    } else if pal.is_light {
+        pal.surface_container_lowest
+    } else {
+        pal.surface_container
+    }
+
+    // 1. Top System Status Header Strip (Session, Live Uptime, Battery, Close)
+    let hdr_r = dms.ui.Rect.new(r.x + 18.0, r.y + 16.0, r.w - 36.0, 48.0)
+    pm.fill_rounded_rect_native(hdr_r, 16.0, card_bg)
+    pm.fill_circle_native(hdr_r.x + 24.0, hdr_r.center_y(), 15.0, pal.primary_container)
+    dms.ui.draw_icon(mut pm, .Power, dms.ui.Rect.new(hdr_r.x + 16.0, hdr_r.center_y() - 8.0, 16.0, 16.0), pal.primary)
+    pm.draw_text_ft("Power & Session", dms.ui.Rect.new(hdr_r.x + 48.0, hdr_r.y + 6.0, 180.0, 18.0), 13.5, true, pal.on_surface, .Left)
+    let bat_s = if sh.battery is .Some(b) { "Battery ${b.percent}% (${b.status})" } else { "AC Power" }
+    pm.draw_text_ft("${sh.uptime_text}  ·  ${bat_s}", dms.ui.Rect.new(hdr_r.x + 48.0, hdr_r.y + 25.0, hdr_r.w - 110.0, 16.0), 11.0, false, pal.on_surface_variant, .Left)
+    let close_r = dms.ui.Rect.new(hdr_r.right() - 38.0, hdr_r.center_y() - 14.0, 28.0, 28.0)
+    if is_hovered(sh, "power:close") {
+        pm.fill_circle_native(close_r.center_x(), close_r.center_y(), 14.0, pal.surface_container_high)
+    }
+    dms.ui.draw_icon(mut pm, .Close, close_r.inset(7.0), pal.on_surface_variant)
+    hits.push("power:close", close_r)
+
+    // 2. Primary 5 Action Cards (Lock, Log Out, Suspend, Reboot, Power Off)
+    let labels: [str; 5] = ["Lock", "Log Out", "Suspend", "Reboot", "Power Off"]
+    let subs: [str; 5] = ["Mod+Alt+L", "End session", "Sleep RAM", "Restart PC", "Shut down"]
+    let ids: [str; 5] = ["power:lock", "power:logout", "power:suspend", "power:reboot", "power:shutdown"]
+    let card_w = (r.w - 36.0 - 48.0) / 5.0
+    let cy = hdr_r.bottom() + 14.0
+    for i in 0..5u64 {
+        let cr = dms.ui.Rect.new(r.x + 18.0 + i.to_f32() * (card_w + 12.0), cy, card_w, 132.0)
+        let hov = is_hovered(sh, ids[i])
+        let is_danger = i == 4
+        if hov {
+            let hbg = if is_danger { pal.error.with_alpha(0.20 * t) } else { pal.primary_container }
+            let hbd = if is_danger { pal.error } else { pal.primary }
+            pm.fill_rounded_rect_native(cr, 18.0, hbg)
+            pm.stroke_rounded_rect_native(cr, 18.0, 1.8, hbd)
+        } else {
+            pm.fill_rounded_rect_native(cr, 18.0, card_bg)
+            pm.stroke_rounded_rect_native(cr, 18.0, 1.0, pal.outline_variant.mul_alpha(0.32 * t))
+        }
+        let ic: dms.ui.IconKind = match i {
+            0 => .Lock
+            1 => .Logout
+            2 => .Suspend
+            3 => .Restart
+            _ => .Power
+        }
+        let circle_bg = if hov {
+            if is_danger { pal.error } else { pal.primary }
+        } else if is_danger {
+            pal.error.with_alpha(0.16 * t)
+        } else {
+            pal.primary_container
+        }
+        let ic_col = if hov {
+            if is_danger { pal.on_error } else { pal.on_primary }
+        } else if is_danger {
+            pal.error
+        } else {
+            pal.primary
+        }
+        let lbl_col = if hov {
+            if is_danger { pal.error } else { pal.on_primary_container }
+        } else {
+            pal.on_surface
+        }
+        pm.fill_circle_native(cr.center_x(), cr.y + 44.0, 23.0, circle_bg)
+        dms.ui.draw_icon(mut pm, ic, dms.ui.Rect.new(cr.center_x() - 12.0, cr.y + 32.0, 24.0, 24.0), ic_col)
+        pm.draw_text_ft(labels[i], dms.ui.Rect.new(cr.x + 4.0, cr.y + 78.0, cr.w - 8.0, 20.0), 13.0, true, lbl_col, .Center)
+        pm.draw_text_ft(subs[i], dms.ui.Rect.new(cr.x + 4.0, cr.y + 100.0, cr.w - 8.0, 16.0), 10.5, false, pal.on_surface_variant, .Center)
+        hits.push(ids[i].clone(), cr)
+    }
+
+    // 3. Bottom Quick Utilities Row (Power Profile, Hibernate, Reboot to UEFI/BIOS, Settings)
+    let uy = cy + 146.0
+    let uw = (r.w - 36.0 - 30.0) / 4.0
+    let u_defs: [(str, str, dms.ui.IconKind); 4] = [
+        ("Profile: ${sh.power_profile}", "power:profile", .Battery),
+        ("Hibernate", "power:hibernate", .Moon),
+        ("UEFI / BIOS", "power:reboot_bios", .Restart),
+        ("Settings", "power:settings", .Settings),
+    ]
+    for ui in 0..4u64 {
+        let (ulbl, uid, uic) = u_defs[ui]
+        let ur = dms.ui.Rect.new(r.x + 18.0 + ui.to_f32() * (uw + 10.0), uy, uw, 48.0)
+        let hov = is_hovered(sh, uid)
+        pm.fill_rounded_rect_native(ur, 14.0, if hov { pal.primary_container } else { card_bg })
+        pm.stroke_rounded_rect_native(ur, 14.0, 1.0, if hov { pal.primary } else { pal.outline_variant.mul_alpha(0.30 * t) })
+        dms.ui.draw_icon(mut pm, uic, dms.ui.Rect.new(ur.x + 12.0, ur.center_y() - 8.0, 16.0, 16.0), if hov { pal.primary } else { pal.on_surface_variant })
+        pm.draw_text_ft(ulbl, dms.ui.Rect.new(ur.x + 34.0, ur.y, ur.w - 40.0, ur.h), 11.5, true, if hov { pal.on_primary_container } else { pal.on_surface }, .Left)
+        hits.push(uid.clone(), ur)
+    }
+}
+
+/// Render the Omarchy-style Clipboard History Panel (24h persistent text & screenshots, instant auto-paste!).
+pub fn render_clipboard_popout(
+    mut pm: dms.ui.Pixmap,
+    mut hits: dms.ui.HitMap,
+    sh: DmsShell,
+    rect: dms.ui.Rect,
+) needs { dms.ui.FontNative } {
+    let (pal, t) = animated_palette(sh, sh.popout_spring.value)
+    if t <= 0.01 { return }
+    let r = dms.ui.Rect.new(rect.x, rect.y + (1.0 - t) * 8.0, rect.w, rect.h)
+    let is_light = pal.is_light
+    draw_panel_auto(mut pm, sh, r, 14.0, pal, t)
+
+    let block_bg = if is_light {
+        dms.core.Color.rgba(15, 23, 42, 14)
+    } else {
+        dms.core.Color.rgba(255, 255, 255, 16)
+    }
+    let block_border = if is_light {
+        dms.core.Color.rgba(15, 23, 42, 34)
+    } else {
+        dms.core.Color.rgba(255, 255, 255, 34)
+    }
+    let accent_cyan = if is_light { dms.core.Color.rgb(14, 116, 144) } else { dms.core.Color.rgb(103, 232, 249) }
+
+    // 1. Minimalist Omarchy monospace header (CLIPBOARD | N ITEMS · 24H | CLEAR)
+    pm.draw_text_mono("CLIPBOARD", dms.ui.Rect.new(r.x + 16.0, r.y + 13.0, 110.0, 26.0), 12.5, true, pal.on_surface, .Left)
+    let total_c = sh.clipboard.items.len()
+    let badge_r = dms.ui.Rect.new(r.x + 116.0, r.y + 16.0, 114.0, 20.0)
+    pm.fill_rounded_rect_native(badge_r, 5.0, accent_cyan.mul_alpha(0.16))
+    pm.draw_text_mono("${total_c} ITEMS · 24H", badge_r, 9.5, true, accent_cyan, .Center)
+
+    let clear_r = dms.ui.Rect.new(r.right() - 78.0, r.y + 14.0, 64.0, 24.0)
+    let clear_hov = is_hovered(sh, "clip:clear")
+    pm.fill_rounded_rect_native(clear_r, 6.0, if clear_hov { pal.error.with_alpha(0.20 * t) } else { block_bg })
+    pm.stroke_rounded_rect_native(clear_r, 6.0, 1.0, if clear_hov { pal.error } else { block_border })
+    pm.draw_text_mono("CLEAR", clear_r, 10.0, true, if clear_hov { pal.error } else { pal.on_surface_variant }, .Center)
+    hits.push("clip:clear", clear_r)
+
+    let y = r.y + 48.0
+    pm.fill_rect_native(dms.ui.Rect.new(r.x + 14.0, y, r.w - 28.0, 1.0), block_border)
+    y += 10.0
+
+    let footer_y = r.bottom() - 28.0
+    if sh.clipboard.items.is_empty() {
+        pm.draw_text_mono("NO CLIPBOARD ENTRIES (24H RETENTION)", dms.ui.Rect.new(r.x + 16.0, y, r.w - 32.0, footer_y - y), 11.5, false, pal.on_surface_variant, .Center)
+    } else {
+        let start_c = if total_c > 6 && sh.list_scroll + 6 > total_c { total_c - 6 } else if total_c <= 6 { 0u64 } else { sh.list_scroll }
+        for i in start_c..total_c {
+            let item_txt = sh.clipboard.items[i].text
+            let is_img = item_txt.starts_with("[IMG]") && item_txt.len() > 5
+            let card_h: f32 = if is_img { 64.0 } else { 44.0 }
+            if y + card_h > footer_y - 6.0 { break }
+            let card = dms.ui.Rect.new(r.x + 14.0, y, r.w - 28.0, card_h)
+            let cid = "clip:copy:${i}"
+            let hov = is_hovered(sh, cid)
+            pm.fill_rounded_rect_native(card, 8.0, if hov { pal.primary_container } else { block_bg })
+            pm.stroke_rounded_rect_native(card, 8.0, if hov { 1.4 } else { 1.0 }, if hov { pal.primary } else { block_border })
+
+            // Left monospace index pill (`01`, `02`, ...)
+            let idx_num = i + 1
+            let idx_lbl = if idx_num < 10 { "0${idx_num}" } else { "${idx_num}" }
+            let idx_r = dms.ui.Rect.new(card.x + 8.0, card.center_y() - 10.0, 24.0, 20.0)
+            pm.fill_rounded_rect_native(idx_r, 4.0, if hov { pal.primary } else { block_bg })
+            pm.draw_text_mono(idx_lbl, idx_r, 9.5, true, if hov { pal.on_primary } else { pal.on_surface_variant }, .Center)
+
+            if is_img {
+                let img_p: view str = item_txt[5..item_txt.len()]
+                let thumb_r = dms.ui.Rect.new(idx_r.right() + 8.0, card.y + 7.0, 86.0, card.h - 14.0)
+                if !pm.draw_wallpaper_thumb(img_p.to_owned(), thumb_r, 6.0, t) {
+                    pm.fill_rounded_rect_native(thumb_r, 6.0, pal.surface_container_high)
+                    dms.ui.draw_icon(mut pm, .Wallpaper, thumb_r.inset(12.0), pal.primary)
+                }
+                pm.draw_text_mono("PNG SCREENSHOT", dms.ui.Rect.new(thumb_r.right() + 12.0, card.y + 12.0, card.w - 208.0, 18.0), 11.5, true, if hov { pal.on_primary_container } else { accent_cyan }, .Left)
+                pm.draw_text_ft("Click to auto-paste image", dms.ui.Rect.new(thumb_r.right() + 12.0, card.y + 34.0, card.w - 208.0, 16.0), 11.0, false, if hov { pal.on_primary_container.mul_alpha(0.85) } else { pal.on_surface_variant }, .Left)
+                let tag_r = dms.ui.Rect.new(card.right() - 68.0, card.center_y() - 11.0, 56.0, 22.0)
+                pm.fill_rounded_rect_native(tag_r, 5.0, if hov { pal.primary } else { accent_cyan.mul_alpha(0.18) })
+                pm.draw_text_mono(if hov { "PASTE" } else { "PNG" }, tag_r, 9.5, true, if hov { pal.on_primary } else { accent_cyan }, .Center)
+            } else {
+                pm.draw_text_ft(item_txt, dms.ui.Rect.new(idx_r.right() + 10.0, card.y, card.w - 116.0, card.h), 12.5, hov, if hov { pal.on_primary_container } else { pal.on_surface }, .Left)
+                let tag_r = dms.ui.Rect.new(card.right() - 68.0, card.center_y() - 11.0, 56.0, 22.0)
+                pm.fill_rounded_rect_native(tag_r, 5.0, if hov { pal.primary } else { block_bg })
+                pm.draw_text_mono(if hov { "PASTE" } else { "TEXT" }, tag_r, 9.5, true, if hov { pal.on_primary } else { pal.on_surface_variant }, .Center)
+            }
+            hits.push(move cid, card)
+            y += card_h + 6.0
+        }
+    }
+
+    // Minimal Omarchy status footer
+    pm.fill_rect_native(dms.ui.Rect.new(r.x + 14.0, footer_y - 2.0, r.w - 28.0, 1.0), block_border)
+    pm.draw_text_mono("CLICK TO AUTO-PASTE · SAVED 24H", dms.ui.Rect.new(r.x + 16.0, footer_y + 4.0, 280.0, 16.0), 9.2, false, pal.on_surface_variant, .Left)
+    if total_c > 6 {
+        pm.draw_text_mono("${sh.list_scroll + 1}–${if sh.list_scroll + 6 > total_c { total_c } else { sh.list_scroll + 6 }} / ${total_c}", dms.ui.Rect.new(r.right() - 110.0, footer_y + 4.0, 94.0, 16.0), 9.2, true, pal.primary, .Right)
+    }
+}
+
+priv fn days_in_month(year: i32, month: u8) -> u8 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31
+        4 | 6 | 9 | 11 => 30
+        _ => {
+            let leap = (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0)
+            if leap { 29 } else { 28 }
+        }
+    }
+}
+
+priv fn first_weekday_of_month(year: i32, month: u8) -> u8 {
+    // Sakamoto's algorithm (0=Sun..6=Sat)
+    let offs: [i32; 12] = [0, 3, 2, 5, 0, 3, 5, 1, 4, 6, 2, 4]
+    let y = if month < 3 { year - 1 } else { year }
+    let m_idx = (month - 1).to_u64()
+    let raw = (y + y / 4 - y / 100 + y / 400 + offs[m_idx] + 1) % 7
+    (if raw < 0 { raw + 7 } else { raw }).to_u8()
+}
+
+/// Render the interactive Calendar popout with real month grid & navigation.
+pub fn render_calendar(
+    mut pm: dms.ui.Pixmap,
+    mut hits: dms.ui.HitMap,
+    sh: DmsShell,
+    rect: dms.ui.Rect,
+    now: dms.core.LocalDateTime,
+) needs { dms.ui.FontNative } {
+    let (pal, t) = animated_palette(sh, sh.popout_spring.value)
+    if t <= 0.01 { return }
+    let r = dms.ui.Rect.new(rect.x, rect.y + (1.0 - t) * 8.0, rect.w, rect.h)
+    draw_panel_auto(mut pm, sh, r, 22.0, pal, t)
+
+    let total_months = now.year * 12 + (now.month.to_i32() - 1) + sh.calendar_month_offset
+    let disp_year = if total_months >= 0 { total_months / 12 } else { (total_months - 11) / 12 }
+    let rem_m = total_months - disp_year * 12
+    let disp_month: u8 = (rem_m + 1).to_u8()
+    let month_names: [str; 12] = [
+        "January", "February", "March", "April", "May", "June",
+        "July", "August", "September", "October", "November", "December"
+    ]
+    let header = "${month_names[(disp_month - 1).to_u64()]} ${disp_year}"
+
+    pm.draw_text_ft(header, dms.ui.Rect.new(r.x + 20.0, r.y + 16.0, 190.0, 28.0), 15.5, true, pal.on_surface, .Left)
+    let prev_r = dms.ui.Rect.new(r.right() - 80.0, r.y + 16.0, 28.0, 28.0)
+    let next_r = dms.ui.Rect.new(r.right() - 46.0, r.y + 16.0, 28.0, 28.0)
+    dms.ui.draw_pill_ft(mut pm, prev_r, pal.surface_container_high, pal.glass_border, "‹", pal.on_surface, 14.0, true)
+    dms.ui.draw_pill_ft(mut pm, next_r, pal.surface_container_high, pal.glass_border, "›", pal.on_surface, 14.0, true)
+    hits.push("cal:prev", prev_r)
+    hits.push("cal:next", next_r)
+
+    let cell_w = (r.w - 32.0) / 7.0
+    let wdays: [str; 7] = ["Su", "Mo", "Tu", "We", "Th", "Fr", "Sa"]
+    let gy = r.y + 58.0
+    for c in 0..7u64 {
+        let cr = dms.ui.Rect.new(r.x + 16.0 + c.to_f32() * cell_w, gy, cell_w, 22.0)
+        pm.draw_text_ft(wdays[c], cr, 11.0, true, pal.on_surface_variant, .Center)
+    }
+
+    let first_wd = first_weekday_of_month(disp_year, disp_month).to_u64()
+    let dim = days_in_month(disp_year, disp_month).to_u64()
+    let row_y = gy + 28.0
+    for d in 1..=dim {
+        let slot = first_wd + (d - 1)
+        let col = slot % 7
+        let row = slot / 7
+        let cx = r.x + 16.0 + col.to_f32() * cell_w
+        let cy = row_y + row.to_f32() * 38.0
+        let cell = dms.ui.Rect.new(cx + 3.0, cy + 2.0, cell_w - 6.0, 32.0)
+        let is_today = disp_year == now.year && disp_month == now.month && d.to_u8() == now.day
+        if is_today {
+            pm.fill_rounded_rect_native(cell, 16.0, pal.primary)
+            pm.draw_text_ft("${d}", cell, 12.5, true, pal.on_primary, .Center)
+        } else {
+            pm.draw_text_ft("${d}", cell, 12.5, false, pal.on_surface, .Center)
+        }
+    }
+
+    let today_r = dms.ui.Rect.new(r.x + 20.0, r.bottom() - 40.0, 76.0, 26.0)
+    dms.ui.draw_pill_ft(mut pm, today_r, pal.primary_container, dms.core.COLOR_TRANSPARENT, "Today", pal.on_primary_container, 11.5, true)
+    hits.push("cal:today", today_r)
+}
+
+/// Render the visual Wallpaper Gallery popout with live PNG/JPEG/WebP image thumbnails & scroll pagination.
+pub fn render_wallpaper_picker(
+    mut pm: dms.ui.Pixmap,
+    mut hits: dms.ui.HitMap,
+    sh: DmsShell,
+    rect: dms.ui.Rect,
+) needs { dms.ui.FontNative } {
+    let (pal, t) = animated_palette(sh, sh.popout_spring.value)
+    if t <= 0.01 { return }
+    let r = dms.ui.Rect.new(rect.x, rect.y + (1.0 - t) * 8.0, rect.w, rect.h)
+    draw_panel_auto(mut pm, sh, r, 22.0, pal, t)
+
+    pm.draw_text_ft("Wallpaper Gallery (${sh.wallpapers.len()})", dms.ui.Rect.new(r.x + 20.0, r.y + 16.0, 280.0, 26.0), 16.0, true, pal.on_surface, .Left)
+    let prev_r = dms.ui.Rect.new(r.right() - 144.0, r.y + 15.0, 58.0, 28.0)
+    let next_r = dms.ui.Rect.new(r.right() - 78.0, r.y + 15.0, 58.0, 28.0)
+    dms.ui.draw_pill_ft(mut pm, prev_r, pal.surface_container_high, pal.glass_border, "Prev", pal.on_surface, 11.5, true)
+    dms.ui.draw_pill_ft(mut pm, next_r, pal.primary_container, dms.core.COLOR_TRANSPARENT, "Next", pal.on_primary_container, 11.5, true)
+    hits.push("wall:prev", prev_r)
+    hits.push("wall:next", next_r)
+
+    if sh.wallpapers.is_empty() {
+        pm.draw_text_ft("No wallpapers found in configured wallpaper_dirs", r, 13.5, false, pal.on_surface_variant, .Center)
+        return
+    }
+
+    let cols: u64 = 3
+    let rows: u64 = 2
+    let per_page: u64 = cols * rows
+    let gap = 12.0f32
+    let card_w = (r.w - 36.0 - gap * 2.0) / 3.0
+    let card_h = (r.h - 92.0 - gap) / 2.0
+    let y0 = r.y + 56.0
+    let total_w = sh.wallpapers.len()
+    let max_scroll = if total_w > per_page { (total_w - per_page + cols - 1) / cols } else { 0u64 }
+    let scroll_row = if sh.list_scroll > max_scroll { max_scroll } else { sh.list_scroll }
+    let start_idx = scroll_row * cols
+    let end_idx = if start_idx + per_page < total_w { start_idx + per_page } else { total_w }
+    for i in start_idx..end_idx {
+        let vis = i - start_idx
+        let row = vis / cols
+        let col = vis % cols
+        let cy = y0 + row.to_f32() * (card_h + gap)
+        let cx = r.x + 18.0 + col.to_f32() * (card_w + gap)
+        let card = dms.ui.Rect.new(cx, cy, card_w, card_h)
+        let full = sh.wallpapers[i]
+        let active = if sh.cfg.theme.wallpaper_path is .Some(cur_wp) { cur_wp == full } else { false }
+        let hov = is_hovered(sh, "wall:pick:${i}")
+
+        // Draw actual rounded wallpaper image thumbnail (fallback to subtle card fill if decode fails)
+        if !pm.draw_wallpaper_thumb(full, card, 13.0, t) {
+            pm.fill_rounded_rect_native(card, 13.0, pal.surface_container_high)
+            dms.ui.draw_icon(mut pm, .Wallpaper, dms.ui.Rect.new(card.center_x() - 14.0, card.center_y() - 22.0, 28.0, 28.0), pal.on_surface_variant)
+        }
+
+        // Bottom filename scrim pill so text is always crisp over any bright or dark wallpaper
+        let bar_r = dms.ui.Rect.new(card.x + 6.0, card.bottom() - 28.0, card.w - 12.0, 22.0)
+        pm.fill_rounded_rect_native(bar_r, 8.0, dms.core.Color.rgba(12, 14, 18, 178).mul_alpha(t))
+        let fname = if i < sh.wallpaper_basenames.len() { sh.wallpaper_basenames[i].clone() } else { full.clone() }
+        pm.draw_text_ft(fname, dms.ui.Rect.new(bar_r.x + 8.0, bar_r.y, bar_r.w - 16.0, bar_r.h), 10.8, active, dms.core.Color.rgb(246, 248, 252).mul_alpha(t), .Left)
+
+        if active {
+            pm.stroke_rounded_rect_native(card, 13.0, 2.4, pal.primary)
+            let badge = dms.ui.Rect.new(card.right() - 62.0, card.y + 8.0, 54.0, 20.0)
+            pm.fill_rounded_rect_native(badge, 10.0, pal.primary)
+            pm.draw_text_ft("Active", badge, 10.0, true, pal.on_primary, .Center)
+        } else if hov {
+            pm.stroke_rounded_rect_native(card, 13.0, 1.6, pal.on_surface.with_alpha(0.65 * t))
+        } else {
+            pm.stroke_rounded_rect_native(card, 13.0, 1.0, pal.glass_border)
+        }
+        hits.push("wall:pick:${i}", card)
+    }
+    if total_w > per_page {
+        pm.draw_text_ft("Showing ${start_idx + 1}–${end_idx} of ${total_w}  ·  Scroll for more", dms.ui.Rect.new(r.x + 20.0, r.bottom() - 22.0, r.w - 40.0, 16.0), 10.5, false, pal.on_surface_variant, .Right)
+    }
+}
+
+/// Render the Omarchy-style Internet Panel: structured USAGE sparkline telemetry, DNS RESOLVER grid, and Wi-Fi list.
+pub fn render_network_panel(
+    mut pm: dms.ui.Pixmap,
+    mut hits: dms.ui.HitMap,
+    sh: DmsShell,
+    rect: dms.ui.Rect,
+) needs { dms.ui.FontNative } {
+    let (pal, t) = animated_palette(sh, sh.popout_spring.value)
+    if t <= 0.01 { return }
+    let r = dms.ui.Rect.new(rect.x, rect.y + (1.0 - t) * 8.0, rect.w, rect.h)
+    let is_light = pal.is_light
+    draw_panel_auto(mut pm, sh, r, 14.0, pal, t)
+
+    let accent_rx = if is_light { dms.core.Color.rgb(14, 116, 144) } else { dms.core.Color.rgb(103, 232, 249) }
+    let accent_tx = if is_light { dms.core.Color.rgb(180, 83, 9) } else { dms.core.Color.rgb(251, 191, 36) }
+    let ok_green = if is_light { dms.core.Color.rgb(21, 128, 61) } else { dms.core.Color.rgb(74, 222, 128) }
+    let block_bg = if is_light {
+        dms.core.Color.rgba(15, 23, 42, 14)
+    } else {
+        dms.core.Color.rgba(255, 255, 255, 16)
+    }
+    let block_border = if is_light {
+        dms.core.Color.rgba(15, 23, 42, 34)
+    } else {
+        dms.core.Color.rgba(255, 255, 255, 34)
+    }
+
+    // 1. Minimalist technical header bar (Back | NETWORK | ONLINE | Scan | ON/OFF)
+    let hx = r.x + 14.0
+    let back_r = dms.ui.Rect.new(hx, r.y + 13.0, 26.0, 26.0)
+    pm.fill_rounded_rect_native(back_r, 6.0, block_bg)
+    pm.stroke_rounded_rect_native(back_r, 6.0, 1.0, block_border)
+    dms.ui.draw_icon(mut pm, .ChevronLeft, back_r.inset(6.0), pal.on_surface)
+    hits.push("net:back", back_r)
+
+    pm.draw_text_mono("NETWORK", dms.ui.Rect.new(hx + 34.0, r.y + 13.0, 84.0, 26.0), 12.5, true, pal.on_surface, .Left)
+    let online = sh.net.connected || sh.wifi_enabled
+    let stat_r = dms.ui.Rect.new(hx + 114.0, r.y + 16.0, 62.0, 20.0)
+    pm.fill_rounded_rect_native(stat_r, 4.0, (if online { ok_green } else { pal.outline }).mul_alpha(0.18))
+    pm.fill_circle_native(stat_r.x + 9.0, stat_r.center_y(), 3.0, if online { ok_green } else { pal.outline })
+    pm.draw_text_mono(if online { "ONLINE" } else { "OFF" }, dms.ui.Rect.new(stat_r.x + 16.0, stat_r.y, stat_r.w - 18.0, stat_r.h), 9.5, true, if online { ok_green } else { pal.on_surface_variant }, .Left)
+
+    let toggle_r = dms.ui.Rect.new(r.right() - 56.0, r.y + 14.0, 42.0, 24.0)
+    pm.fill_rounded_rect_native(toggle_r, 6.0, if sh.wifi_enabled { pal.primary } else { block_bg })
+    pm.draw_text_mono(if sh.wifi_enabled { "ON" } else { "OFF" }, toggle_r, 10.0, true, if sh.wifi_enabled { pal.on_primary } else { pal.on_surface_variant }, .Center)
+    hits.push("net:wifi_toggle", toggle_r)
+
+    let scan_r = dms.ui.Rect.new(toggle_r.x - 58.0, r.y + 14.0, 52.0, 24.0)
+    pm.fill_rounded_rect_native(scan_r, 6.0, block_bg)
+    pm.stroke_rounded_rect_native(scan_r, 6.0, 1.0, block_border)
+    pm.draw_text_mono(if sh.net.wifi_scanning { "..." } else { "SCAN" }, scan_r, 10.0, true, pal.primary, .Center)
+    hits.push("net:scan", scan_r)
+
+    let y = r.y + 48.0
+    pm.fill_rect_native(dms.ui.Rect.new(r.x + 14.0, y, r.w - 28.0, 1.0), block_border)
+    y += 10.0
+
+    // 2. Sleek Split-Pane 24H DATA USAGE Telemetry Card (borderless columns + center hairline + dual-tone ratio bar!)
+    let usage_card = dms.ui.Rect.new(r.x + 14.0, y, r.w - 28.0, 108.0)
+    pm.fill_rounded_rect_native(usage_card, 12.0, block_bg)
+    pm.stroke_rounded_rect_native(usage_card, 12.0, 1.0, block_border)
+
+    pm.draw_text_mono("DATA USAGE · 24H", dms.ui.Rect.new(usage_card.x + 12.0, usage_card.y + 8.0, 140.0, 16.0), 10.0, true, pal.on_surface_variant, .Left)
+    let if_label = if !sh.net.iface.is_empty() {
+        if !sh.net.ipv4.is_empty() {
+            "${sh.net.iface} · ${sh.net.ipv4}"
+        } else {
+            sh.net.iface.clone()
+        }
+    } else {
+        "no interface"
+    }
+    pm.draw_text_mono(if_label, dms.ui.Rect.new(usage_card.x + 150.0, usage_card.y + 8.0, usage_card.w - 162.0, 16.0), 9.5, false, pal.on_surface_variant, .Right)
+    pm.fill_rect_native(dms.ui.Rect.new(usage_card.x + 12.0, usage_card.y + 27.0, usage_card.w - 24.0, 1.0), block_border.mul_alpha(0.65))
+
+    let peak_rx: u64 = 0u64
+    let peak_tx: u64 = 0u64
+    for i in 0..32u64 {
+        if sh.net.rx_history[i] > peak_rx { peak_rx = sh.net.rx_history[i] }
+        if sh.net.tx_history[i] > peak_tx { peak_tx = sh.net.tx_history[i] }
+    }
+    let half_w = (usage_card.w - 24.0) * 0.5
+    let mid_x = usage_card.x + 12.0 + half_w
+    let col_y = usage_card.y + 33.0
+    // Subtle vertical hairline divider between Download and Upload
+    pm.fill_rect_native(dms.ui.Rect.new(mid_x, col_y + 2.0, 1.0, 52.0), block_border.mul_alpha(0.75))
+
+    // Left column: DOWNLOAD
+    let dl_x = usage_card.x + 14.0
+    pm.fill_circle_native(dl_x + 8.0, col_y + 9.0, 8.0, accent_rx.mul_alpha(0.18))
+    pm.draw_text_mono("↓", dms.ui.Rect.new(dl_x, col_y + 1.0, 16.0, 16.0), 10.5, true, accent_rx, .Center)
+    pm.draw_text_mono("DOWNLOAD", dms.ui.Rect.new(dl_x + 21.0, col_y + 1.0, half_w - 30.0, 16.0), 9.5, true, accent_rx, .Left)
+    pm.draw_text_mono("${dms.services.fmt_bytes_compact(sh.net.rx_bytes_sec)}/s", dms.ui.Rect.new(dl_x, col_y + 20.0, half_w - 10.0, 20.0), 15.0, true, pal.on_surface, .Left)
+    pm.draw_text_mono("24h ${dms.services.fmt_bytes_compact(sh.net.rx_total_bytes)} · pk ${dms.services.fmt_bytes_compact(peak_rx)}/s", dms.ui.Rect.new(dl_x, col_y + 42.0, half_w - 10.0, 14.0), 9.0, false, pal.on_surface_variant, .Left)
+
+    // Right column: UPLOAD
+    let ul_x = mid_x + 12.0
+    pm.fill_circle_native(ul_x + 8.0, col_y + 9.0, 8.0, accent_tx.mul_alpha(0.18))
+    pm.draw_text_mono("↑", dms.ui.Rect.new(ul_x, col_y + 1.0, 16.0, 16.0), 10.5, true, accent_tx, .Center)
+    pm.draw_text_mono("UPLOAD", dms.ui.Rect.new(ul_x + 21.0, col_y + 1.0, half_w - 30.0, 16.0), 9.5, true, accent_tx, .Left)
+    pm.draw_text_mono("${dms.services.fmt_bytes_compact(sh.net.tx_bytes_sec)}/s", dms.ui.Rect.new(ul_x, col_y + 20.0, half_w - 14.0, 20.0), 15.0, true, pal.on_surface, .Left)
+    pm.draw_text_mono("24h ${dms.services.fmt_bytes_compact(sh.net.tx_total_bytes)} · pk ${dms.services.fmt_bytes_compact(peak_tx)}/s", dms.ui.Rect.new(ul_x, col_y + 42.0, half_w - 14.0, 14.0), 9.0, false, pal.on_surface_variant, .Left)
+
+    // Bottom dual-tone RX / TX proportion bar
+    let bar_r = dms.ui.Rect.new(usage_card.x + 14.0, usage_card.bottom() - 10.0, usage_card.w - 28.0, 4.0)
+    pm.fill_rounded_rect_native(bar_r, 2.0, block_border.mul_alpha(0.5))
+    let tot_bytes = sh.net.rx_total_bytes + sh.net.tx_total_bytes
+    if tot_bytes > 0 {
+        let rx_frac = std.f32.clamp(sh.net.rx_total_bytes.to_f64().to_f32() / tot_bytes.to_f64().to_f32(), 0.04, 0.96)
+        let rx_w = bar_r.w * rx_frac
+        let tx_w = std.f32.max(bar_r.w - rx_w - 2.0, 0.0)
+        pm.fill_rounded_rect_native(dms.ui.Rect.new(bar_r.x, bar_r.y, rx_w, bar_r.h), 2.0, accent_rx)
+        if tx_w >= 2.0 {
+            pm.fill_rounded_rect_native(dms.ui.Rect.new(bar_r.x + rx_w + 2.0, bar_r.y, tx_w, bar_r.h), 2.0, accent_tx)
+        }
+    }
+    y += 116.0
+
+    // 3. Omarchy DNS RESOLVER Box (active indicator dot + live /etc/resolv.conf + 2x3 preset grid with crisp hover!)
+    let dns_card = dms.ui.Rect.new(r.x + 14.0, y, r.w - 28.0, 118.0)
+    pm.fill_rounded_rect_native(dns_card, 10.0, block_bg)
+    pm.stroke_rounded_rect_native(dns_card, 10.0, 1.0, block_border)
+
+    pm.draw_text_mono("DNS RESOLVER", dms.ui.Rect.new(dns_card.x + 12.0, dns_card.y + 8.0, 110.0, 16.0), 10.5, true, pal.on_surface_variant, .Left)
+    let dns_live = if sh.net.dns_servers.is_empty() {
+        "DHCP Auto"
+    } else if sh.net.dns_servers.len() >= 2 {
+        "${sh.net.dns_servers[0]}, ${sh.net.dns_servers[1]}"
+    } else {
+        sh.net.dns_servers[0].clone()
+    }
+    pm.fill_circle_native(dns_card.right() - 12.0, dns_card.y + 16.0, 3.2, ok_green)
+    pm.draw_text_mono(dns_live, dms.ui.Rect.new(dns_card.x + 120.0, dns_card.y + 8.0, dns_card.w - 140.0, 16.0), 10.0, true, pal.on_surface, .Right)
+
+    let dns_btns: [(str, str, str); 6] = [
+        ("auto", "AUTO (DHCP)", "net:dns:auto"),
+        ("cloudflare", "1.1.1.1 CF", "net:dns:cloudflare"),
+        ("quad9", "9.9.9.9 Q9", "net:dns:quad9"),
+        ("google", "8.8.8.8 GGL", "net:dns:google"),
+        ("adguard", "ADGUARD", "net:dns:adguard"),
+        ("flush", "FLUSH CACHE", "net:dns_flush"),
+    ]
+    let dg = 6.0f32
+    let dw = (dns_card.w - 24.0 - dg * 2.0) / 3.0
+    let dh = 36.0f32
+    for i in 0..6u64 {
+        let (key, lbl, hid) = dns_btns[i]
+        let col = i % 3
+        let row = i / 3
+        let dr = dms.ui.Rect.new(dns_card.x + 12.0 + col.to_f32() * (dw + dg), dns_card.y + 30.0 + row.to_f32() * (dh + dg), dw, dh)
+        let active = key != "flush" && sh.net.dns_preset == key
+        let hov = is_hovered(sh, hid)
+        let dbg = if active {
+            pal.primary_container
+        } else if hov {
+            pal.primary_container.mul_alpha(0.55)
+        } else {
+            block_bg
+        }
+        let dbd = if active || hov { pal.primary } else { block_border }
+        let dbw: f32 = if active { 1.5 } else if hov { 1.3 } else { 1.0 }
+        pm.fill_rounded_rect_native(dr, 7.0, dbg)
+        pm.stroke_rounded_rect_native(dr, 7.0, dbw, dbd)
+        let dfg = if active || hov { pal.on_primary_container } else if key == "flush" { pal.primary } else { pal.on_surface }
+        pm.draw_text_mono(lbl, dr, 9.8, active || hov || key == "flush", dfg, .Center)
+        if active {
+            pm.fill_circle_native(dr.x + 8.0, dr.y + 8.0, 2.5, ok_green)
+        }
+        hits.push(hid.clone(), dr)
+    }
+    y += 128.0
+
+    // Optional inline Wi-Fi password entry card
+    if sh.wifi_pw_target is .Some(target_ssid) {
+        let pwc = dms.ui.Rect.new(r.x + 14.0, y, r.w - 28.0, 82.0)
+        pm.fill_rounded_rect_native(pwc, 8.0, pal.surface_container)
+        pm.stroke_rounded_rect_native(pwc, 8.0, 1.2, pal.primary)
+        pm.draw_text_mono("PASSWORD: ${target_ssid}", dms.ui.Rect.new(pwc.x + 10.0, pwc.y + 6.0, pwc.w - 20.0, 16.0), 10.0, true, pal.primary, .Left)
+        let field = dms.ui.Rect.new(pwc.x + 10.0, pwc.y + 24.0, pwc.w - 20.0, 24.0)
+        pm.fill_rounded_rect_native(field, 5.0, pal.surface_container_highest)
+        let txt = if sh.wifi_pw_input.is_empty() { "Type password & press Enter..." } else { repeat_dots(char_count(sh.wifi_pw_input)) }
+        pm.draw_text_ft(txt, field.inset(4.0), 11.5, false, if sh.wifi_pw_input.is_empty() { pal.on_surface_variant } else { pal.on_surface }, .Left)
+        let cr = dms.ui.Rect.new(pwc.right() - 144.0, pwc.y + 54.0, 62.0, 22.0)
+        let okr = dms.ui.Rect.new(pwc.right() - 74.0, pwc.y + 54.0, 64.0, 22.0)
+        dms.ui.draw_pill_ft(mut pm, cr, pal.surface_container_high, block_border, "Cancel", pal.on_surface_variant, 10.5, false)
+        dms.ui.draw_pill_ft(mut pm, okr, pal.primary, dms.core.COLOR_TRANSPARENT, "Join", pal.on_primary, 10.5, true)
+        hits.push("net:pw_cancel", cr)
+        hits.push("net:pw_submit", okr)
+        y += 90.0
+    }
+
+    // 4. Wi-Fi Networks section
+    pm.draw_text_mono("WI-FI NETWORKS", dms.ui.Rect.new(r.x + 16.0, y, 160.0, 16.0), 10.0, true, pal.on_surface_variant, .Left)
+    y += 20.0
+    let max_y = r.bottom() - 28.0
+    if sh.net.wifi_list.is_empty() {
+        pm.draw_text_mono(if sh.net.wifi_scanning { "Scanning nearby APs..." } else { "Click SCAN to list Wi-Fi" }, dms.ui.Rect.new(r.x + 16.0, y + 18.0, r.w - 32.0, 24.0), 11.0, false, pal.on_surface_variant, .Center)
+    } else {
+        let total_w = sh.net.wifi_list.len()
+        let start_w = if total_w > 4 && sh.list_scroll + 4 > total_w { total_w - 4 } else if total_w <= 4 { 0u64 } else { sh.list_scroll }
+        for i in start_w..total_w {
+            if y + 38.0 > max_y { break }
+            let entry = sh.net.wifi_list[i]
+            let row = dms.ui.Rect.new(r.x + 14.0, y, r.w - 28.0, 34.0)
+            pm.fill_rounded_rect_native(row, 6.0, if entry.active { pal.primary_container } else { block_bg })
+            if entry.active {
+                pm.stroke_rounded_rect_native(row, 6.0, 1.0, pal.primary)
+            }
+            let fg = if entry.active { pal.on_primary_container } else { pal.on_surface }
+            dms.ui.draw_icon(mut pm, .Wifi, dms.ui.Rect.new(row.x + 8.0, row.center_y() - 7.0, 14.0, 14.0), if entry.active { pal.primary } else { pal.on_surface_variant })
+            pm.draw_text_ft(entry.ssid, dms.ui.Rect.new(row.x + 28.0, row.y, row.w - 130.0, row.h), 12.0, entry.active, fg, .Left)
+            let sig_txt = "${entry.signal}%"
+            pm.draw_text_mono(sig_txt, dms.ui.Rect.new(row.right() - 102.0, row.y, 40.0, row.h), 10.0, false, fg.mul_alpha(0.8), .Right)
+            if entry.active {
+                let disc = dms.ui.Rect.new(row.right() - 56.0, row.center_y() - 10.0, 50.0, 20.0)
+                pm.fill_rounded_rect_native(disc, 4.0, pal.error.mul_alpha(0.22))
+                pm.draw_text_mono("DISC", disc, 9.0, true, pal.error, .Center)
+                hits.push("net:wifi_disconnect", disc)
+            } else {
+                if entry.secured {
+                    dms.ui.draw_icon(mut pm, .Lock, dms.ui.Rect.new(row.right() - 22.0, row.center_y() - 5.5, 11.0, 11.0), pal.on_surface_variant)
+                }
+                hits.push("net:wifi_row:${i}", row)
+            }
+            y += 38.0
+        }
+    }
+
+    // Status footer line
+    if sh.net.status_msg is .Some(msg) {
+        pm.draw_text_mono(msg, dms.ui.Rect.new(r.x + 16.0, r.bottom() - 22.0, r.w - 32.0, 16.0), 9.5, false, pal.primary, .Left)
+    }
+}
+
+/// Render the Niri Window Switcher popout (with proper `list_scroll` windowing!).
+pub fn render_window_switcher(
+    mut pm: dms.ui.Pixmap,
+    mut hits: dms.ui.HitMap,
+    mut sh: DmsShell,
+    rect: dms.ui.Rect,
+) needs { dms.ui.FontNative } {
+    let (pal, t) = animated_palette(sh, sh.popout_spring.value)
+    if t <= 0.01 { return }
+    let r = dms.ui.Rect.new(rect.x, rect.y + (1.0 - t) * 8.0, rect.w, rect.h)
+    draw_panel_auto(mut pm, sh, r, 22.0, pal, t)
+    pm.draw_text_ft("Open Windows", dms.ui.Rect.new(r.x + 20.0, r.y + 16.0, 200.0, 26.0), 16.0, true, pal.on_surface, .Left)
+
+    let wins = sh.window_list()
+    if wins.is_empty() {
+        pm.draw_text_ft("No open Niri windows reported", r, 14.0, false, pal.on_surface_variant, .Center)
+        return
+    }
+    let total_w = wins.len()
+    let sel_idx = sh.launcher_selected % total_w
+    let vis: u64 = 5
+    let start_w = if total_w > vis && sh.list_scroll + vis > total_w {
+        total_w - vis
+    } else if total_w <= vis {
+        0u64
+    } else {
+        sh.list_scroll
+    }
+    let end_w = if start_w + vis < total_w { start_w + vis } else { total_w }
+    let y = r.y + 54.0
+    for i in start_w..end_w {
+        if y + 48.0 > r.bottom() - 22.0 { break }
+        let win = wins[i]
+        let row = dms.ui.Rect.new(r.x + 16.0, y, r.w - 32.0, 44.0)
+        let selected = i == sel_idx
+        pm.fill_rounded_rect_native(row, 12.0, if selected { pal.primary_container } else { pal.surface_container })
+        let fg = if selected { pal.on_primary_container } else { pal.on_surface }
+        let title = if win.title.is_empty() { win.app_id.clone() } else { win.title.clone() }
+        pm.draw_text_ft(title, dms.ui.Rect.new(row.x + 14.0, row.y, row.w - 130.0, row.h), 13.5, selected, fg, .Left)
+        dms.ui.draw_keycap_ft(mut pm, dms.ui.Rect.new(row.right() - 108.0, row.center_y() - 11.0, 96.0, 22.0), win.app_id, pal)
+        hits.push("win:focus:${win.id}", row)
+        y += 50.0
+    }
+    if total_w > vis {
+        pm.draw_text_ft("${start_w + 1}–${end_w} of ${total_w} (scroll)", dms.ui.Rect.new(r.x + 20.0, r.bottom() - 20.0, r.w - 40.0, 16.0), 10.5, false, pal.on_surface_variant, .Right)
+    }
+}
+
+priv fn draw_dux_grouped_row(
+    mut pm: dms.ui.Pixmap,
+    mut hits: dms.ui.HitMap,
+    pal: dms.core.ThemePalette,
+    rect: dms.ui.Rect,
+    title: str,
+    subtitle: str,
+    on: bool,
+    hit_id: str,
+    draw_divider: bool,
+) needs { dms.ui.FontNative } {
+    if draw_divider {
+        pm.fill_rect_native(dms.ui.Rect.new(rect.x + 16.0, rect.bottom() - 1.0, rect.w - 32.0, 1.0), pal.outline_variant.mul_alpha(0.35))
+    }
+    pm.draw_text_ft(title, dms.ui.Rect.new(rect.x + 18.0, rect.y + 8.0, rect.w - 92.0, 18.0), 13.0, true, pal.on_surface, .Left)
+    pm.draw_text_ft(subtitle, dms.ui.Rect.new(rect.x + 18.0, rect.y + 27.0, rect.w - 92.0, 15.0), 11.0, false, pal.on_surface_variant, .Left)
+    dms.ui.draw_toggle_switch(mut pm, dms.ui.Rect.new(rect.right() - 58.0, rect.center_y() - 11.0, 42.0, 22.0), if on { 1.0 } else { 0.0 }, pal)
+    hits.push(hit_id.clone(), rect)
+}
+
+priv fn draw_dux_sidebar_item(
+    mut pm: dms.ui.Pixmap,
+    mut hits: dms.ui.HitMap,
+    sh: DmsShell,
+    pal: dms.core.ThemePalette,
+    rect: dms.ui.Rect,
+    icon: dms.ui.IconKind,
+    badge_bg: dms.core.Color,
+    badge_fg: dms.core.Color,
+    title: str,
+    subtitle: str,
+    active: bool,
+    hit_id: str,
+    draw_divider: bool,
+) needs { dms.ui.FontNative } {
+    if active {
+        pm.fill_rounded_rect_native(rect.inset(2.0), 14.0, pal.primary_container)
+    } else if is_hovered(sh, hit_id) {
+        pm.fill_rounded_rect_native(rect.inset(2.0), 14.0, pal.glass_row_hover)
+    }
+    if draw_divider && !active {
+        pm.fill_rect_native(dms.ui.Rect.new(rect.x + 14.0, rect.bottom() - 1.0, rect.w - 28.0, 1.0), pal.outline_variant.mul_alpha(0.28))
+    }
+    let ic_cx = rect.x + 25.0
+    let ic_cy = rect.center_y()
+    pm.fill_circle_native(ic_cx, ic_cy, 14.0, if active { pal.surface_container_lowest.with_alpha(0.75) } else { badge_bg })
+    dms.ui.draw_icon(mut pm, icon, dms.ui.Rect.new(ic_cx - 7.5, ic_cy - 7.5, 15.0, 15.0), if active { pal.primary } else { badge_fg })
+    let title_col = if active { pal.on_primary_container } else { pal.on_surface }
+    let sub_col = if active { pal.on_primary_container.mul_alpha(0.8) } else { pal.on_surface_variant }
+    pm.draw_text_ft(title, dms.ui.Rect.new(rect.x + 48.0, rect.y + 8.0, rect.w - 56.0, 17.0), 12.5, true, title_col, .Left)
+    pm.draw_text_ft(subtitle, dms.ui.Rect.new(rect.x + 48.0, rect.y + 25.0, rect.w - 56.0, 14.0), 10.0, false, sub_col, .Left)
+    hits.push(hit_id.clone(), rect)
+}
+
+/// Render the Dux Material 3 Expressive Settings window (`860×588`) with grouped sidebar cards,
+/// pastel icon badges, live "Home screen" wallpaper preview, Solid/Frosted/Liquid Glass selector,
+/// Noctalia Clear bar customization, and all 16 bar modules!
+pub fn render_settings(
+    mut pm: dms.ui.Pixmap,
+    mut hits: dms.ui.HitMap,
+    sh: DmsShell,
+    rect: dms.ui.Rect,
+) needs { dms.ui.FontNative } {
+    let (pal, t) = animated_palette(sh, sh.popout_spring.value)
+    if t <= 0.01 { return }
+    let r = dms.ui.Rect.new(rect.x, rect.y + (1.0 - t) * 8.0, rect.w, rect.h)
+
+    // Dux window backdrop: soft neutral-lavender tinted container (Frosted & LiquidGlass use live Niri GPU blur!)
+    if !(sh.cfg.theme.panel_style is .Solid) {
+        draw_panel_auto(mut pm, sh, r, 24.0, pal, t)
+    } else {
+        let sa: f32 = (if pal.is_light { 0.16 } else { 0.42 }) * t
+        pm.draw_soft_shadow_native(r, 24.0, 22.0, 8.0, sa)
+        let win_bg = if pal.is_light { pal.surface_container_low.with_alpha(t) } else { pal.surface_container_lowest.with_alpha(t) }
+        pm.fill_rounded_rect_native(r, 24.0, win_bg)
+        pm.stroke_rounded_rect_native(r, 24.0, 1.0, pal.outline_variant.mul_alpha(0.55 * t))
+    }
+
+    let card_bg = if sh.cfg.theme.panel_style is .LiquidGlass {
+        pal.surface_container_lowest.with_alpha(if pal.is_light { 0.84 } else { 0.80 })
+    } else if sh.cfg.theme.panel_style is .Frosted {
+        pal.surface_container_lowest.with_alpha(if pal.is_light { 0.82 } else { 0.76 })
+    } else if pal.is_light {
+        pal.surface_container_lowest
+    } else {
+        pal.surface_container
+    }
+
+    // ── Left Dux Sidebar (224px) ──
+    let sx = r.x + 16.0
+    let sw = 224.0f32
+    let sy = r.y + 16.0
+
+    // Top pill search + user badge
+    let search_r = dms.ui.Rect.new(sx, sy, sw, 40.0)
+    pm.fill_rounded_rect_native(search_r, 20.0, card_bg)
+    pm.stroke_rounded_rect_native(search_r, 20.0, 1.2, pal.primary.with_alpha(0.45))
+    dms.ui.draw_icon(mut pm, .Search, dms.ui.Rect.new(search_r.x + 13.0, search_r.center_y() - 7.5, 15.0, 15.0), pal.on_surface_variant)
+    pm.draw_text_ft("DMS-Blood Settings", dms.ui.Rect.new(search_r.x + 36.0, search_r.y, search_r.w - 76.0, search_r.h), 12.0, false, pal.on_surface_variant, .Left)
+    pm.fill_circle_native(search_r.right() - 20.0, search_r.center_y(), 13.0, pal.primary_container)
+    pm.draw_text_ft("D", dms.ui.Rect.new(search_r.right() - 33.0, search_r.y, 26.0, search_r.h), 11.5, true, pal.on_primary_container, .Center)
+
+    // Pastel badge palette (Dux lavender / blue / mint / amber)
+    let lav_bg = if pal.is_light { dms.core.Color.rgb(233, 224, 249) } else { dms.core.Color.rgb(58, 46, 82) }
+    let lav_fg = if pal.is_light { dms.core.Color.rgb(92, 65, 165) } else { dms.core.Color.rgb(206, 188, 255) }
+    let blu_bg = if pal.is_light { dms.core.Color.rgb(220, 234, 252) } else { dms.core.Color.rgb(38, 58, 86) }
+    let blu_fg = if pal.is_light { dms.core.Color.rgb(42, 98, 184) } else { dms.core.Color.rgb(154, 198, 255) }
+    let grn_bg = if pal.is_light { dms.core.Color.rgb(214, 242, 224) } else { dms.core.Color.rgb(34, 68, 52) }
+    let grn_fg = if pal.is_light { dms.core.Color.rgb(32, 126, 78) } else { dms.core.Color.rgb(142, 224, 178) }
+    let amb_bg = if pal.is_light { dms.core.Color.rgb(252, 232, 214) } else { dms.core.Color.rgb(78, 54, 34) }
+    let amb_fg = if pal.is_light { dms.core.Color.rgb(184, 96, 36) } else { dms.core.Color.rgb(255, 188, 134) }
+
+    // Group 1: Appearance & Interface Style (2 rows = 96px)
+    let g1_y = search_r.bottom() + 14.0
+    let g1_r = dms.ui.Rect.new(sx, g1_y, sw, 96.0)
+    pm.fill_rounded_rect_native(g1_r, 16.0, card_bg)
+    draw_dux_sidebar_item(mut pm, mut hits, sh, pal, dms.ui.Rect.new(sx, g1_y, sw, 48.0), .Wallpaper, lav_bg, lav_fg, "Appearance", "Wallpaper, colors, scale", sh.settings_tab == .Appearance, "settings:tab:appearance", true)
+    draw_dux_sidebar_item(mut pm, mut hits, sh, pal, dms.ui.Rect.new(sx, g1_y + 48.0, sw, 48.0), .Window, lav_bg, lav_fg, "Interface style", "Glass, opacity, corners", sh.settings_tab == .InterfaceStyle, "settings:tab:interface", false)
+
+    // Group 2: Bar & Launcher (2 rows = 96px)
+    let g2_y = g1_r.bottom() + 12.0
+    let g2_r = dms.ui.Rect.new(sx, g2_y, sw, 96.0)
+    pm.fill_rounded_rect_native(g2_r, 16.0, card_bg)
+    draw_dux_sidebar_item(mut pm, mut hits, sh, pal, dms.ui.Rect.new(sx, g2_y, sw, 48.0), .Settings, blu_bg, blu_fg, "Bar", "Layout, position, modules", sh.settings_tab == .Bar, "settings:tab:bar", true)
+    draw_dux_sidebar_item(mut pm, mut hits, sh, pal, dms.ui.Rect.new(sx, g2_y + 48.0, sw, 48.0), .AppGrid, blu_bg, blu_fg, "Launcher", "Style, search, icons", sh.settings_tab == .Launcher, "settings:tab:launcher", false)
+
+    // Group 3: Motion & Alerts + Network (2 rows = 96px)
+    let g3_y = g2_r.bottom() + 12.0
+    let g3_r = dms.ui.Rect.new(sx, g3_y, sw, 96.0)
+    pm.fill_rounded_rect_native(g3_r, 16.0, card_bg)
+    draw_dux_sidebar_item(mut pm, mut hits, sh, pal, dms.ui.Rect.new(sx, g3_y, sw, 48.0), .Bell, grn_bg, grn_fg, "Motion & Alerts", "Animations, DND, OSD", sh.settings_tab == .Motion, "settings:tab:motion", true)
+    draw_dux_sidebar_item(mut pm, mut hits, sh, pal, dms.ui.Rect.new(sx, g3_y + 48.0, sw, 48.0), .Wifi, amb_bg, amb_fg, "Network", "Wi-Fi, DNS, traffic", sh.settings_tab == .Network, "settings:tab:network", false)
+
+    // Subtle version footer at sidebar bottom
+    pm.draw_text_mono("dms-blood v${SHELL_VERSION}", dms.ui.Rect.new(sx + 8.0, r.bottom() - 32.0, sw - 16.0, 18.0), 10.0, false, pal.on_surface_variant.mul_alpha(0.75), .Left)
+
+    // ── Right Content Pane ──
+    let cx = sx + sw + 22.0
+    let cw = std.f32.max(r.right() - cx - 22.0, 320.0)
+    let header_title = match sh.settings_tab {
+        .Appearance => "Appearance"
+        .InterfaceStyle => "Interface style"
+        .Bar => "Bar"
+        .Launcher => "Launcher"
+        .Motion => "Motion & Alerts"
+        .Network => "Network"
+    }
+    pm.draw_text_ft(header_title, dms.ui.Rect.new(cx, r.y + 18.0, cw - 52.0, 32.0), 18.5, true, pal.on_surface, .Left)
+    let close_r = dms.ui.Rect.new(r.right() - 52.0, r.y + 18.0, 32.0, 32.0)
+    if is_hovered(sh, "settings:close") {
+        pm.fill_circle_native(close_r.center_x(), close_r.center_y(), 15.0, pal.surface_container_high)
+    }
+    dms.ui.draw_icon(mut pm, .Close, close_r.inset(8.0), pal.on_surface_variant)
+    hits.push("settings:close", close_r)
+
+    let y = r.y + 60.0
+    match sh.settings_tab {
+        .Appearance => {
+            // 1. Hero "Home screen" Wallpaper Preview Card (matching Dux Screenshot 1!)
+            let hero_r = dms.ui.Rect.new(cx, y, cw, 178.0)
+            pm.fill_rounded_rect_native(hero_r, 18.0, card_bg)
+            pm.draw_text_ft("Home screen", dms.ui.Rect.new(hero_r.x, hero_r.y + 8.0, hero_r.w, 18.0), 12.0, true, pal.on_surface, .Center)
+
+            let prev_r = dms.ui.Rect.new(hero_r.x + 14.0, hero_r.y + 32.0, hero_r.w - 28.0, 134.0)
+            let drawn_wp = if sh.cfg.theme.wallpaper_path is .Some(wp) && !wp.is_empty() {
+                pm.draw_wallpaper_thumb(wp, prev_r, 14.0, t)
+            } else {
+                false
+            }
+            if !drawn_wp {
+                pm.fill_rounded_rect_native(prev_r, 14.0, pal.primary_container.lerp(pal.surface_container_high, 0.35))
+            }
+            // Floating bottom-right Wallpaper Gallery button inside preview
+            let wp_fab = dms.ui.Rect.new(prev_r.right() - 122.0, prev_r.bottom() - 36.0, 112.0, 28.0)
+            dms.ui.draw_pill_ft(mut pm, wp_fab, card_bg.with_alpha(0.92), pal.glass_border, "Wallpapers", pal.on_surface, 11.0, true)
+            hits.push("settings:open_wallpaper", wp_fab)
+            hits.push("settings:open_wallpaper", prev_r)
+            y += 190.0
+
+            // 2. "Style" section header + Dux Grouped Card
+            pm.draw_text_ft("Style", dms.ui.Rect.new(cx + 6.0, y, cw, 18.0), 12.0, true, pal.primary, .Left)
+            y += 22.0
+
+            let style_card = dms.ui.Rect.new(cx, y, cw, 232.0)
+            pm.fill_rounded_rect_native(style_card, 18.0, card_bg)
+
+            // Row 1: Light mode
+            draw_dux_grouped_row(
+                mut pm, mut hits, pal,
+                dms.ui.Rect.new(cx, y, cw, 52.0),
+                "Light mode",
+                if sh.cfg.theme.light_mode { "Standard light" } else { "Dark theme" },
+                sh.cfg.theme.light_mode,
+                "settings:toggle_light",
+                true,
+            )
+
+            // Row 2: Colors (2 neat rows of pills + Dynamic)
+            let col_y = y + 52.0
+            pm.draw_text_ft("Colors", dms.ui.Rect.new(cx + 18.0, col_y + 8.0, 140.0, 18.0), 13.0, true, pal.on_surface, .Left)
+            let col_desc = if sh.cfg.theme.mode is .Dynamic { "Dynamic (Wallpaper)" } else { sh.cfg.theme.stock_name.clone() }
+            pm.draw_text_ft(col_desc, dms.ui.Rect.new(cx + cw - 190.0, col_y + 8.0, 172.0, 18.0), 11.0, false, pal.on_surface_variant, .Right)
+            let names = dms.core.stock_theme_names()
+            let sg = 6.0f32
+            let sw_p = (cw - 36.0 - sg * 4.0) / 5.0
+            for i in 0..names.len() {
+                let col = i % 5
+                let row = i / 5
+                let nm = names[i]
+                let sr = dms.ui.Rect.new(cx + 18.0 + col.to_f32() * (sw_p + sg), col_y + 32.0 + row.to_f32() * 30.0, sw_p, 24.0)
+                let active = (sh.cfg.theme.mode is .Stock) && sh.cfg.theme.stock_name == nm
+                dms.ui.draw_pill_ft(mut pm, sr, if active { pal.primary } else { pal.surface_container_high }, pal.outline_variant.mul_alpha(0.35), nm, if active { pal.on_primary } else { pal.on_surface }, 10.5, active)
+                hits.push("settings:theme:${nm}", sr)
+            }
+            let dyn_r = dms.ui.Rect.new(cx + 18.0 + 3.0 * (sw_p + sg), col_y + 62.0, sw_p * 2.0 + sg, 24.0)
+            let dyn_act = sh.cfg.theme.mode is .Dynamic
+            dms.ui.draw_pill_ft(mut pm, dyn_r, if dyn_act { pal.primary } else { pal.surface_container_high }, pal.outline_variant.mul_alpha(0.35), "Dynamic (Wallpaper)", if dyn_act { pal.on_primary } else { pal.on_surface }, 10.5, dyn_act)
+            hits.push("settings:theme:dynamic", dyn_r)
+            pm.fill_rect_native(dms.ui.Rect.new(cx + 16.0, col_y + 97.0, cw - 32.0, 1.0), pal.outline_variant.mul_alpha(0.35))
+
+            // Row 3: Display Scale
+            let sc_y = col_y + 98.0
+            pm.draw_text_ft("Display scale", dms.ui.Rect.new(cx + 18.0, sc_y + 10.0, 200.0, 18.0), 13.0, true, pal.on_surface, .Left)
+            let sc_opts: [(str, str, bool); 4] = [
+                ("Auto", "settings:scale:auto", sh.cfg.theme.scale_override is .None),
+                ("1.0x", "settings:scale:1.0", sh.cfg.theme.scale_override == .Some(1.0)),
+                ("1.25x", "settings:scale:1.25", sh.cfg.theme.scale_override == .Some(1.25)),
+                ("1.5x", "settings:scale:1.5", sh.cfg.theme.scale_override == .Some(1.5)),
+            ]
+            let scw = (cw - 36.0 - 18.0) / 4.0
+            for i in 0..4u64 {
+                let (sl, sid, act) = sc_opts[i]
+                let sr = dms.ui.Rect.new(cx + 18.0 + i.to_f32() * (scw + 6.0), sc_y + 38.0, scw, 28.0)
+                dms.ui.draw_pill_ft(mut pm, sr, if act { pal.primary } else { pal.surface_container_high }, pal.outline_variant.mul_alpha(0.35), sl, if act { pal.on_primary } else { pal.on_surface }, 11.0, act)
+                hits.push(sid.clone(), sr)
+            }
+        }
+        .InterfaceStyle => {
+            pm.draw_text_ft("Surface material", dms.ui.Rect.new(cx + 6.0, y, cw, 18.0), 12.0, true, pal.primary, .Left)
+            y += 22.0
+
+            let mat_card = dms.ui.Rect.new(cx, y, cw, 108.0)
+            pm.fill_rounded_rect_native(mat_card, 18.0, card_bg)
+            let mat_opts: [(dms.core.PanelStyle, str, str, str); 3] = [
+                (.Solid, "Solid", "Crisp opaque M3", "settings:panel_style:solid"),
+                (.Frosted, "Frosted", "Translucent tint", "settings:panel_style:frosted"),
+                (.LiquidGlass, "Liquid Glass", "Refractive + clear", "settings:panel_style:liquid-glass"),
+            ]
+            let mg = 10.0f32
+            let mw = (cw - 32.0 - mg * 2.0) / 3.0
+            for i in 0..3u64 {
+                let (ms, ml, msub, mid) = mat_opts[i]
+                let mr = dms.ui.Rect.new(cx + 16.0 + i.to_f32() * (mw + mg), y + 16.0, mw, 76.0)
+                let act = sh.cfg.theme.panel_style == ms
+                pm.fill_rounded_rect_native(mr, 14.0, if act { pal.primary_container } else { pal.surface_container_high })
+                if act {
+                    pm.stroke_rounded_rect_native(mr, 14.0, 1.5, pal.primary)
+                }
+                pm.draw_text_ft(ml, dms.ui.Rect.new(mr.x + 12.0, mr.y + 18.0, mr.w - 24.0, 20.0), 13.0, true, if act { pal.on_primary_container } else { pal.on_surface }, .Center)
+                pm.draw_text_ft(msub, dms.ui.Rect.new(mr.x + 10.0, mr.y + 42.0, mr.w - 20.0, 16.0), 10.5, false, if act { pal.on_primary_container.mul_alpha(0.8) } else { pal.on_surface_variant }, .Center)
+                hits.push(mid.clone(), mr)
+            }
+            y += 124.0
+
+            pm.draw_text_ft("Geometry & transparency", dms.ui.Rect.new(cx + 6.0, y, cw, 18.0), 12.0, true, pal.primary, .Left)
+            y += 22.0
+            let geo_card = dms.ui.Rect.new(cx, y, cw, 148.0)
+            pm.fill_rounded_rect_native(geo_card, 18.0, card_bg)
+
+            // Panel Opacity slider
+            pm.draw_text_ft("Panel opacity", dms.ui.Rect.new(cx + 18.0, y + 14.0, 220.0, 18.0), 13.0, true, pal.on_surface, .Left)
+            pm.draw_text_mono("${std.f32.round(sh.cfg.theme.glass_opacity * 100.0).to_u32()}%", dms.ui.Rect.new(cx + cw - 74.0, y + 14.0, 56.0, 18.0), 12.0, true, pal.primary, .Right)
+            let go_tr = dms.ui.Rect.new(cx + 18.0, y + 40.0, cw - 36.0, 20.0)
+            dms.ui.draw_slider(mut pm, go_tr, std.f32.clamp((sh.cfg.theme.glass_opacity - 0.45) / 0.55, 0.0, 1.0), pal)
+            hits.push("settings:glass_opacity_slider", go_tr)
+            pm.fill_rect_native(dms.ui.Rect.new(cx + 16.0, y + 73.0, cw - 32.0, 1.0), pal.outline_variant.mul_alpha(0.35))
+
+            // Corner Radius slider
+            pm.draw_text_ft("Corner radius", dms.ui.Rect.new(cx + 18.0, y + 86.0, 220.0, 18.0), 13.0, true, pal.on_surface, .Left)
+            pm.draw_text_mono("${std.f32.round(sh.cfg.theme.corner_radius).to_u32()}px", dms.ui.Rect.new(cx + cw - 74.0, y + 86.0, 56.0, 18.0), 12.0, true, pal.primary, .Right)
+            let rad_tr = dms.ui.Rect.new(cx + 18.0, y + 112.0, cw - 36.0, 20.0)
+            dms.ui.draw_slider(mut pm, rad_tr, std.f32.clamp(sh.cfg.theme.corner_radius / 28.0, 0.0, 1.0), pal)
+            hits.push("settings:radius_slider", rad_tr)
+        }
+        .Bar => {
+            // 3-way sub-tab switcher: Layout & Look | Workspaces | Modules (18)
+            let st_bg = dms.ui.Rect.new(cx, y, cw, 32.0)
+            pm.fill_rounded_rect_native(st_bg, 16.0, card_bg)
+            let stw = (cw - 8.0) / 3.0
+            let st0 = dms.ui.Rect.new(st_bg.x + 4.0, st_bg.y + 3.0, stw, 26.0)
+            let st2 = dms.ui.Rect.new(st0.right(), st_bg.y + 3.0, stw, 26.0)
+            let st1 = dms.ui.Rect.new(st2.right(), st_bg.y + 3.0, stw, 26.0)
+            dms.ui.draw_pill_ft(mut pm, st0, if sh.settings_bar_subtab == 0 { pal.primary } else { dms.core.COLOR_TRANSPARENT }, dms.core.COLOR_TRANSPARENT, "Layout & Look", if sh.settings_bar_subtab == 0 { pal.on_primary } else { pal.on_surface_variant }, 11.5, sh.settings_bar_subtab == 0)
+            dms.ui.draw_pill_ft(mut pm, st2, if sh.settings_bar_subtab == 2 { pal.primary } else { dms.core.COLOR_TRANSPARENT }, dms.core.COLOR_TRANSPARENT, "Workspaces", if sh.settings_bar_subtab == 2 { pal.on_primary } else { pal.on_surface_variant }, 11.5, sh.settings_bar_subtab == 2)
+            dms.ui.draw_pill_ft(mut pm, st1, if sh.settings_bar_subtab == 1 { pal.primary } else { dms.core.COLOR_TRANSPARENT }, dms.core.COLOR_TRANSPARENT, "Modules (18)", if sh.settings_bar_subtab == 1 { pal.on_primary } else { pal.on_surface_variant }, 11.5, sh.settings_bar_subtab == 1)
+            hits.push("settings:bar_subtab:0", st0)
+            hits.push("settings:bar_subtab:2", st2)
+            hits.push("settings:bar_subtab:1", st1)
+            y += 40.0
+
+            if sh.settings_bar_subtab == 2 {
+                // Noctalia-style Workspaces customization sub-tab!
+                let ws_card = dms.ui.Rect.new(cx, y, cw, 62.0)
+                pm.fill_rounded_rect_native(ws_card, 16.0, card_bg)
+                pm.draw_text_ft("Indicator style", dms.ui.Rect.new(cx + 16.0, y + 8.0, 200.0, 15.0), 12.0, true, pal.on_surface, .Left)
+                let wstyles: [(dms.core.WorkspaceIndicatorStyle, str, str); 4] = [
+                    (.Pills, "Pills", "settings:bar_ws:pills"),
+                    (.Dots, "Dots", "settings:bar_ws:dots"),
+                    (.Lines, "Lines", "settings:bar_ws:lines"),
+                    (.Cards, "Cards", "settings:bar_ws:cards"),
+                ]
+                let wsw = (cw - 32.0 - 18.0) / 4.0
+                for i in 0..4u64 {
+                    let (ws, wl, wid) = wstyles[i]
+                    let wr = dms.ui.Rect.new(cx + 16.0 + i.to_f32() * (wsw + 6.0), y + 28.0, wsw, 26.0)
+                    let act = sh.cfg.bar.workspace_style == ws
+                    dms.ui.draw_pill_ft(mut pm, wr, if act { pal.primary } else { pal.surface_container_high }, pal.outline_variant.mul_alpha(0.35), wl, if act { pal.on_primary } else { pal.on_surface }, 11.0, act)
+                    hits.push(wid.clone(), wr)
+                }
+                y += 72.0
+
+                let lm_card = dms.ui.Rect.new(cx, y, cw, 62.0)
+                pm.fill_rounded_rect_native(lm_card, 16.0, card_bg)
+                pm.draw_text_ft("Label display", dms.ui.Rect.new(cx + 16.0, y + 8.0, 200.0, 15.0), 12.0, true, pal.on_surface, .Left)
+                let lmodes: [(dms.core.WorkspaceLabelMode, str, str); 3] = [
+                    (.Numbers, "Numbers (1, 2, 3)", "settings:ws_label:numbers"),
+                    (.Name, "Workspace Name", "settings:ws_label:name"),
+                    (.None, "No Labels", "settings:ws_label:none"),
+                ]
+                let lmw = (cw - 32.0 - 12.0) / 3.0
+                for i in 0..3u64 {
+                    let (lm, ll, lid) = lmodes[i]
+                    let lr = dms.ui.Rect.new(cx + 16.0 + i.to_f32() * (lmw + 6.0), y + 28.0, lmw, 26.0)
+                    let act = sh.cfg.bar.workspace_label_mode == lm
+                    dms.ui.draw_pill_ft(mut pm, lr, if act { pal.primary } else { pal.surface_container_high }, pal.outline_variant.mul_alpha(0.35), ll, if act { pal.on_primary } else { pal.on_surface }, 11.0, act)
+                    hits.push(lid.clone(), lr)
+                }
+                y += 72.0
+
+                let sg = 10.0f32
+                let shw = (cw - sg) * 0.5
+                let s_specs: [(str, str, f32, str); 2] = [
+                    ("Active pill width", "${sh.cfg.bar.workspace_active_width}px", std.f32.clamp((sh.cfg.bar.workspace_active_width.to_f32() - 24.0) / 40.0, 0.0, 1.0), "settings:ws_width_slider"),
+                    ("Item spacing", "${sh.cfg.bar.workspace_spacing}px", std.f32.clamp((sh.cfg.bar.workspace_spacing.to_f32() - 2.0) / 10.0, 0.0, 1.0), "settings:ws_spacing_slider"),
+                ]
+                for i in 0..2u64 {
+                    let (sl, sv, sfrac, sid) = s_specs[i]
+                    let sc = dms.ui.Rect.new(cx + i.to_f32() * (shw + sg), y, shw, 64.0)
+                    pm.fill_rounded_rect_native(sc, 16.0, card_bg)
+                    pm.draw_text_ft(sl, dms.ui.Rect.new(sc.x + 14.0, sc.y + 10.0, 140.0, 16.0), 12.0, true, pal.on_surface, .Left)
+                    pm.draw_text_mono(sv, dms.ui.Rect.new(sc.right() - 56.0, sc.y + 10.0, 42.0, 16.0), 11.0, true, pal.primary, .Right)
+                    let str_r = dms.ui.Rect.new(sc.x + 14.0, sc.y + 34.0, sc.w - 28.0, 18.0)
+                    dms.ui.draw_slider(mut pm, str_r, sfrac, pal)
+                    hits.push(sid.clone(), str_r)
+                }
+                y += 74.0
+
+                let wt_card = dms.ui.Rect.new(cx, y, cw, 168.0)
+                pm.fill_rounded_rect_native(wt_card, 18.0, card_bg)
+                let tw = cw * 0.5
+                draw_dux_grouped_row(mut pm, mut hits, pal, dms.ui.Rect.new(cx, y, tw, 56.0), "Show workspaces", "Display strip on bar", sh.cfg.bar.show_workspaces, "settings:toggle_ws_show", true)
+                draw_dux_grouped_row(mut pm, mut hits, pal, dms.ui.Rect.new(cx + tw, y, tw, 56.0), "Hide unoccupied", "Only active & used", sh.cfg.bar.workspace_hide_empty, "settings:toggle_ws_hide_empty", true)
+                draw_dux_grouped_row(mut pm, mut hits, pal, dms.ui.Rect.new(cx, y + 56.0, tw, 56.0), "Show app icons", "Window icons in pills", sh.cfg.bar.workspace_show_icons, "settings:toggle_ws_icons", true)
+                draw_dux_grouped_row(mut pm, mut hits, pal, dms.ui.Rect.new(cx + tw, y + 56.0, tw, 56.0), "Window count", "Show open count badge", sh.cfg.bar.workspace_show_count, "settings:toggle_ws_count", true)
+                draw_dux_grouped_row(mut pm, mut hits, pal, dms.ui.Rect.new(cx, y + 112.0, tw, 56.0), "Scroll to switch", "Mouse wheel changes ws", sh.cfg.bar.workspace_scroll, "settings:toggle_ws_scroll", false)
+                draw_dux_grouped_row(mut pm, mut hits, pal, dms.ui.Rect.new(cx + tw, y + 112.0, tw, 56.0), "Wrap scroll", "Loop first ↔ last", sh.cfg.niri.scroll_workspaces_wrap, "settings:toggle_ws_wrap", false)
+            } else if sh.settings_bar_subtab == 0 {
+                let presets: [(str, str); 5] = [
+                    ("noctalia-clear", "Noctalia Clear"),
+                    ("noctalia", "Pill Islands"),
+                    ("noctalia-dock", "Docked"),
+                    ("omarchy", "Omarchy"),
+                    ("dms", "DMS Float"),
+                ]
+                let pg = 6.0f32
+                let pw = (cw - pg * 4.0) / 5.0
+                for i in 0..5u64 {
+                    let (pid, plabel) = presets[i]
+                    let pr = dms.ui.Rect.new(cx + i.to_f32() * (pw + pg), y, pw, 32.0)
+                    let active = sh.cfg.bar.preset.as_str() == pid
+                    dms.ui.draw_pill_ft(mut pm, pr, if active { pal.primary_container } else { card_bg }, if active { pal.primary } else { pal.outline_variant.mul_alpha(0.35) }, plabel, if active { pal.on_primary_container } else { pal.on_surface }, 10.5, active)
+                    hits.push("settings:bar_preset:${pid}", pr)
+                }
+                y += 40.0
+
+                // Container style + Workspace indicator style side-by-side cards
+                let st_card = dms.ui.Rect.new(cx, y, cw, 58.0)
+                pm.fill_rounded_rect_native(st_card, 14.0, card_bg)
+                pm.draw_text_ft("Container style", dms.ui.Rect.new(cx + 14.0, y + 6.0, 200.0, 15.0), 11.5, true, pal.on_surface, .Left)
+                let bstyles: [(dms.core.BarStyle, str, str); 5] = [
+                    (.Transparent, "Transparent", "settings:bar_style:transparent"),
+                    (.Pill, "Pill", "settings:bar_style:pill"),
+                    (.Docked, "Docked", "settings:bar_style:docked"),
+                    (.Floating, "Floating", "settings:bar_style:floating"),
+                    (.Flat, "Flat", "settings:bar_style:flat"),
+                ]
+                let bsw = (cw - 28.0 - 20.0) / 5.0
+                for i in 0..5u64 {
+                    let (bs, bl, bid) = bstyles[i]
+                    let br = dms.ui.Rect.new(cx + 14.0 + i.to_f32() * (bsw + 5.0), y + 26.0, bsw, 24.0)
+                    let act = sh.cfg.bar.style == bs
+                    dms.ui.draw_pill_ft(mut pm, br, if act { pal.primary } else { pal.surface_container_high }, pal.outline_variant.mul_alpha(0.35), bl, if act { pal.on_primary } else { pal.on_surface }, 10.5, act)
+                    hits.push(bid.clone(), br)
+                }
+                y += 66.0
+
+                let ws_card = dms.ui.Rect.new(cx, y, cw, 58.0)
+                pm.fill_rounded_rect_native(ws_card, 14.0, card_bg)
+                pm.draw_text_ft("Workspace indicator", dms.ui.Rect.new(cx + 14.0, y + 6.0, 200.0, 15.0), 11.5, true, pal.on_surface, .Left)
+                let wstyles: [(dms.core.WorkspaceIndicatorStyle, str, str); 4] = [
+                    (.Pills, "Pills", "settings:bar_ws:pills"),
+                    (.Dots, "Dots", "settings:bar_ws:dots"),
+                    (.Lines, "Lines", "settings:bar_ws:lines"),
+                    (.Cards, "Cards", "settings:bar_ws:cards"),
+                ]
+                let wsw = (cw - 28.0 - 18.0) / 4.0
+                for i in 0..4u64 {
+                    let (ws, wl, wid) = wstyles[i]
+                    let wr = dms.ui.Rect.new(cx + 14.0 + i.to_f32() * (wsw + 6.0), y + 26.0, wsw, 24.0)
+                    let act = sh.cfg.bar.workspace_style == ws
+                    dms.ui.draw_pill_ft(mut pm, wr, if act { pal.primary } else { pal.surface_container_high }, pal.outline_variant.mul_alpha(0.35), wl, if act { pal.on_primary } else { pal.on_surface }, 10.5, act)
+                    hits.push(wid.clone(), wr)
+                }
+                y += 66.0
+
+                let gg = 10.0f32
+                let gw = (cw - gg * 2.0) / 3.0
+                let g_specs: [(str, str, f32, str); 3] = [
+                    ("Height", "${sh.cfg.bar.height}px", std.f32.clamp((sh.cfg.bar.height.to_f32() - 26.0) / 22.0, 0.0, 1.0), "settings:bar_height_slider"),
+                    ("Margin", "${sh.cfg.bar.margin}px", std.f32.clamp(sh.cfg.bar.margin.to_f32() / 16.0, 0.0, 1.0), "settings:bar_margin_slider"),
+                    ("Opacity", "${std.f32.round(sh.cfg.bar.opacity * 100.0).to_u32()}%", std.f32.clamp(sh.cfg.bar.opacity, 0.0, 1.0), "settings:bar_opacity_slider"),
+                ]
+                for i in 0..3u64 {
+                    let (gl, gv, gfrac, gid) = g_specs[i]
+                    let gc = dms.ui.Rect.new(cx + i.to_f32() * (gw + gg), y, gw, 58.0)
+                    pm.fill_rounded_rect_native(gc, 14.0, card_bg)
+                    pm.draw_text_ft(gl, dms.ui.Rect.new(gc.x + 14.0, gc.y + 8.0, 80.0, 15.0), 11.5, true, pal.on_surface, .Left)
+                    pm.draw_text_mono(gv, dms.ui.Rect.new(gc.right() - 58.0, gc.y + 8.0, 46.0, 15.0), 10.5, true, pal.primary, .Right)
+                    let gtr = dms.ui.Rect.new(gc.x + 14.0, gc.y + 30.0, gc.w - 28.0, 18.0)
+                    dms.ui.draw_slider(mut pm, gtr, gfrac, pal)
+                    hits.push(gid.clone(), gtr)
+                }
+                y += 66.0
+
+                let tog_card = dms.ui.Rect.new(cx, y, cw, 156.0)
+                pm.fill_rounded_rect_native(tog_card, 16.0, card_bg)
+                let tw = cw * 0.5
+                draw_dux_grouped_row(mut pm, mut hits, pal, dms.ui.Rect.new(cx, y, tw, 52.0), "Bare icons", "Clean icon-only bar", sh.cfg.bar.bare_items, "settings:toggle_bare_items", true)
+                draw_dux_grouped_row(mut pm, mut hits, pal, dms.ui.Rect.new(cx + tw, y, tw, 52.0), "Mono clock", "Fixed-width digits", sh.cfg.bar.clock_mono, "settings:toggle_clock_mono", true)
+                draw_dux_grouped_row(mut pm, mut hits, pal, dms.ui.Rect.new(cx, y + 52.0, tw, 52.0), "12-hour clock", if sh.cfg.bar.use_12h_clock { "AM / PM" } else { "24-hour" }, sh.cfg.bar.use_12h_clock, "settings:toggle_clock_12h", true)
+                draw_dux_grouped_row(mut pm, mut hits, pal, dms.ui.Rect.new(cx + tw, y + 52.0, tw, 52.0), "Show date", "Display weekday & day", sh.cfg.bar.show_date, "settings:toggle_clock_date", true)
+                draw_dux_grouped_row(mut pm, mut hits, pal, dms.ui.Rect.new(cx, y + 104.0, tw, 52.0), "Bottom bar", if sh.cfg.bar.position is .Top { "Top edge" } else { "Bottom edge" }, sh.cfg.bar.position is .Bottom, "settings:toggle_bar_pos", false)
+                draw_dux_grouped_row(mut pm, mut hits, pal, dms.ui.Rect.new(cx + tw, y + 104.0, tw, 52.0), "Enable bar", "Show status bar", sh.cfg.bar.enabled, "settings:toggle_bar_enabled", false)
+            } else {
+                let mods: [(str, str, bool); 18] = [
+                    ("Launcher", "settings:bar_mod:launcher", sh.cfg.bar.show_launcher),
+                    ("Wallpaper", "settings:bar_mod:wallpaper", sh.cfg.bar.show_wallpaper),
+                    ("System Tray", "settings:bar_mod:tray", sh.cfg.bar.show_tray),
+                    ("Theme Toggle", "settings:bar_mod:theme", sh.cfg.bar.show_theme_toggle),
+                    ("Notifications", "settings:bar_mod:notifications", sh.cfg.bar.show_notifications),
+                    ("Key Layout", "settings:bar_mod:layout", sh.cfg.bar.show_keyboard_layout),
+                    ("Clipboard", "settings:bar_mod:clipboard", sh.cfg.bar.show_clipboard),
+                    ("Wi-Fi", "settings:bar_mod:network", sh.cfg.bar.show_network),
+                    ("Bluetooth", "settings:bar_mod:bluetooth", sh.cfg.bar.show_bluetooth),
+                    ("Volume", "settings:bar_mod:volume", sh.cfg.bar.show_volume),
+                    ("Brightness", "settings:bar_mod:brightness", sh.cfg.bar.show_brightness),
+                    ("Battery", "settings:bar_mod:battery", sh.cfg.bar.show_battery),
+                    ("Control Center", "settings:bar_mod:control_center", sh.cfg.bar.show_control_center),
+                    ("Power", "settings:bar_mod:power", sh.cfg.bar.show_power),
+                    ("Window Title", "settings:bar_mod:window", sh.cfg.bar.show_focused_window),
+                    ("Media Chip", "settings:bar_mod:media", sh.cfg.bar.show_media),
+                    ("Text Labels", "settings:bar_mod:labels", sh.cfg.bar.show_labels),
+                    ("Bar Enabled", "settings:toggle_bar_enabled", sh.cfg.bar.enabled),
+                ]
+                let mg = 10.0f32
+                let mw = (cw - mg) * 0.5
+                for i in 0..18u64 {
+                    let (mlbl, mid, on) = mods[i]
+                    let col = i % 2
+                    let row = i / 2
+                    let mr = dms.ui.Rect.new(cx + col.to_f32() * (mw + mg), y + row.to_f32() * 44.0, mw, 38.0)
+                    pm.fill_rounded_rect_native(mr, 11.0, card_bg)
+                    pm.draw_text_ft(mlbl, dms.ui.Rect.new(mr.x + 14.0, mr.y, mr.w - 68.0, mr.h), 11.5, true, pal.on_surface, .Left)
+                    dms.ui.draw_toggle_switch(mut pm, dms.ui.Rect.new(mr.right() - 48.0, mr.center_y() - 9.5, 36.0, 19.0), if on { 1.0 } else { 0.0 }, pal)
+                    hits.push(mid.clone(), mr)
+                }
+            }
+        }
+        .Launcher => {
+            pm.draw_text_ft("Dimensions & placement", dms.ui.Rect.new(cx + 6.0, y, cw, 18.0), 12.0, true, pal.primary, .Left)
+            y += 22.0
+            let lg = 10.0f32
+            let lhw = (cw - lg) * 0.5
+            let cur_lw = if sh.cfg.launcher.width_px < 440u32 { 440u32 } else if sh.cfg.launcher.width_px > 840u32 { 840u32 } else { sh.cfg.launcher.width_px }
+            let cur_off = if sh.cfg.launcher.top_offset < 40i32 { 40i32 } else if sh.cfg.launcher.top_offset > 260i32 { 260i32 } else { sh.cfg.launcher.top_offset }
+            let l_sliders: [(str, str, f32, str); 2] = [
+                ("Launcher width", "${cur_lw}px", std.f32.clamp((cur_lw.to_f32() - 440.0) / 400.0, 0.0, 1.0), "settings:launcher_width_slider"),
+                ("Top offset", "${cur_off}px", std.f32.clamp((cur_off.to_f32() - 40.0) / 220.0, 0.0, 1.0), "settings:launcher_offset_slider"),
+            ]
+            for i in 0..2u64 {
+                let (ll, lv, lfrac, lid) = l_sliders[i]
+                let lc = dms.ui.Rect.new(cx + i.to_f32() * (lhw + lg), y, lhw, 64.0)
+                pm.fill_rounded_rect_native(lc, 16.0, card_bg)
+                pm.draw_text_ft(ll, dms.ui.Rect.new(lc.x + 14.0, lc.y + 10.0, 140.0, 16.0), 12.0, true, pal.on_surface, .Left)
+                pm.draw_text_mono(lv, dms.ui.Rect.new(lc.right() - 62.0, lc.y + 10.0, 48.0, 16.0), 11.0, true, pal.primary, .Right)
+                let ltr = dms.ui.Rect.new(lc.x + 14.0, lc.y + 34.0, lc.w - 28.0, 18.0)
+                dms.ui.draw_slider(mut pm, ltr, lfrac, pal)
+                hits.push(lid.clone(), ltr)
+            }
+            y += 76.0
+
+            pm.draw_text_ft("Behavior & modules", dms.ui.Rect.new(cx + 6.0, y, cw, 18.0), 12.0, true, pal.primary, .Left)
+            y += 22.0
+            let l_card = dms.ui.Rect.new(cx, y, cw, 224.0)
+            pm.fill_rounded_rect_native(l_card, 18.0, card_bg)
+            let tw = cw * 0.5
+            draw_dux_grouped_row(mut pm, mut hits, pal, dms.ui.Rect.new(cx, y, tw, 56.0), "Tinycast glass", if sh.cfg.launcher.style is .Tinycast { "Spotlight aesthetic" } else { "DMS M3 style" }, sh.cfg.launcher.style is .Tinycast, "settings:toggle_launcher_style", true)
+            draw_dux_grouped_row(mut pm, mut hits, pal, dms.ui.Rect.new(cx + tw, y, tw, 56.0), "Compact mode", "Shorter panel height", sh.cfg.launcher.compact_mode, "settings:toggle_launcher_compact", true)
+            draw_dux_grouped_row(mut pm, mut hits, pal, dms.ui.Rect.new(cx, y + 56.0, tw, 56.0), "Mode tabs", "Apps / Clipboard / Emoji", sh.cfg.launcher.show_mode_tabs, "settings:toggle_launcher_tabs", true)
+            draw_dux_grouped_row(mut pm, mut hits, pal, dms.ui.Rect.new(cx + tw, y + 56.0, tw, 56.0), "App icons", "Desktop icons in list", sh.cfg.launcher.show_icons, "settings:toggle_launcher_icons", true)
+            draw_dux_grouped_row(mut pm, mut hits, pal, dms.ui.Rect.new(cx, y + 112.0, tw, 56.0), "Inline calculator", "Math in search bar", sh.cfg.launcher.show_calculator, "settings:toggle_launcher_calc", true)
+            draw_dux_grouped_row(mut pm, mut hits, pal, dms.ui.Rect.new(cx + tw, y + 112.0, tw, 56.0), "System commands", "Power & settings actions", sh.cfg.launcher.show_commands, "settings:toggle_launcher_commands", true)
+            draw_dux_grouped_row(mut pm, mut hits, pal, dms.ui.Rect.new(cx, y + 168.0, tw, 56.0), "Kind badges", "App / Cmd tags", sh.cfg.launcher.show_kind_labels, "settings:toggle_launcher_kind", false)
+            draw_dux_grouped_row(mut pm, mut hits, pal, dms.ui.Rect.new(cx + tw, y + 168.0, tw, 56.0), "Clipboard mode", "Search clipboard items", sh.cfg.launcher.show_clipboard, "settings:toggle_launcher_clipboard", false)
+        }
+        .Motion => {
+            pm.draw_text_ft("Animations & feedback", dms.ui.Rect.new(cx + 6.0, y, cw, 18.0), 12.0, true, pal.primary, .Left)
+            y += 22.0
+            let m_card = dms.ui.Rect.new(cx, y, cw, 168.0)
+            pm.fill_rounded_rect_native(m_card, 18.0, card_bg)
+            draw_dux_grouped_row(mut pm, mut hits, pal, dms.ui.Rect.new(cx, y, cw, 56.0), "Spring animations", "Smooth physics-driven panel transitions", sh.cfg.animations.enabled, "settings:toggle_anim", true)
+            draw_dux_grouped_row(mut pm, mut hits, pal, dms.ui.Rect.new(cx, y + 56.0, cw, 56.0), "Do Not Disturb", if sh.cfg.notifications.dnd { "Notification popups silenced" } else { "Showing desktop alerts" }, sh.cfg.notifications.dnd, "settings:toggle_dnd", true)
+            draw_dux_grouped_row(mut pm, mut hits, pal, dms.ui.Rect.new(cx, y + 112.0, cw, 56.0), "On-screen displays", "Volume and brightness pill overlays", sh.cfg.osd.enabled, "settings:toggle_osd", false)
+        }
+        .Network => {
+            pm.draw_text_ft("Active connection", dms.ui.Rect.new(cx + 6.0, y, cw, 18.0), 12.0, true, pal.primary, .Left)
+            y += 22.0
+            let n_card = dms.ui.Rect.new(cx, y, cw, 168.0)
+            pm.fill_rounded_rect_native(n_card, 18.0, card_bg)
+            let ssid_s = if sh.net.connected && !sh.net.ssid.is_empty() { sh.net.ssid.clone() } else if sh.net.connected { sh.net.iface.clone() } else { "Not connected" }
+            draw_dux_grouped_row(mut pm, mut hits, pal, dms.ui.Rect.new(cx, y, cw, 56.0), "Wi-Fi", ssid_s, sh.wifi_enabled, "cc:wifi", true)
+            pm.draw_text_ft("Interface", dms.ui.Rect.new(cx + 18.0, y + 66.0, 140.0, 18.0), 13.0, true, pal.on_surface, .Left)
+            pm.draw_text_mono(if sh.net.iface.is_empty() { "—" } else { sh.net.iface.clone() }, dms.ui.Rect.new(cx + 18.0, y + 86.0, 220.0, 16.0), 11.0, false, pal.on_surface_variant, .Left)
+            pm.fill_rect_native(dms.ui.Rect.new(cx + 16.0, y + 111.0, cw - 32.0, 1.0), pal.outline_variant.mul_alpha(0.35))
+            let open_net = dms.ui.Rect.new(cx + 18.0, y + 124.0, 220.0, 32.0)
+            dms.ui.draw_pill_ft(mut pm, open_net, pal.primary, dms.core.COLOR_TRANSPARENT, "Open Network & DNS Panel ›", pal.on_primary, 11.5, true)
+            hits.push("settings:open_network_panel", open_net)
+        }
+    }
+}
+
+/// Render the session Lock Screen overlay (honoring `lock.clock_format`, `lock.date_format`, `lock.show_media`,
+/// password dots, clickable unlock button, shake, and smooth Noctalia-style lock/unlock spring transitions!).
+pub fn render_lock_screen_cached(
+    mut pm: dms.ui.Pixmap,
+    mut bg: BackdropCache,
+    mut hits: dms.ui.HitMap,
+    sh: DmsShell,
+    now: dms.core.LocalDateTime,
+) needs { dms.ui.FontNative } {
+    let base_pal = sh.palette
+    bg.render_into(mut pm, base_pal, sh.cfg.theme)
+    let w = pm.width.to_f32()
+    let h = pm.height.to_f32()
+
+    let raw_t = if sh.locked && !sh.lock_unlocking && !sh.lock_spring.is_active() && sh.lock_spring.value <= 0.01 {
+        1.0f32
+    } else if !sh.lock_unlocking {
+        std.f32.clamp(sh.lock_spring.value, 0.12, 1.0)
+    } else {
+        std.f32.clamp(sh.lock_spring.value, 0.0, 1.0)
+    }
+    let lt = raw_t
+    if lt <= 0.01 { return }
+
+    // Subtle animated dim veil over wallpaper that smoothly clears to reveal the desktop on unlock!
+    let veil_a = (if base_pal.is_light { 0.14 } else { 0.30 }) * lt
+    pm.fill_rect_native(dms.ui.Rect.new(0.0, 0.0, w, h), dms.core.Color.rgba(0, 0, 0, std.f32.round(veil_a * 255.0).to_u8()))
+
+    let pal = base_pal.clone()
+    base_pal.mul_alpha_into(lt, mut pal)
+    // Glide up on unlock, glide into place on lock!
+    let y_shift = if sh.lock_unlocking { -(1.0 - lt) * 28.0 } else { (1.0 - lt) * 20.0 }
+
+    let clock_str = now.format_strftime(sh.cfg.lock.clock_format)
+    let date_str = now.format_strftime(sh.cfg.lock.date_format)
+
+    pm.draw_text_ft(clock_str, dms.ui.Rect.new(0.0, h * 0.17 + y_shift, w, 96.0), 82.0, true, pal.on_surface, .Center)
+    pm.draw_text_ft(date_str, dms.ui.Rect.new(0.0, h * 0.17 + 98.0 + y_shift, w, 28.0), 18.0, false, pal.on_surface_variant, .Center)
+
+    if sh.cfg.lock.show_media && sh.media_playing {
+        let mpill = dms.ui.Rect.new((w - 280.0) * 0.5, h * 0.42 + y_shift * 0.8, 280.0, 36.0)
+        dms.ui.draw_glass_panel(mut pm, mpill, 18.0, pal)
+        pm.draw_text_ft("▶  ${sh.media_title}", mpill.inset(8.0), 12.5, true, pal.on_surface, .Center)
+    }
+
+    let pill = dms.ui.Rect.new((w - 360.0) * 0.5 + sh.lock_shake.value, h * 0.56 + y_shift * 0.65, 360.0, 50.0)
+    dms.ui.draw_glass_panel_elevated(mut pm, pill, 25.0, pal)
+    let border_col = if sh.lock_unlocking {
+        pal.success
+    } else if sh.lock_error is .Some(_) {
+        pal.error
+    } else {
+        pal.primary.with_alpha(0.75 * lt)
+    }
+    pm.stroke_rounded_rect_native(pill, 25.0, 1.4, border_col)
+    dms.ui.draw_icon(mut pm, .Lock, dms.ui.Rect.new(pill.x + 18.0, pill.center_y() - 9.0, 18.0, 18.0), if sh.lock_unlocking { pal.success } else { pal.primary })
+    if sh.lock_unlocking {
+        pm.draw_text_ft("Welcome back", dms.ui.Rect.new(pill.x + 46.0, pill.y, pill.w - 102.0, pill.h), 14.0, true, pal.success, .Left)
+    } else if sh.lock_verifying {
+        pm.draw_text_ft("Verifying...", dms.ui.Rect.new(pill.x + 46.0, pill.y, pill.w - 102.0, pill.h), 14.0, true, pal.primary, .Left)
+    } else if sh.lock_password.is_empty() {
+        pm.draw_text_ft("Enter password to unlock", dms.ui.Rect.new(pill.x + 46.0, pill.y, pill.w - 102.0, pill.h), 14.0, false, pal.on_surface_variant, .Left)
+    } else {
+        let dots = repeat_dots(char_count(sh.lock_password))
+        pm.draw_text_ft(dots, dms.ui.Rect.new(pill.x + 46.0, pill.y, pill.w - 102.0, pill.h), 19.0, true, pal.on_surface, .Left)
+    }
+
+    let sub_r = dms.ui.Rect.new(pill.right() - 44.0, pill.y + 7.0, 36.0, 36.0)
+    let sub_bg = if sh.lock_unlocking {
+        pal.success
+    } else if sh.lock_verifying {
+        pal.surface_container_high
+    } else if is_hovered(sh, "lock:submit") {
+        pal.primary.lerp(dms.core.COLOR_WHITE, 0.14)
+    } else {
+        pal.primary
+    }
+    pm.fill_rounded_rect_native(sub_r, 18.0, sub_bg)
+    dms.ui.draw_icon(mut pm, .ChevronRight, sub_r.inset(9.0), if sh.lock_verifying { pal.on_surface_variant } else { pal.on_primary })
+    if !sh.lock_unlocking {
+        hits.push("lock:submit", sub_r)
+    }
+
+    if sh.lock_error is .Some(err) && !sh.lock_unlocking {
+        pm.draw_text_ft(err, dms.ui.Rect.new((w - 380.0) * 0.5, pill.bottom() + 12.0 + y_shift * 0.65, 380.0, 24.0), 12.5, true, pal.error, .Center)
+    }
+}
+
+/// Render a clean, minimal, modern Polkit Authentication Dialog (for mounting drives, pkexec, etc.).
+pub fn render_polkit_dialog(
+    mut pm: dms.ui.Pixmap,
+    mut hits: dms.ui.HitMap,
+    sh: DmsShell,
+    rect: dms.ui.Rect,
+) needs { dms.ui.FontNative } {
+    let .Some(pk) = sh.polkit else { return }
+    let (pal, t) = animated_palette(sh, sh.popout_spring.value)
+    if t <= 0.01 { return }
+    let r = dms.ui.Rect.new(rect.x, rect.y + (1.0 - t) * 8.0, rect.w, rect.h)
+    draw_panel_auto(mut pm, sh, r, 22.0, pal, t)
+
+    // Minimal top header: circular lock badge + title + subtle user subtitle
+    let badge_r = dms.ui.Rect.new(r.x + 20.0, r.y + 18.0, 34.0, 34.0)
+    pm.fill_rounded_rect_native(badge_r, 17.0, pal.primary_container)
+    dms.ui.draw_icon(mut pm, .Lock, badge_r.inset(8.0), pal.on_primary_container)
+
+    let pk_title = if pk.is_real_polkit { "Unlock" } else { "Auth Prompt (Demo)" }
+    pm.draw_text_ft(pk_title, dms.ui.Rect.new(r.x + 64.0, r.y + 17.0, r.w - 134.0, 20.0), 15.0, true, pal.on_surface, .Left)
+    pm.draw_text_ft(pk.username, dms.ui.Rect.new(r.x + 64.0, r.y + 37.0, r.w - 134.0, 16.0), 11.5, false, pal.on_surface_variant, .Left)
+
+    // Subtle close button
+    let cancel_r = dms.ui.Rect.new(r.right() - 44.0, r.y + 20.0, 26.0, 26.0)
+    let cancel_bg = if is_hovered(sh, "polkit:cancel") { pal.surface_container_highest } else { pal.surface_container_high.with_alpha(0.75 * t) }
+    dms.ui.draw_pill_ft(mut pm, cancel_r, cancel_bg, dms.core.COLOR_TRANSPARENT, "×", pal.on_surface_variant, 14.0, true)
+    hits.push("polkit:cancel", cancel_r)
+
+    // Concise action message
+    pm.draw_text_ft(pk.action_message, dms.ui.Rect.new(r.x + 20.0, r.y + 66.0, r.w - 40.0, 20.0), 12.0, false, pal.on_surface_variant, .Left)
+
+    // Clean pill password input with integrated submit arrow (matches Lock Screen & Greeter!)
+    let pass_r = dms.ui.Rect.new(r.x + 20.0, r.y + 98.0, r.w - 40.0, 44.0)
+    pm.fill_rounded_rect_native(pass_r, 22.0, pal.surface_container_highest)
+    let bcol = if pk.error is .Some(_) { pal.error } else { pal.primary.with_alpha(0.65 * t) }
+    pm.stroke_rounded_rect_native(pass_r, 22.0, 1.3, bcol)
+    if pk.password.is_empty() {
+        let ph = if pk.verifying { "Verifying..." } else if !pk.prompt_label.is_empty() { pk.prompt_label.clone() } else { "Enter password" }
+        pm.draw_text_ft(ph, dms.ui.Rect.new(pass_r.x + 18.0, pass_r.y, pass_r.w - 64.0, pass_r.h), 13.5, false, pal.on_surface_variant, .Left)
+    } else if pk.echo_on {
+        pm.draw_text_ft(pk.password, dms.ui.Rect.new(pass_r.x + 18.0, pass_r.y, pass_r.w - 64.0, pass_r.h), 14.0, false, pal.on_surface, .Left)
+    } else {
+        let dots = repeat_dots(char_count(pk.password))
+        pm.draw_text_ft(dots, dms.ui.Rect.new(pass_r.x + 18.0, pass_r.y, pass_r.w - 64.0, pass_r.h), 18.0, true, pal.on_surface, .Left)
+    }
+
+    let auth_r = dms.ui.Rect.new(pass_r.right() - 38.0, pass_r.y + 5.0, 34.0, 34.0)
+    let auth_bg = if pk.verifying {
+        pal.surface_container_high
+    } else if is_hovered(sh, "polkit:auth") {
+        pal.primary.lerp(dms.core.COLOR_WHITE, 0.14)
+    } else {
+        pal.primary
+    }
+    pm.fill_rounded_rect_native(auth_r, 17.0, auth_bg)
+    dms.ui.draw_icon(mut pm, .ChevronRight, auth_r.inset(8.0), if pk.verifying { pal.on_surface_variant } else { pal.on_primary })
+    hits.push("polkit:auth", auth_r)
+
+    if pk.error is .Some(err) {
+        pm.draw_text_ft(err, dms.ui.Rect.new(r.x + 22.0, pass_r.bottom() + 12.0, r.w - 44.0, 18.0), 11.5, true, pal.error, .Left)
+    } else {
+        pm.draw_text_ft("Enter to unlock  ·  Esc to cancel", dms.ui.Rect.new(r.x + 22.0, pass_r.bottom() + 12.0, r.w - 44.0, 18.0), 11.0, false, pal.on_surface_variant.mul_alpha(0.75), .Center)
+    }
+}
+
+/// Render the Material 3 / Glass System Tray Context Menu popup (dynamically hugs its item count,
+/// supports nested submenu navigation, Back row, toggle/radio/check items, and pixel-budget scrolling).
+pub fn render_tray_menu(
+    mut pm: dms.ui.Pixmap,
+    mut hits: dms.ui.HitMap,
+    sh: DmsShell,
+    rect: dms.ui.Rect,
+) needs { dms.ui.FontNative } {
+    let (pal, t) = animated_palette(sh, sh.popout_spring.value)
+    if t <= 0.01 { return }
+
+    let desired = tray_menu_desired_size(sh)
+    let final_h = std.f32.min(desired.1.to_f32(), rect.h)
+    let r = dms.ui.Rect.new(rect.x, rect.y + (1.0 - t) * 6.0, rect.w, final_h)
+    draw_panel_auto(mut pm, sh, r, 16.0, pal, t)
+
+    let active = tray_menu_active_indices(sh)
+    let has_back = !sh.tray_path.is_empty()
+    if active.is_empty() && !has_back {
+        pm.draw_text_ft("No tray actions", r, 12.5, false, pal.on_surface_variant, .Center)
+        return
+    }
+
+    let y = r.y + 10.0
+    let max_y = r.bottom() - 10.0
+    if has_back {
+        if y + 32.0 > max_y { return }
+        let back_row = dms.ui.Rect.new(r.x + 8.0, y, r.w - 16.0, 30.0)
+        let back_rid = "tray:back"
+        if is_hovered(sh, back_rid) {
+            pm.fill_rounded_rect_native(back_row, 10.0, pal.glass_row_selected)
+        }
+        dms.ui.draw_icon(mut pm, .ChevronLeft, dms.ui.Rect.new(back_row.x + 6.0, back_row.center_y() - 7.0, 14.0, 14.0), pal.primary)
+        pm.draw_text_ft("Back", dms.ui.Rect.new(back_row.x + 26.0, back_row.y, back_row.w - 32.0, back_row.h), 12.5, true, pal.primary, .Left)
+        hits.push(move back_rid, back_row)
+        y += 32.0
+    }
+
+    let hover_in_menu = match sh.hovered {
+        .Some(h) => h.starts_with("tray:"),
+        .None => false,
+    }
+    let max_scroll = tray_menu_max_scroll(sh)
+    let start_pos = if sh.list_scroll > max_scroll { max_scroll } else { sh.list_scroll }
+    for p in start_pos..active.len() {
+        let row_idx = active[p]
+        let item = sh.tray_items[row_idx]
+        if item.is_separator {
+            if y + 9.0 > max_y { break }
+            pm.fill_rect_native(dms.ui.Rect.new(r.x + 12.0, y + 4.0, r.w - 24.0, 1.0), pal.outline_variant.mul_alpha(0.35))
+            y += 9.0
+            continue
+        }
+        if y + 32.0 > max_y { break }
+        let row = dms.ui.Rect.new(r.x + 8.0, y, r.w - 16.0, 30.0)
+        let rid = "tray:row:${row_idx}"
+        let hov = is_hovered(sh, rid) || (!hover_in_menu && p == sh.tray_selected)
+        if hov && item.enabled {
+            pm.fill_rounded_rect_native(row, 10.0, pal.glass_row_selected)
+        }
+        let fg = if item.enabled { pal.on_surface } else { pal.on_surface_variant.mul_alpha(0.45) }
+        let text_x = row.x + 12.0
+        if item.has_toggle {
+            if item.is_radio {
+                let cx = row.x + 15.0
+                let cy = row.center_y()
+                let ring = if item.checked { pal.primary } else { pal.outline }
+                pm.stroke_circle(cx, cy, 5.5, 1.3, ring)
+                if item.checked {
+                    pm.fill_circle_native(cx, cy, 3.0, pal.primary)
+                }
+            } else if item.checked {
+                dms.ui.draw_icon(mut pm, .Check, dms.ui.Rect.new(row.x + 8.0, row.center_y() - 6.5, 13.0, 13.0), pal.primary)
+            }
+            text_x = row.x + 26.0
+        }
+        let has_sub = item.has_children
+        let label_w = std.f32.max(row.x + row.w - text_x - if has_sub { 24.0 } else { 10.0 }, 10.0)
+        pm.draw_text_ft(item.label, dms.ui.Rect.new(text_x, row.y, label_w, row.h), 12.5, false, fg, .Left)
+        if has_sub {
+            dms.ui.draw_icon(mut pm, .ChevronRight, dms.ui.Rect.new(row.x + row.w - 20.0, row.center_y() - 6.5, 13.0, 13.0), pal.on_surface_variant)
+        }
+        if item.enabled {
+            hits.push(move rid, row)
+        }
+        y += 32.0
+    }
+}
+
+/// Render floating notification toast popup cards (when Notification Center is closed & DND is off).
+pub fn render_notification_toasts(
+    mut pm: dms.ui.Pixmap,
+    mut hits: dms.ui.HitMap,
+    sh: DmsShell,
+) needs { dms.ui.FontNative } {
+    if !sh.cfg.notifications.enabled || sh.cfg.notifications.dnd || sh.active_popout is .Notifications {
+        return
+    }
+    if sh.notifications.items.is_empty() {
+        return
+    }
+    let (pal, t) = animated_palette(sh, sh.toast_spring.value)
+    if t <= 0.01 { return }
+
+    let w = pm.width.to_f32()
+    let h = pm.height.to_f32()
+    let toast_w = 344.0f32
+    let card_h = 74.0f32
+    let tx = match sh.cfg.notifications.position {
+        .TopRight | .BottomRight => w - toast_w - 18.0
+        .TopCenter => (w - toast_w) * 0.5
+    }
+    let base_y = match sh.cfg.notifications.position {
+        .TopRight | .TopCenter => sh.cfg.bar.effective_surface_height().to_f32() + 14.0 + (1.0 - t) * -10.0
+        .BottomRight => h - card_h - 22.0 + (1.0 - t) * 10.0
+    }
+
+    let max_n = if sh.notifications.items.len() > sh.cfg.notifications.max_visible {
+        sh.cfg.notifications.max_visible
+    } else {
+        sh.notifications.items.len()
+    }
+    let show_n = if max_n > 6 { 6u64 } else { max_n }
+    for i in 0..show_n {
+        let item = sh.notifications.items[i]
+        let y = match sh.cfg.notifications.position {
+            .BottomRight => base_y - i.to_f32() * (card_h + 10.0)
+            _ => base_y + i.to_f32() * (card_h + 10.0)
+        }
+        let card = dms.ui.Rect.new(tx, y, toast_w, card_h)
+        dms.ui.draw_glass_panel_elevated(mut pm, card, 16.0, pal)
+        let accent = if item.urgency is .Critical { pal.error } else { pal.primary }
+        pm.fill_rounded_rect_native(dms.ui.Rect.new(card.x + 4.0, card.y + 12.0, 3.0, card.h - 24.0), 1.5, accent)
+        pm.draw_text_ft(item.app_name, dms.ui.Rect.new(card.x + 16.0, card.y + 8.0, card.w - 48.0, 15.0), 10.5, true, accent, .Left)
+        pm.draw_text_ft(item.summary, dms.ui.Rect.new(card.x + 16.0, card.y + 24.0, card.w - 32.0, 20.0), 13.5, true, pal.on_surface, .Left)
+        pm.draw_text_ft(item.body, dms.ui.Rect.new(card.x + 16.0, card.y + 46.0, card.w - 32.0, 18.0), 12.0, false, pal.on_surface_variant, .Left)
+        hits.push("toast:dismiss:${item.id}", card)
+    }
+}
+
+/// Render a subtle frosted-glass bar tooltip pill when hovering a bar control (no popout open).
+pub fn render_bar_tooltip(
+    mut pm: dms.ui.Pixmap,
+    hits: dms.ui.HitMap,
+    sh: DmsShell,
+) needs { dms.ui.FontNative } {
+    if sh.active_popout != .None { return }
+    let .Some(hov) = sh.hovered else { return }
+    let tip: str = match hov {
+        "bar:launcher" => "App Launcher"
+        "bar:calendar" => "Calendar"
+        "bar:volume" => "Audio & Volume (Click for Panel · Scroll to Adjust)"
+        "bar:brightness" => "Display Brightness"
+        "bar:network" => "Network & DNS"
+        "bar:theme_toggle" => "Light / Dark Mode"
+        "bar:bluetooth" => "Bluetooth"
+        "bar:notifications" => "Notifications"
+        "bar:control_center" => "Control Center"
+        "bar:power" => "Power Menu"
+        "bar:wallpaper" => "Wallpaper Picker"
+        "bar:clipboard" => "Clipboard History"
+        _ => return
+    }
+    let .Some(anchor_r) = hits.find_rect(hov) else { return }
+    let pal = sh.palette
+    let tw = dms.ui.measure_text_ft(tip, 11.0, false) + 20.0
+    let w = pm.width.to_f32()
+    let tx = std.f32.clamp(anchor_r.center_x() - tw * 0.5, 10.0, std.f32.max(w - tw - 10.0, 10.0))
+    let ty = if sh.cfg.bar.position is .Top { anchor_r.bottom() + 8.0 } else { std.f32.max(anchor_r.y - 32.0, 6.0) }
+    let tr = dms.ui.Rect.new(tx, ty, tw, 24.0)
+    dms.ui.draw_glass_panel(mut pm, tr, 8.0, pal)
+    pm.draw_text_ft(tip, tr, 11.0, false, pal.on_surface, .Center)
+}
+
+/// Render the active popout onto an isolated layer-shell `Pixmap` (transparent background, zero full-screen waste).
+pub fn render_popout_into_rect(
+    mut pm: dms.ui.Pixmap,
+    mut hits: dms.ui.HitMap,
+    mut sh: DmsShell,
+    rect: dms.ui.Rect,
+    now: dms.core.LocalDateTime,
+) needs { dms.ui.FontNative } {
+    match sh.active_popout {
+        .Launcher => render_launcher(mut pm, mut hits, mut sh, rect)
+        .ControlCenter => render_control_center(mut pm, mut hits, sh, rect)
+        .AudioPanel => render_audio_panel(mut pm, mut hits, sh, rect)
+        .NetworkPanel => render_network_panel(mut pm, mut hits, sh, rect)
+        .BatteryPanel => render_battery_panel(mut pm, mut hits, sh, rect)
+        .Notifications => render_notifications(mut pm, mut hits, sh, rect)
+        .PowerMenu => render_power_menu(mut pm, mut hits, sh, rect)
+        .Clipboard => render_clipboard_popout(mut pm, mut hits, sh, rect)
+        .Calendar => render_calendar(mut pm, mut hits, sh, rect, now)
+        .WallpaperPicker => render_wallpaper_picker(mut pm, mut hits, sh, rect)
+        .WindowSwitcher => render_window_switcher(mut pm, mut hits, mut sh, rect)
+        .Settings => render_settings(mut pm, mut hits, sh, rect)
+        .TrayMenu => render_tray_menu(mut pm, mut hits, sh, rect)
+        .PolkitDialog => render_polkit_dialog(mut pm, mut hits, sh, rect)
+        .None => ()
+    }
+}
+
+/// Render a full composite desktop preview frame reusing `BackdropCache`.
+pub fn render_preview_frame_cached(
+    mut pm: dms.ui.Pixmap,
+    mut bg: BackdropCache,
+    mut hits: dms.ui.HitMap,
+    mut sh: DmsShell,
+    now: dms.core.LocalDateTime,
+) needs { dms.ui.FontNative } {
+    hits.clear()
+    let w = pm.width.to_f32()
+    let h = pm.height.to_f32()
+
+    if sh.locked {
+        render_lock_screen_cached(mut pm, mut bg, mut hits, sh, now)
+        return
+    }
+
+    bg.render_into(mut pm, sh.palette, sh.cfg.theme)
+
+    if sh.cfg.bar.enabled {
+        let clock_s = now.format_bar_clock(sh.cfg.bar)
+        render_bar(mut pm, mut hits, sh, clock_s)
+    }
+
+    let pop_rect: Option<dms.ui.Rect> = match sh.active_popout {
+        .Launcher => {
+            let lw = std.f32.min(560.0, w - 48.0)
+            .Some(dms.ui.Rect.new((w - lw) * 0.5, std.f32.min(sh.cfg.launcher.top_offset.to_f32(), 96.0), lw, 464.0))
+        }
+        .ControlCenter => .Some(dms.ui.Rect.new(w - 404.0, 56.0, 384.0, 412.0))
+        .AudioPanel => .Some(dms.ui.Rect.new(w - 388.0, 56.0, 368.0, 336.0))
+        .NetworkPanel => .Some(dms.ui.Rect.new(w - 440.0, 56.0, 420.0, 520.0))
+        .BatteryPanel => .Some(dms.ui.Rect.new(w - 368.0, 56.0, 348.0, 324.0))
+        .Notifications => .Some(dms.ui.Rect.new(w - 404.0, 56.0, 384.0, 420.0))
+        .Calendar => .Some(dms.ui.Rect.new((w - 340.0) * 0.5, 56.0, 340.0, 368.0))
+        .Clipboard => .Some(dms.ui.Rect.new((w - 560.0) * 0.5, 84.0, 560.0, 440.0))
+        .WallpaperPicker => .Some(dms.ui.Rect.new((w - 760.0) * 0.5, 84.0, 760.0, 470.0))
+        .WindowSwitcher => .Some(dms.ui.Rect.new((w - 600.0) * 0.5, (h - 340.0) * 0.5, 600.0, 340.0))
+        .PowerMenu => .Some(dms.ui.Rect.new((w - 640.0) * 0.5, (h - 292.0) * 0.5, 640.0, 292.0))
+        .Settings => .Some(dms.ui.Rect.new((w - 860.0) * 0.5, (h - 588.0) * 0.5, 860.0, 588.0))
+        .TrayMenu => {
+            let dims = tray_menu_desired_size(sh)
+            let tw = dims.0.to_f32()
+            let th = dims.1.to_f32()
+            let tx = if sh.tray_menu_anchor_x >= 0.0 {
+                tray_menu_anchor_left(sh.tray_menu_anchor_x, tw, w)
+            } else {
+                w - tw - 24.0
+            }
+            .Some(dms.ui.Rect.new(tx, 56.0, tw, th))
+        }
+        .PolkitDialog => .Some(dms.ui.Rect.new((w - 368.0) * 0.5, (h - 188.0) * 0.5, 368.0, 188.0))
+        .None => .None
+    }
+    if pop_rect is .Some(pr) {
+        render_popout_into_rect(mut pm, mut hits, mut sh, pr, now)
+    }
+
+    render_notification_toasts(mut pm, mut hits, sh)
+    render_bar_tooltip(mut pm, hits, sh)
+
+    if sh.osd_payload is .Some(_) {
+        let or_ = dms.ui.Rect.new((w - 300.0) * 0.5, h - 88.0, 300.0, 56.0)
+        render_osd(mut pm, sh, or_)
+    }
+}

@@ -1,0 +1,485 @@
+namespace dms.services
+
+@derive(Eq, Show)
+pub struct BatteryState {
+    pub percent: u8
+    pub charging: bool
+    pub status: str
+    pub power_uw: u64 = 0
+    pub voltage_uv: u64 = 0
+    pub energy_now_uwh: u64 = 0
+    pub energy_full_uwh: u64 = 0
+    pub energy_design_uwh: u64 = 0
+    pub governor: str = ""
+}
+
+@derive(Eq, Show)
+pub struct BatterySysfsFields {
+    pub kind: str
+    pub scope: str = "System"
+    pub capacity: str
+    pub status: str
+}
+
+/// Pure parser for Linux power_supply sysfs fields, rejecting peripheral/device-scoped batteries (e.g. wireless mice).
+pub fn parse_battery_sysfs(fields: BatterySysfsFields) -> Option<BatteryState> {
+    if fields.kind.trim() != "Battery" {
+        return .None
+    }
+    if fields.scope.trim() == "Device" {
+        return .None
+    }
+    let cap = (try std.num.parse_u8(fields.capacity.trim())).ok()?
+    let status = fields.status.trim()
+    let charging = status == "Charging"
+    let clamped = if cap > 100 { 100u8 } else { cap }
+    .Some(BatteryState { percent: clamped, charging, status })
+}
+
+/// Pure parser for Linux power_supply sysfs fields (system scope).
+pub fn parse_battery_fields(kind: str, cap_raw: str, status_raw: str) -> Option<BatteryState> {
+    parse_battery_sysfs(BatterySysfsFields {
+        kind: kind.clone()
+        scope: "System"
+        capacity: cap_raw.clone()
+        status: status_raw.clone()
+    })
+}
+
+/// Read energy-weighted aggregated system battery status across all non-peripheral batteries under `root`.
+pub fn read_battery_from(root: str) -> Option<BatteryState> needs { std.sys.Fs } {
+    let entries = (try std.sys.Fs.list(root)).ok()?
+    let weighted_sum: u64 = 0
+    let weight_total: u64 = 0
+    let sum_power_uw: u64 = 0
+    let first_voltage_uv: u64 = 0
+    let sum_energy_now: u64 = 0
+    let sum_energy_full: u64 = 0
+    let sum_energy_design: u64 = 0
+    let count: u32 = 0
+    let any_charging = false
+    let all_full = true
+    let any_not_charging = false
+    let any_discharging = false
+    let first_status: str = "Unknown"
+    for entry in entries {
+        let dir = std.path.join(root, entry.name)
+        let kind = (try std.sys.Fs.read_text(std.path.join(dir, "type"))).ok() ?? ""
+        let scope = (try std.sys.Fs.read_text(std.path.join(dir, "scope"))).ok() ?? "System"
+        let cap_raw = (try std.sys.Fs.read_text(std.path.join(dir, "capacity"))).ok() ?? ""
+        let status_raw = (try std.sys.Fs.read_text(std.path.join(dir, "status"))).ok() ?? "Unknown"
+        let fields = BatterySysfsFields { kind, scope, capacity: cap_raw, status: status_raw }
+        if parse_battery_sysfs(fields) is .Some(bat) {
+            if count == 0 {
+                first_status = bat.status.clone()
+                let v_raw = (try std.sys.Fs.read_text(std.path.join(dir, "voltage_now"))).ok() ?? ""
+                first_voltage_uv = (try std.num.parse_u64(v_raw.trim())).ok() ?? 0u64
+            }
+            let p_raw = (try std.sys.Fs.read_text(std.path.join(dir, "power_now"))).ok() ?? ""
+            sum_power_uw += (try std.num.parse_u64(p_raw.trim())).ok() ?? 0u64
+            let en_raw = (try std.sys.Fs.read_text(std.path.join(dir, "energy_now"))).ok() ?? ""
+            sum_energy_now += (try std.num.parse_u64(en_raw.trim())).ok() ?? 0u64
+            let ef_raw = (try std.sys.Fs.read_text(std.path.join(dir, "energy_full"))).ok() ?? ""
+            let ef_val = (try std.num.parse_u64(ef_raw.trim())).ok() ?? 0u64
+            sum_energy_full += ef_val
+            let ed_raw = (try std.sys.Fs.read_text(std.path.join(dir, "energy_full_design"))).ok() ?? ""
+            sum_energy_design += (try std.num.parse_u64(ed_raw.trim())).ok() ?? 0u64
+            let e_raw = if ef_val > 0 {
+                ef_raw
+            } else {
+                (try std.sys.Fs.read_text(std.path.join(dir, "charge_full"))).ok() ?? ""
+            }
+            let parsed_w = (try std.num.parse_u64(e_raw.trim())).ok() ?? 0u64
+            let w: u64 = if parsed_w > 0 { parsed_w } else { 1u64 }
+            weighted_sum += bat.percent.to_u64() * w
+            weight_total += w
+            count += 1
+            if bat.status == "Charging" {
+                any_charging = true
+            } else if bat.status == "Discharging" {
+                any_discharging = true
+            } else if bat.status == "Not charging" {
+                any_not_charging = true
+            }
+            if bat.status != "Full" {
+                all_full = false
+            }
+        }
+    }
+    if count == 0 || weight_total == 0 {
+        return .None
+    }
+    let avg = (weighted_sum / weight_total).to_u8()
+    let status = if count == 1 {
+        move first_status
+    } else if any_charging {
+        "Charging"
+    } else if any_discharging {
+        "Discharging"
+    } else if all_full {
+        "Full"
+    } else if any_not_charging {
+        "Not charging"
+    } else {
+        "Unknown"
+    }
+    let charging = status == "Charging"
+    let gov = ((try std.sys.Fs.read_text("/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor")).ok() ?? "").trim()
+    .Some(BatteryState {
+        percent: avg,
+        charging,
+        status,
+        power_uw: sum_power_uw,
+        voltage_uv: first_voltage_uv,
+        energy_now_uwh: sum_energy_now,
+        energy_full_uwh: sum_energy_full,
+        energy_design_uwh: sum_energy_design,
+        governor: move gov,
+    })
+}
+
+pub fn read_battery() -> Option<BatteryState> needs { std.sys.Fs } {
+    read_battery_from("/sys/class/power_supply")
+}
+
+@derive(Eq, Show)
+pub struct BrightnessState {
+    pub device: str
+    pub percent: f32
+    pub max_value: u32
+}
+
+/// Pure parser for Linux backlight sysfs fields.
+pub fn parse_brightness_fields(device: str, cur_raw: str, max_raw: str) -> Option<BrightnessState> {
+    let cur = (try std.num.parse_u32(cur_raw.trim())).ok()?
+    let max_v = (try std.num.parse_u32(max_raw.trim())).ok()?
+    if max_v == 0 {
+        return .None
+    }
+    .Some(BrightnessState {
+        device: device.clone()
+        percent: std.f32.clamp(cur.to_f32() / max_v.to_f32(), 0.0, 1.0)
+        max_value: max_v
+    })
+}
+
+/// Read backlight brightness from a sysfs root, preferring `raw` / GPU backlights over platform fallbacks.
+pub fn read_brightness_from(root: str) -> Option<BrightnessState> needs { std.sys.Fs } {
+    let entries = (try std.sys.Fs.list(root)).ok()?
+    let best: Option<BrightnessState> = .None
+    let best_rank: u32 = 0
+    for entry in entries {
+        let dir = std.path.join(root, entry.name)
+        let cur_raw = (try std.sys.Fs.read_text(std.path.join(dir, "brightness"))).ok() ?? ""
+        let max_raw = (try std.sys.Fs.read_text(std.path.join(dir, "max_brightness"))).ok() ?? ""
+        if parse_brightness_fields(entry.name, cur_raw, max_raw) is .Some(br) {
+            let kind = ((try std.sys.Fs.read_text(std.path.join(dir, "type"))).ok() ?? "").trim()
+            let rank: u32 = if entry.name.starts_with("intel_backlight") || entry.name.starts_with("amdgpu_bl") {
+                3
+            } else if kind == "raw" {
+                2
+            } else {
+                1
+            }
+            if rank > best_rank {
+                best_rank = rank
+                best = .Some(move br)
+            }
+        }
+    }
+    best
+}
+
+pub fn read_brightness() -> Option<BrightnessState> needs { std.sys.Fs } {
+    read_brightness_from("/sys/class/backlight")
+}
+
+@derive(Copy, Eq, Show)
+pub struct AudioState {
+    pub volume_percent: u8 = 50
+    pub muted: bool = false
+    pub mic_percent: u8 = 100
+    pub mic_muted: bool = false
+}
+
+priv fn first_ascii_token(s: str) -> str {
+    let len = s.len()
+    let start: u64 = 0
+    while start < len {
+        let b = s.byte(start)
+        if b != ' ' && b != '\t' && b != '\r' && b != '\n' { break }
+        start += 1
+    }
+    let end = start
+    while end < len {
+        let b = s.byte(end)
+        if b == ' ' || b == '\t' || b == '\r' || b == '\n' { break }
+        end += 1
+    }
+    if start >= end {
+        return ""
+    }
+    let tok: view str = s[start..end]
+    tok.to_owned()
+}
+
+/// Whitespace-tolerant parser for `wpctl get-volume @DEFAULT_AUDIO_SINK@` (e.g. `"Volume:  0.65\t[MUTED]"`).
+pub fn parse_wpctl_volume(output: str) -> Option<(u8, bool)> {
+    let t = output.trim()
+    if !t.starts_with("Volume:") {
+        return .None
+    }
+    let muted = t.contains("[MUTED]")
+    let rest: view str = t[7..]
+    let num_tok = first_ascii_token(rest)
+    if num_tok.is_empty() {
+        return .None
+    }
+    let frac = (try std.num.parse_f32(num_tok)).ok()?
+    if !std.f32.is_finite(frac) {
+        return .None
+    }
+    let pct = std.f32.clamp(std.f32.round(frac * 100.0), 0.0, 150.0).to_u8()
+    .Some((pct, muted))
+}
+
+@derive(Eq, Show)
+pub struct ClipboardItem {
+    pub id: u64
+    pub text: str
+    pub timestamp_sec: u64
+}
+
+pub struct ClipboardHistory {
+    pub items: Vec<ClipboardItem> = []
+    pub max_items: u64 = 64
+    priv next_id: u64 = 1
+}
+
+pub fn ClipboardHistory.new(max_items: u64) -> ClipboardHistory {
+    ClipboardHistory { items: [], max_items, next_id: 1 }
+}
+
+/// Insert a new clipboard item at the front, deduplicating by trimmed text.
+pub fn ClipboardHistory.push(mut hist: ClipboardHistory, text: str, timestamp_sec: u64) {
+    let trimmed = text.trim()
+    if trimmed.is_empty() {
+        return
+    }
+    let next: Vec<ClipboardItem> = Vec.with_capacity<ClipboardItem>(hist.items.len() + 1)
+    let id = hist.next_id
+    hist.next_id += 1
+    next.push(ClipboardItem { id, text: trimmed.clone(), timestamp_sec })
+    let old = std.mem.take(mut hist.items)
+    for item in move old {
+        if item.text.trim() != trimmed && next.len() < hist.max_items {
+            next.push(move item)
+        }
+    }
+    hist.items = move next
+}
+
+pub const CLIPBOARD_TTL_SECS: u64 = 86_400u64
+
+pub fn ClipboardHistory.clear(mut hist: ClipboardHistory) {
+    hist.items.clear()
+}
+
+/// Remove entries older than 24 hours (`CLIPBOARD_TTL_SECS`). Returns true if anything was pruned.
+pub fn ClipboardHistory.prune_expired(mut hist: ClipboardHistory, now_unix: u64) -> bool {
+    if now_unix <= CLIPBOARD_TTL_SECS { return false }
+    let cutoff = now_unix - CLIPBOARD_TTL_SECS
+    let kept: Vec<ClipboardItem> = Vec.with_capacity<ClipboardItem>(hist.items.len())
+    let removed = false
+    let old = std.mem.take(mut hist.items)
+    for item in move old {
+        if item.timestamp_sec == 0 || item.timestamp_sec >= cutoff {
+            kept.push(move item)
+        } else {
+            removed = true
+        }
+    }
+    hist.items = move kept
+    removed
+}
+
+@derive(std.Json)
+priv struct PersistedClipItem {
+    t: u64
+    s: str
+}
+
+pub fn clipboard_history_path() -> str needs { std.sys.Env } {
+    let xdg = std.sys.Env.var("XDG_CACHE_HOME") ?? ""
+    if !xdg.is_empty() {
+        return std.path.join(xdg, "dms-blood/clipboard/history.json")
+    }
+    let home = std.sys.Env.var("HOME") ?? "/tmp"
+    std.path.join(home, ".cache/dms-blood/clipboard/history.json")
+}
+
+/// Persist clipboard history (text & screenshot paths + timestamps) to disk for 24-hour retention!
+pub fn ClipboardHistory.save_to_disk(hist: ClipboardHistory) -> bool needs { std.sys.Fs, std.sys.Env } {
+    let path = clipboard_history_path()
+    let dir = std.path.parent(path) ?? ""
+    if !dir.is_empty() {
+        if (try std.sys.Fs.make_dir_all(dir)).is_err() {
+            return false
+        }
+    }
+    let rows: Vec<PersistedClipItem> = Vec.with_capacity<PersistedClipItem>(hist.items.len())
+    for item in hist.items {
+        rows.push(PersistedClipItem { t: item.timestamp_sec, s: item.text.clone() })
+    }
+    let encoded = std.json.encode(rows)
+    let tmp = "${path}.tmp"
+    if (try std.sys.write_text(tmp, encoded)).is_err() {
+        return false
+    }
+    (try std.sys.Fs.rename(tmp, path)).is_ok()
+}
+
+/// Load persisted clipboard history from disk, automatically discarding items older than 24 hours.
+pub fn ClipboardHistory.load_from_disk(mut hist: ClipboardHistory, now_unix: u64) needs { std.sys.Fs, std.sys.Env } {
+    let path = clipboard_history_path()
+    let raw = (try std.sys.Fs.read_text(path)).ok() ?? ""
+    if raw.is_empty() { return }
+    let parsed = (try std.json.decode<Vec<PersistedClipItem>>(raw)).ok()
+    let .Some(rows) = move parsed else { return }
+    let cutoff = if now_unix > CLIPBOARD_TTL_SECS { now_unix - CLIPBOARD_TTL_SECS } else { 0u64 }
+    hist.items.clear()
+    for row in move rows {
+        if hist.items.len() >= hist.max_items { break }
+        if row.s.is_empty() { continue }
+        if row.t > 0 && cutoff > 0 && row.t < cutoff { continue }
+        if row.s.starts_with("[IMG]") && row.s.len() > 5 {
+            let p: view str = row.s[5..row.s.len()]
+            if (try std.sys.Fs.stat(p)).is_err() { continue }
+        }
+        let id = hist.next_id
+        hist.next_id += 1
+        hist.items.push(ClipboardItem { id, text: move row.s, timestamp_sec: row.t })
+    }
+}
+
+pub fn ClipboardHistory.search(hist: ClipboardHistory, query: str) -> Vec<ClipboardItem> {
+    let q = query.trim()
+    let out: Vec<ClipboardItem> = []
+    for item in hist.items {
+        if q.is_empty() || fuzzy_score(q, item.text) >= 0 {
+            out.push(item.clone())
+        }
+    }
+    out
+}
+
+@derive(Copy, Eq, Show)
+pub enum NotificationUrgency {
+    Low
+    Normal
+    Critical
+}
+
+@derive(Eq, Show)
+pub struct NotificationItem {
+    pub id: u32
+    pub app_name: str
+    pub summary: str
+    pub body: str
+    pub urgency: NotificationUrgency = .Normal
+    pub created_ms: u64 = 0
+    pub read: bool = false
+}
+
+pub struct NotificationStore {
+    pub items: Vec<NotificationItem> = []
+    priv next_id: u32 = 1
+}
+
+pub fn NotificationStore.new() -> NotificationStore {
+    NotificationStore { items: [], next_id: 1 }
+}
+
+pub fn NotificationStore.push(
+    mut store: NotificationStore,
+    app_name: str,
+    summary: str,
+    body: str,
+    urgency: NotificationUrgency,
+    now_ms: u64,
+) -> u32 {
+    let id = store.next_id
+    store.next_id += 1
+    let next: Vec<NotificationItem> = Vec.with_capacity<NotificationItem>(store.items.len() + 1)
+    next.push(NotificationItem {
+        id
+        app_name: app_name.clone()
+        summary: summary.clone()
+        body: body.clone()
+        urgency
+        created_ms: now_ms
+        read: false
+    })
+    let old = std.mem.take(mut store.items)
+    for item in move old {
+        if next.len() < 100 {
+            next.push(move item)
+        }
+    }
+    store.items = move next
+    id
+}
+
+pub fn NotificationStore.dismiss(mut store: NotificationStore, id: u32) -> bool {
+    let before = store.items.len()
+    store.items.retain { n => n.id != id }
+    store.items.len() != before
+}
+
+pub fn NotificationStore.clear_all(mut store: NotificationStore) {
+    store.items.clear()
+}
+
+pub fn NotificationStore.unread_count(store: NotificationStore) -> u64 {
+    let count: u64 = 0
+    for item in store.items {
+        if !item.read {
+            count += 1
+        }
+    }
+    count
+}
+
+priv fn is_wallpaper_ext(name: str) -> bool {
+    let lower = ascii_lower(name)
+    lower.ends_with(".png") || lower.ends_with(".jpg") || lower.ends_with(".jpeg") || lower.ends_with(".webp")
+}
+
+/// Discover regular image wallpaper files across configured directories (skips directories and non-files).
+pub fn discover_wallpapers(dirs: Vec<str>) -> Vec<str> needs { std.sys.Fs } {
+    let seen: Set<str> = Set.new()
+    let found: Vec<str> = []
+    for dir in dirs {
+        let entries = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => continue }
+        for entry in entries {
+            if entry.kind is .Dir {
+                continue
+            }
+            if !is_wallpaper_ext(entry.name) {
+                continue
+            }
+            let full = std.path.join(dir, entry.name)
+            // If symlink, verify target is a regular file via lstat/read or allow regular files only.
+            if entry.kind is .Symlink {
+                let st = try { std.sys.Fs.stat(full)? } catch { std.sys.IoError { .. } => continue }
+                if !(st.kind is .File) { continue }
+            }
+            if !seen.contains(full) {
+                let _ = seen.insert(full.clone())
+                found.push(move full)
+            }
+        }
+    }
+    found.sort()
+    found
+}

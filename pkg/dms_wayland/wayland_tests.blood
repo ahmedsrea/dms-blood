@@ -1,0 +1,49 @@
+namespace dms.wayland
+
+test "surface pool allocates lazily on open and frees immediately on close" {
+    let pool = SurfacePool.new()
+    assert pool.allocated_bytes() == 0
+    assert !pool.is_open(.Launcher)
+
+    pool.open(SurfaceSpec {
+        id: .Launcher
+        layer: .Overlay
+        width: 750
+        height: 480
+        keyboard: .Exclusive
+        wl_namespace: "dms-launcher"
+    })
+    assert pool.is_open(.Launcher)
+    assert pool.allocated_bytes() == 750u64 * 480u64 * 4u64
+
+    assert pool.close(.Launcher)
+    assert !pool.is_open(.Launcher)
+    assert pool.allocated_bytes() == 0
+}
+
+test "tick result tracks animating surfaces and earliest wake deadline" {
+    let tick = TickResult {}
+    assert !tick.any_animating()
+    assert !tick.is_surface_animating(.Launcher)
+
+    tick.launcher = true
+    tick.merge_wake(.Some(500))
+    tick.merge_wake(.Some(200))
+    tick.merge_wake(.Some(800))
+
+    assert tick.any_animating()
+    assert tick.is_surface_animating(.Launcher)
+    assert tick.is_surface_animating(.Preview)
+    assert !tick.is_surface_animating(.Osd)
+    assert tick.next_wake_ms == .Some(200)
+}
+
+test "headless wayland host layer handles surface commits cleanly" {
+    provide { Host.Headless } {
+        assert !Host.is_live()
+        let pm = dms.ui.Pixmap.new(16, 16)
+        Host.commit_surface(.Bar(0), pm.width, pm.height, pm.pixels)
+        Host.request_frame(.Bar(0))
+        Host.destroy_surface(.Bar(0))
+    }
+}

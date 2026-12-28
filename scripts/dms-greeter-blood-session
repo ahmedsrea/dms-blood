@@ -1,0 +1,31 @@
+#!/usr/bin/env sh
+# Ephemeral Niri wrapper for dms-greeter-blood (can be selected in /etc/greetd/config.toml
+# right beside /usr/local/bin/dms-greeter-session without touching the Rust greeter).
+set -eu
+
+printf '\033[2J\033[H\033[?25l' 2>/dev/null || true
+
+case "${DMS_GREETER_LOG:-}" in
+"")
+    exec >/dev/null 2>&1
+    ;;
+stderr|STDERR|stdout|STDOUT|-)
+    ;;
+*)
+    exec >>"${DMS_GREETER_LOG}" 2>&1
+    ;;
+esac
+
+if [ -z "${XDG_RUNTIME_DIR:-}" ]; then
+    XDG_RUNTIME_DIR="$(mktemp -d -t dms-greeter-blood-rt.XXXXXX)"
+    chmod 700 "${XDG_RUNTIME_DIR}"
+    export XDG_RUNTIME_DIR
+    trap 'printf "\033[2J\033[H\033[?25l" >/dev/tty 2>/dev/null || true; rm -rf "${XDG_RUNTIME_DIR}"' EXIT INT TERM
+fi
+unset WAYLAND_DISPLAY
+export RUST_LOG="${RUST_LOG:-error}"
+
+GREETER_BIN="${DMS_GREETER_BLOOD_BIN:-/usr/local/bin/dms-greeter-blood}"
+NIRI_CFG="${DMS_GREETER_NIRI_CFG:-/etc/dms-greeter/niri.kdl}"
+
+exec niri -c "${NIRI_CFG}" -- "${GREETER_BIN}" "$@"

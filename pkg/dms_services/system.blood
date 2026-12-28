@@ -1,0 +1,819 @@
+namespace dms.services
+
+/// Native POSIX/PAM/greetd helper C bridge (`csrc/dms_sys.c`).
+pub extern service SysNative {
+    fn zeroize(mut buf: [u8]) = "dms_sys_zeroize";
+    fn spawn_detached_nul(argv_nul: [u8]) -> i32 = "dms_sys_spawn_detached_nul";
+    fn copy_image_file(path: [u8]) -> i32 = "dms_sys_copy_image_file";
+    fn set_brightness(device: [u8], raw_val: u32) -> i32 = "dms_sys_set_brightness";
+    fn current_username(mut out_buf: [u8]) -> i32 = "dms_sys_current_username";
+    fn is_dir(path: [u8]) -> i32 = "dms_sys_is_dir";
+    fn connect_unix_timeout(path: [u8], timeout_ms: i32) -> i32 = "dms_sys_connect_unix_timeout";
+    fn is_writable_dir(path: [u8]) -> i32 = "dms_sys_is_writable_dir";
+    fn is_executable_file(path: [u8]) -> i32 = "dms_sys_is_executable_file";
+    fn can_unlink_own_socket(path: [u8]) -> i32 = "dms_sys_can_unlink_own_socket";
+    fn ensure_private_dir(path: [u8]) -> i32 = "dms_sys_ensure_private_dir";
+    fn poll_fd(fd: i32, timeout_ms: i32, for_write: i32) -> i32 = "dms_sys_poll_fd";
+    fn list_nss_users(mut out_buf: [u8]) -> i32 = "dms_sys_list_nss_users";
+    fn pam_verify(user: [u8], pw: [u8]) -> i32 = "dms_sys_pam_verify";
+    fn pam_start_async(user: [u8], pw: [u8]) -> i32 = "dms_sys_pam_start_async";
+    fn pam_cancel_async(gen: u32) = "dms_sys_pam_cancel_async";
+    fn pam_poll_async(expected_gen: u32) -> i32 = "dms_sys_pam_poll_async";
+    fn greetd_start_async(
+        sock: [u8],
+        user: [u8],
+        pw: [u8],
+        start_json: [u8],
+    ) -> i32 = "dms_sys_greetd_start_async";
+    fn greetd_cancel_async() = "dms_sys_greetd_cancel_async";
+    fn greetd_poll_async(mut out_err: [u8]) -> i32 = "dms_sys_greetd_poll_async";
+    fn probe_eventfd() -> i32 = "dms_sys_probe_eventfd";
+    fn probe_drain_eventfd() = "dms_sys_probe_drain_eventfd";
+    fn probe_start(want_wifi_scan: i32, want_clipboard: i32) -> i32 = "dms_sys_probe_start";
+    fn probe_poll() -> i32 = "dms_sys_probe_poll";
+    fn probe_field_len(field: i32) -> i32 = "dms_sys_probe_field_len";
+    fn probe_read(field: i32, mut out: [u8]) -> i32 = "dms_sys_probe_read";
+    fn probe_wifi_scanned() -> i32 = "dms_sys_probe_wifi_scanned";
+    fn probe_consume() = "dms_sys_probe_consume";
+    fn nmcli_wifi_connect(ssid: [u8], pw: [u8]) -> i32 = "dms_sys_nmcli_wifi_connect";
+    fn wifi_connect_poll() -> i32 = "dms_sys_wifi_connect_poll";
+    fn polkit_start() -> i32 = "dms_polkit_start";
+    fn polkit_drain_eventfd() = "dms_polkit_drain_eventfd";
+    fn polkit_state() -> i32 = "dms_polkit_state";
+    fn polkit_seq() -> u32 = "dms_polkit_seq";
+    fn polkit_tx_id() -> u32 = "dms_polkit_tx_id";
+    fn polkit_echo_on() -> i32 = "dms_polkit_echo_on";
+    fn polkit_read_field(field: i32, mut out: [u8]) -> i32 = "dms_polkit_read_field";
+    fn polkit_submit_password(pw: [u8]) -> i32 = "dms_polkit_submit_password";
+    fn polkit_cancel() = "dms_polkit_cancel";
+    fn polkit_ack_done() = "dms_polkit_ack_done";
+    fn polkit_stop() = "dms_polkit_stop";
+    fn tray_start() -> i32 = "dms_tray_start";
+    fn tray_eventfd() -> i32 = "dms_tray_eventfd";
+    fn tray_drain_eventfd() = "dms_tray_drain_eventfd";
+    fn tray_seq() -> u32 = "dms_tray_seq";
+    fn tray_count() -> i32 = "dms_tray_count";
+    fn tray_read_item(index: i32, field: i32, mut out: [u8]) -> i32 = "dms_tray_read_item";
+    fn tray_activate(index: i32, x: i32, y: i32) = "dms_tray_activate";
+    fn tray_fetch_menu(index: i32) -> i32 = "dms_tray_fetch_menu";
+    fn tray_fetch_menu_async(index: i32) -> i32 = "dms_tray_fetch_menu_async";
+    fn tray_menu_count() -> i32 = "dms_tray_menu_count";
+    fn tray_menu_seq() -> u32 = "dms_tray_menu_seq";
+    fn tray_menu_app_index() -> i32 = "dms_tray_menu_app_index";
+    fn tray_menu_item_id(row: i32) -> i32 = "dms_tray_menu_item_id";
+    fn tray_menu_item_parent(row: i32) -> i32 = "dms_tray_menu_item_parent";
+    fn tray_menu_item_flags(row: i32) -> i32 = "dms_tray_menu_item_flags";
+    fn tray_menu_item_label(row: i32, mut out_buf: [u8]) -> i32 = "dms_tray_menu_item_label";
+    fn tray_menu_click(app_index: i32, item_id: i32) = "dms_tray_menu_click";
+    fn tray_stop() = "dms_tray_stop";
+}
+
+/// Look up real current UID username via `getpwuid_r(geteuid())`.
+pub fn current_username() -> str needs { SysNative } {
+    let buf = Vec.filled<u8>(256, 0u8)
+    let n = SysNative.current_username(mut buf.slice_mut(0, buf.len()))
+    if n > 0 {
+        let slice = buf.view_of()[0..n.to_u64()]
+        if (try std.text.from_utf8_slice(slice)).ok() is .Some(name) && !name.is_empty() {
+            return name
+        }
+    }
+    "user"
+}
+
+/// Check if a path is a directory (following symlinks via `stat`).
+pub fn is_dir_follow_symlinks(path: str) -> bool needs { SysNative } {
+    !path.is_empty() && SysNative.is_dir(path) != 0
+}
+
+/// Connect to a Unix domain socket with a strict monotonic timeout, returning a non-blocking `Fd`.
+pub fn connect_unix_timeout(path: str, timeout_ms: i32) -> std.os.Fd needs { SysNative } fails { std.sys.IoError } {
+    let raw = SysNative.connect_unix_timeout(path, timeout_ms)
+    if raw < 0 {
+        fail std.sys.io(std.sys.IoKind.TimedOut, "unix connect failed or timed out: ${path}")
+    }
+    std.os.from_raw(raw)
+}
+
+@derive(Copy, Eq, Show)
+pub enum PamPollState {
+    Idle
+    InProgress
+    Succeeded
+    Failed
+}
+
+pub fn is_writable_dir(path: str) -> bool needs { SysNative } {
+    !path.is_empty() && SysNative.is_writable_dir(path) != 0
+}
+
+pub fn is_executable_file(path: str) -> bool needs { SysNative } {
+    !path.is_empty() && SysNative.is_executable_file(path) != 0
+}
+
+pub fn can_unlink_own_socket(path: str) -> bool needs { SysNative } {
+    !path.is_empty() && SysNative.can_unlink_own_socket(path) != 0
+}
+
+pub fn ensure_private_dir(path: str) -> bool needs { SysNative } {
+    !path.is_empty() && SysNative.ensure_private_dir(path) != 0
+}
+
+/// Poll an `std.os.Fd` for readability (`for_write = false`) or writability (`for_write = true`).
+/// Returns `1` when ready, `0` on timeout, `-1` on error/HUP.
+pub fn poll_fd_ready(fd: std.os.Fd, timeout_ms: i32, for_write: bool) -> i32 needs { SysNative } {
+    SysNative.poll_fd(fd.borrow().raw_fd(), timeout_ms, if for_write { 1 } else { 0 })
+}
+
+/// Enumerate human login users via system NSS (`getpwent`, thread-safe).
+pub fn list_nss_users() -> Vec<str> needs { SysNative } {
+    let buf = Vec.filled<u8>(32768, 0u8)
+    let n = SysNative.list_nss_users(mut buf.slice_mut(0, buf.len()))
+    let out: Vec<str> = []
+    if n <= 0 {
+        return out
+    }
+    let slice = buf.view_of()[0..n.to_u64()]
+    let text = (try std.text.from_utf8_slice(slice)).ok() ?? ""
+    for line in text.lines() {
+        let t = line.trim()
+        if !t.is_empty() {
+            out.push(move t)
+        }
+    }
+    out
+}
+
+/// Synchronous PAM verification (for tests/CLI). Prefer `start_pam_verify_async` on UI threads!
+pub fn verify_pam_password(username: str, password: str) -> bool needs { SysNative } {
+    if username.is_empty() {
+        return false
+    }
+    SysNative.pam_verify(username, password) != 0
+}
+
+/// Launch non-blocking background PAM verification so the lock screen / UI thread NEVER freezes!
+/// Returns a positive generation token on start, or `0` on busy/error.
+pub fn start_pam_verify_async(username: str, password: str) -> u32 needs { SysNative } {
+    if username.is_empty() {
+        return 0
+    }
+    let gen = SysNative.pam_start_async(username, password)
+    if gen > 0 { gen.to_u32() } else { 0u32 }
+}
+
+/// Cancel a pending PAM verification token so stale completions are discarded cleanly.
+pub fn cancel_pam_verify_async(gen: u32) needs { SysNative } {
+    if gen > 0 {
+        SysNative.pam_cancel_async(gen)
+    }
+}
+
+/// Poll non-blocking background PAM verification worker for `expected_gen`.
+pub fn poll_pam_verify_async(expected_gen: u32) -> PamPollState needs { SysNative } {
+    match SysNative.pam_poll_async(expected_gen) {
+        1 => .InProgress
+        2 => .Succeeded
+        3 => .Failed
+        _ => .Idle
+    }
+}
+
+/// Write all bytes to a (possibly nonblocking) socket with a true TOTAL monotonic deadline.
+pub fn send_all_timeout(
+    fd: std.os.Fd,
+    data: std.bytes.Bytes,
+    timeout_ms: i32,
+) needs { std.sys.Net, SysNative } fails { std.sys.IoError } {
+    let total = data.len()
+    let offset: u64 = 0
+    let deadline_ns = std.perf.now_ns() + timeout_ms.to_u64() * 1_000_000u64
+    while offset < total {
+        let now_ns = std.perf.now_ns()
+        if now_ns >= deadline_ns {
+            fail std.sys.io(std.sys.IoKind.TimedOut, "socket write timed out")
+        }
+        let rem_ms = ((deadline_ns - now_ns) / 1_000_000u64).to_i32()
+        let wait_ms = if rem_ms < 1 { 1 } else { rem_ms }
+        let ready = poll_fd_ready(fd, wait_ms, true)
+        if ready == 0 {
+            fail std.sys.io(std.sys.IoKind.TimedOut, "socket write timed out")
+        }
+        if ready < 0 {
+            fail std.sys.io_of(std.os.EPIPE, "socket write error")
+        }
+        let n = std.sys.Net.send_from(fd, data, offset)?
+        if n == 0 {
+            fail std.sys.io_of(std.os.EPIPE, "socket write returned 0")
+        }
+        offset += n
+    }
+}
+
+/// Spawn a double-forked detached background command (fire-and-forget; never blocks UI thread, ZERO zombies!).
+pub fn spawn_detached(program: str, args: Vec<str>) -> bool needs { SysNative } {
+    if program.is_empty() {
+        return false
+    }
+    let buf = std.bytes.Bytes.with_capacity(256)
+    buf.push_str(program)
+    buf.push_byte(0u8)
+    for a in args {
+        buf.push_str(a)
+        buf.push_byte(0u8)
+    }
+    SysNative.spawn_detached_nul(buf.view_of()) != 0
+}
+
+/// Run a short system command with a tight timeout, returning stdout on exit 0.
+pub fn run_short_command_ms(program: str, args: Vec<str>, timeout_ms: u64) -> Option<str> needs { std.sys.Process } {
+    let cmd = std.sys.Command {
+        program: program.clone()
+        args: args.clone()
+        cwd: ""
+        stdout: .Capture
+        stderr: .Null
+        timeout_ns: timeout_ms * 1_000_000u64
+    }
+    let out = try { std.sys.Process.run(cmd)? } catch {
+        std.sys.IoError { .. } | std.sys.Nonzero { .. } => return .None
+    }
+    .Some(out.stdout)
+}
+
+pub fn run_short_command(program: str, args: Vec<str>) -> Option<str> needs { std.sys.Process } {
+    run_short_command_ms(program, args, 800)
+}
+
+/// Check if an executable name exists as an executable regular file or on `$PATH` (honoring `X_OK`).
+pub fn executable_exists(name: str) -> bool needs { std.sys.Env, SysNative } {
+    if name.is_empty() {
+        return false
+    }
+    if name.contains("/") {
+        return is_executable_file(name)
+    }
+    let path_env = std.sys.Env.var("PATH") ?? "/usr/local/bin:/usr/bin:/bin"
+    for dir in path_env.split(":") {
+        let d = dir.trim()
+        if !d.is_empty() {
+            let cand = std.path.join(d, name)
+            if is_executable_file(cand) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Detect the user's preferred terminal emulator for `Terminal=true` desktop apps.
+priv fn detect_terminal() -> str needs { std.sys.Env, SysNative } {
+    if std.sys.Env.var("TERMINAL") is .Some(t) && !t.trim().is_empty() && executable_exists(t.trim()) {
+        return t.trim()
+    }
+    let candidates: [str; 6] = ["ghostty", "kitty", "alacritty", "foot", "wezterm", "xterm"]
+    for i in 0..6u64 {
+        if executable_exists(candidates[i]) {
+            return candidates[i].clone()
+        }
+    }
+    "xterm"
+}
+
+priv fn escape_desktop_unit_id(raw: str) -> str {
+    let end = if raw.ends_with(".desktop") && raw.len() > 8 {
+        raw.len() - 8
+    } else {
+        raw.len()
+    }
+    let out = std.bytes.Bytes.with_capacity(64)
+    for i in 0..end {
+        if out.len() >= 56 { break }
+        let b = raw.byte(i)
+        if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '.' || b == '_' {
+            out.push_byte(b)
+        } else if b == '-' {
+            // Freedesktop systemd application unit spec: escape '-' inside desktop ID as \x2d
+            out.push_byte('\\')
+            out.push_byte('x')
+            out.push_byte('2')
+            out.push_byte('d')
+        }
+    }
+    let s = out.to_str() ?? "app"
+    if s.is_empty() { "app" } else { s }
+}
+
+/// Launch a discovered `DesktopApp` inside a canonical freedesktop systemd application scope
+/// (`app-<desktop_id>-<uniq>.scope` with dots preserved and `-` escaped as `\x2d`), so Mission Center
+/// groups multi-process apps like Flea (`flea-gui` + `flea`) into ONE single App entry!
+pub fn launch_desktop_app(app: DesktopApp) -> bool needs { std.sys.Env, SysNative } {
+    let argv: Vec<str> = if !app.exec_argv.is_empty() {
+        app.exec_argv.clone()
+    } else {
+        tokenize_desktop_exec_with_context(app.exec, app.name, app.desktop_path)
+    }
+    if argv.is_empty() {
+        return false
+    }
+    let final_argv: Vec<str> = []
+    if app.terminal {
+        final_argv.push(detect_terminal())
+        final_argv.push("-e")
+        for a in argv {
+            final_argv.push(a.clone())
+        }
+    } else {
+        for a in argv {
+            final_argv.push(a.clone())
+        }
+    }
+    if executable_exists("systemd-run") && !app.id.is_empty() {
+        let unit_id = escape_desktop_unit_id(app.id)
+        let uniq = (std.perf.now_ns() / 1_000u64) % 100_000_000u64
+        let scoped: Vec<str> = [
+            "--user",
+            "--scope",
+            "--collect",
+            "--slice=app.slice",
+            "--unit=app-${unit_id}-${uniq}.scope",
+            "--",
+        ]
+        for a in final_argv {
+            scoped.push(a.clone())
+        }
+        if spawn_detached("systemd-run", scoped) {
+            return true
+        }
+    }
+    if executable_exists("niri") && (std.sys.Env.var("NIRI_SOCKET") ?? "") != "" {
+        let niri_args: Vec<str> = ["msg", "action", "spawn", "--"]
+        for a in final_argv {
+            niri_args.push(a.clone())
+        }
+        if spawn_detached("niri", niri_args) {
+            return true
+        }
+    }
+    let prog = final_argv[0].clone()
+    let rest: Vec<str> = []
+    for i in 1..final_argv.len() {
+        rest.push(final_argv[i].clone())
+    }
+    spawn_detached(prog, rest)
+}
+
+/// Securely zeroize a mutable byte buffer.
+pub fn zeroize_bytes(mut buf: std.bytes.Bytes) needs { SysNative } {
+    let n = buf.len()
+    if n > 0 {
+        SysNative.zeroize(mut buf.slice_mut(0, n))
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct ProbeRequest {
+    pub wifi_scan: bool = false
+    pub clipboard: bool = false
+}
+
+/// Kick off non-blocking background status probes (`wpctl`, `playerctl`, `nmcli`, optional Wi-Fi scan / clipboard).
+pub fn start_system_probe_async(req: ProbeRequest) -> bool needs { SysNative } {
+    SysNative.probe_start(if req.wifi_scan { 1 } else { 0 }, if req.clipboard { 1 } else { 0 }) != 0
+}
+
+pub fn poll_system_probe_async() -> i32 needs { SysNative } {
+    SysNative.probe_poll()
+}
+
+/// True when the just-finished probe actually ran the Wi-Fi scan (valid while results are unconsumed).
+pub fn probe_wifi_scanned() -> bool needs { SysNative } {
+    SysNative.probe_wifi_scanned() != 0
+}
+
+pub fn read_probe_field(field: i32, cap: u64) -> str needs { SysNative } {
+    let flen = SysNative.probe_field_len(field)
+    if flen <= 0 {
+        return ""
+    }
+    let alloc_len = if flen.to_u64() < cap { flen.to_u64() } else { cap }
+    let buf = Vec.filled<u8>(alloc_len, 0u8)
+    let n = SysNative.probe_read(field, mut buf.slice_mut(0, buf.len()))
+    if n <= 0 {
+        return ""
+    }
+    let slice = buf.view_of()[0..n.to_u64()]
+    (try std.text.from_utf8_slice(slice)).ok() ?? ""
+}
+
+/// Read a string field from the active native Polkit authentication agent (`0=message, 1=username, 2=prompt, 3=error, 4=action_id`).
+pub fn read_polkit_field(field: i32, cap: u64) -> str needs { SysNative } {
+    let buf = Vec.filled<u8>(cap, 0u8)
+    let n = SysNative.polkit_read_field(field, mut buf.slice_mut(0, buf.len()))
+    if n <= 0 {
+        return ""
+    }
+    let slice = buf.view_of()[0..n.to_u64()]
+    (try std.text.from_utf8_slice(slice)).ok() ?? ""
+}
+
+@derive(Eq, Show)
+pub struct LiveTrayApp {
+    pub id: str
+    pub title: str
+    pub icon_name: str
+}
+
+/// Snapshot all currently registered D-Bus `StatusNotifierItem` tray apps.
+pub fn read_live_tray_apps() -> Vec<LiveTrayApp> needs { SysNative } {
+    let out: Vec<LiveTrayApp> = []
+    let n = SysNative.tray_count()
+    if n <= 0 { return out }
+    let buf = Vec.filled<u8>(256, 0u8)
+    for i in 0..n {
+        let id_n = SysNative.tray_read_item(i, 0, mut buf.slice_mut(0, 256))
+        let id_s = if id_n > 0 { (try std.text.from_utf8_slice(buf.view_of()[0..id_n.to_u64()])).ok() ?? "" } else { "" }
+        let ti_n = SysNative.tray_read_item(i, 1, mut buf.slice_mut(0, 256))
+        let ti_s = if ti_n > 0 { (try std.text.from_utf8_slice(buf.view_of()[0..ti_n.to_u64()])).ok() ?? "" } else { "" }
+        let ic_n = SysNative.tray_read_item(i, 2, mut buf.slice_mut(0, 256))
+        let ic_s = if ic_n > 0 { (try std.text.from_utf8_slice(buf.view_of()[0..ic_n.to_u64()])).ok() ?? "" } else { "" }
+        out.push(LiveTrayApp {
+            id: move id_s
+            title: move ti_s
+            icon_name: move ic_s
+        })
+    }
+    out
+}
+
+@derive(Eq, Show)
+pub struct LiveTrayMenuItem {
+    pub id: i32
+    pub parent: i32
+    pub label: str
+    pub enabled: bool
+    pub is_separator: bool
+    pub has_children: bool
+    pub has_toggle: bool
+    pub checked: bool
+    pub is_radio: bool
+}
+
+/// Snapshot the cached `com.canonical.dbusmenu` layout of the most recently fetched tray app.
+/// Flags from `dms_tray.c`: 1=enabled, 2=separator, 4=has_children, 8=has_toggle, 16=checked, 32=radio.
+pub fn read_live_tray_menu() -> Vec<LiveTrayMenuItem> needs { SysNative } {
+    let out: Vec<LiveTrayMenuItem> = []
+    let n = SysNative.tray_menu_count()
+    if n <= 0 { return out }
+    let buf = Vec.filled<u8>(256, 0u8)
+    for i in 0..n {
+        let mid = SysNative.tray_menu_item_id(i)
+        let parent = SysNative.tray_menu_item_parent(i)
+        let fl = SysNative.tray_menu_item_flags(i)
+        let ln = SysNative.tray_menu_item_label(i, mut buf.slice_mut(0, 256))
+        let lbl = if ln > 0 {
+            std.text.from_utf8_lossy(buf.view_of()[0..ln.to_u64()])
+        } else {
+            ""
+        }
+        out.push(LiveTrayMenuItem {
+            id: mid
+            parent: parent
+            label: move lbl
+            enabled: (fl & 1) != 0
+            is_separator: (fl & 2) != 0
+            has_children: (fl & 4) != 0
+            has_toggle: (fl & 8) != 0
+            checked: (fl & 16) != 0
+            is_radio: (fl & 32) != 0
+        })
+    }
+    out
+}
+
+pub fn consume_system_probe() needs { SysNative } {
+    SysNative.probe_consume()
+}
+
+/// Query real PipeWire/WirePlumber default sink volume and mute state via `wpctl` (preserving previous mic state on query miss).
+pub fn query_audio_state_preserving(prev: AudioState) -> Option<AudioState> needs { std.sys.Process } {
+    let sink_out = run_short_command_ms("wpctl", ["get-volume", "@DEFAULT_AUDIO_SINK@"], 400)?
+    let (vol, muted) = parse_wpctl_volume(sink_out)?
+    let mic_pct = prev.mic_percent
+    let mic_muted = prev.mic_muted
+    if run_short_command_ms("wpctl", ["get-volume", "@DEFAULT_AUDIO_SOURCE@"], 400) is .Some(src_out) {
+        if parse_wpctl_volume(src_out) is .Some((mp, mm)) {
+            mic_pct = mp
+            mic_muted = mm
+        }
+    }
+    .Some(AudioState {
+        volume_percent: vol
+        muted
+        mic_percent: mic_pct
+        mic_muted
+    })
+}
+
+pub fn query_audio_state() -> Option<AudioState> needs { std.sys.Process } {
+    query_audio_state_preserving(AudioState {})
+}
+
+/// Non-blocking PipeWire volume control (never stalls slider drags!).
+pub fn set_volume_percent(percent: u8) -> bool needs { SysNative } {
+    let clamped = if percent > 150 { 150u8 } else { percent }
+    spawn_detached("wpctl", ["set-volume", "@DEFAULT_AUDIO_SINK@", "${clamped}%"])
+}
+
+/// Play a crisp non-blocking PipeWire volume-change chime (Windows/macOS-style audio feedback).
+pub fn play_volume_feedback() needs { SysNative } {
+    let _ = spawn_detached("pw-play", ["/usr/share/sounds/freedesktop/stereo/audio-volume-change.oga"])
+}
+
+pub fn toggle_volume_mute() -> bool needs { SysNative } {
+    spawn_detached("wpctl", ["set-mute", "@DEFAULT_AUDIO_SINK@", "toggle"])
+}
+
+pub fn toggle_mic_mute() -> bool needs { SysNative } {
+    spawn_detached("wpctl", ["set-mute", "@DEFAULT_AUDIO_SOURCE@", "toggle"])
+}
+
+/// Non-blocking PipeWire microphone input volume control.
+pub fn set_mic_volume_percent(percent: u8) -> bool needs { SysNative } {
+    let clamped = if percent > 100 { 100u8 } else { percent }
+    spawn_detached("wpctl", ["set-volume", "@DEFAULT_AUDIO_SOURCE@", "${clamped}%"])
+}
+
+/// Non-blocking display backlight brightness control via direct sysfs write or detached `brightnessctl`.
+/// Set screen brightness (`0.0..=1.0`, allowing `0.0` = backlight off like Noctalia!)
+/// via native `systemd-logind` D-Bus (`org.freedesktop.login1.Session.SetBrightness`) with sysfs/brightnessctl fallback.
+pub fn set_brightness_percent(percent: f32) -> bool needs { std.sys.Fs, SysNative } {
+    let clamped = std.f32.clamp(percent, 0.0, 1.0)
+    if read_brightness() is .Some(br) && br.max_value > 0 {
+        let raw_val = std.f32.round(clamped * br.max_value.to_f32()).to_u32()
+        // 1. Primary: native zero-subprocess systemd-logind D-Bus (works without root or brightnessctl!)
+        if SysNative.set_brightness(br.device, raw_val) != 0 {
+            return true
+        }
+        // 2. Fallback: direct sysfs write if user has video-group permissions
+        let path = std.path.join("/sys/class/backlight", std.path.join(br.device, "brightness"))
+        if (try std.sys.write_text(path, "${raw_val}")).is_ok() {
+            return true
+        }
+    }
+    let pct_u32 = std.f32.round(clamped * 100.0).to_u32()
+    spawn_detached("brightnessctl", ["set", "${pct_u32}%"])
+}
+
+/// Non-blocking MPRIS media control via `playerctl`.
+pub fn dispatch_media_action(action: str) -> bool needs { SysNative } {
+    spawn_detached("playerctl", [action.clone()])
+}
+
+/// Query active MPRIS media player status and title (`(playing, title)`).
+pub fn query_media_state() -> Option<(bool, str)> needs { std.sys.Process } {
+    let st = run_short_command_ms("playerctl", ["status"], 250)?
+    let playing = st.trim() == "Playing"
+    let title = run_short_command_ms("playerctl", ["metadata", "--format", "{{ title }}"], 250) ?? ""
+    let trimmed = title.trim()
+    .Some((playing, if trimmed.is_empty() { "No Media Playing" } else { move trimmed }))
+}
+
+/// Non-blocking Wi-Fi radio toggle via `nmcli`.
+pub fn set_wifi_enabled(enabled: bool) -> bool needs { SysNative } {
+    spawn_detached("nmcli", ["radio", "wifi", if enabled { "on" } else { "off" }])
+}
+
+/// Query real Wi-Fi radio state via `nmcli`.
+pub fn query_wifi_enabled() -> Option<bool> needs { std.sys.Process } {
+    let out = run_short_command_ms("nmcli", ["radio", "wifi"], 300)?
+    .Some(out.trim() == "enabled")
+}
+
+/// Non-blocking Bluetooth power toggle via `bluetoothctl`.
+pub fn set_bluetooth_enabled(enabled: bool) -> bool needs { SysNative } {
+    spawn_detached("bluetoothctl", ["power", if enabled { "on" } else { "off" }])
+}
+
+/// Copy text to Wayland clipboard via `wl-copy -- <text>` (safely guards leading `-`, detached).
+pub fn copy_to_clipboard(text: str) -> bool needs { SysNative } {
+    if text.is_empty() {
+        return false
+    }
+    if text.starts_with("[IMG]") && text.len() > 5 {
+        let p: view str = text[5..text.len()]
+        return SysNative.copy_image_file(p) != 0
+    }
+    spawn_detached("wl-copy", ["--", text.clone()])
+}
+
+/// Read current Wayland clipboard text via `wl-paste --no-newline` (short timeout so startup never stalls).
+pub fn read_system_clipboard() -> Option<str> needs { std.sys.Process } {
+    run_short_command_ms("wl-paste", ["--no-newline"], 300)
+}
+
+@derive(Copy, Eq, Show)
+pub enum PowerAction {
+    Logout
+    Suspend
+    Hibernate
+    Reboot
+    RebootBios
+    PowerOff
+    CyclePowerProfile
+}
+
+/// Read human-readable system uptime directly from `/proc/uptime` (0 subprocesses!).
+pub fn read_uptime_short() -> str needs { std.sys.Fs } {
+    let raw = (try std.sys.Fs.read_text("/proc/uptime")).ok() ?? ""
+    let trimmed = raw.trim()
+    let secs: u64 = 0u64
+    for i in 0..trimmed.len() {
+        let b = trimmed.byte(i)
+        if b >= '0' && b <= '9' {
+            secs = secs * 10u64 + (b - '0').to_u64()
+        } else {
+            break
+        }
+    }
+    let days = secs / 86400u64
+    let hrs = (secs % 86400u64) / 3600u64
+    let mins = (secs % 3600u64) / 60u64
+    if days > 0 {
+        "up ${days}d ${hrs}h ${mins}m"
+    } else if hrs > 0 {
+        "up ${hrs}h ${mins}m"
+    } else {
+        "up ${mins}m"
+    }
+}
+
+/// Execute a real session/systemd power action (`niri msg action quit`, `systemctl ...`, or `powerprofilesctl`).
+pub fn execute_power_action(action: PowerAction) -> bool needs { SysNative } {
+    match action {
+        .Logout => spawn_detached("niri", ["msg", "action", "quit", "--skip-confirmation"])
+        .Suspend => spawn_detached("systemctl", ["suspend"])
+        .Hibernate => spawn_detached("systemctl", ["hibernate"])
+        .Reboot => spawn_detached("systemctl", ["reboot"])
+        .RebootBios => spawn_detached("systemctl", ["reboot", "--firmware-setup"])
+        .PowerOff => spawn_detached("systemctl", ["poweroff"])
+        .CyclePowerProfile => spawn_detached("sh", ["-c", "cur=$$(powerprofilesctl get 2>/dev/null); case \"$$cur\" in performance) powerprofilesctl set balanced;; balanced) powerprofilesctl set power-saver;; *) powerprofilesctl set performance;; esac"])
+    }
+}
+
+priv fn update_gtk_settings_ini(path: str, light_mode: bool) -> bool needs { std.sys.Fs } {
+    let dark_val = if light_mode { "0" } else { "1" }
+    let theme_name = if light_mode { "adw-gtk3" } else { "adw-gtk3-dark" }
+    let existing = (try std.sys.Fs.read_text(path)).ok() ?? ""
+    let out = ""
+    let seen_header = false
+    let seen_dark = false
+    let seen_theme = false
+    if !existing.is_empty() {
+        for raw_line in existing.split("\n") {
+            let line = raw_line.trim()
+            if line.is_empty() { continue }
+            if line == "[Settings]" {
+                seen_header = true
+                out = "${out}[Settings]\n"
+            } else if line.starts_with("gtk-application-prefer-dark-theme=") {
+                seen_dark = true
+                out = "${out}gtk-application-prefer-dark-theme=${dark_val}\n"
+            } else if line.starts_with("gtk-theme-name=") {
+                seen_theme = true
+                out = "${out}gtk-theme-name=${theme_name}\n"
+            } else {
+                out = "${out}${line}\n"
+            }
+        }
+    }
+    if !seen_header {
+        out = "[Settings]\n${out}"
+    }
+    if !seen_dark {
+        out = "${out}gtk-application-prefer-dark-theme=${dark_val}\n"
+    }
+    if !seen_theme {
+        out = "${out}gtk-theme-name=${theme_name}\n"
+    }
+    let dir = std.path.parent(path) ?? ""
+    if !dir.is_empty() {
+        if (try std.sys.Fs.make_dir_all(dir)).is_err() {
+            return false
+        }
+    }
+    let tmp = "${path}.tmp"
+    if (try std.sys.write_text(tmp, out)).is_err() {
+        return false
+    }
+    (try std.sys.Fs.rename(tmp, path)).is_ok()
+}
+
+priv fn hex_nibble(n: u8) -> u8 {
+    if n < 10u8 { '0' + n } else { 'a' + (n - 10u8) }
+}
+
+priv fn color_to_hex(c: dms.core.Color) -> str {
+    let buf = std.bytes.Bytes.with_capacity(7)
+    buf.push_byte('#')
+    buf.push_byte(hex_nibble((c.r >> 4) & 0x0Fu8))
+    buf.push_byte(hex_nibble(c.r & 0x0Fu8))
+    buf.push_byte(hex_nibble((c.g >> 4) & 0x0Fu8))
+    buf.push_byte(hex_nibble(c.g & 0x0Fu8))
+    buf.push_byte(hex_nibble((c.b >> 4) & 0x0Fu8))
+    buf.push_byte(hex_nibble(c.b & 0x0Fu8))
+    buf.to_str() ?? "#000000"
+}
+
+priv fn write_file_atomic(path: str, content: str) -> bool needs { std.sys.Fs } {
+    let dir = std.path.parent(path) ?? ""
+    if !dir.is_empty() {
+        if (try std.sys.Fs.make_dir_all(dir)).is_err() {
+            return false
+        }
+    }
+    let tmp = "${path}.tmp"
+    if (try std.sys.write_text(tmp, content)).is_err() {
+        return false
+    }
+    (try std.sys.Fs.rename(tmp, path)).is_ok()
+}
+
+priv fn write_gtk_palette_css(dir: str, pal: dms.core.ThemePalette) -> bool needs { std.sys.Fs } {
+    let accent = color_to_hex(pal.primary)
+    let on_accent = color_to_hex(pal.on_primary)
+    let win_bg = color_to_hex(pal.surface)
+    let win_fg = color_to_hex(pal.on_surface)
+    let view_bg = color_to_hex(pal.surface_container_low)
+    let hdr_bg = color_to_hex(pal.surface_container)
+    let card_bg = color_to_hex(pal.surface_container_high)
+    let side_bg = color_to_hex(pal.surface_container_low)
+    let err_bg = color_to_hex(pal.error)
+    let err_fg = color_to_hex(pal.on_error)
+    let css = "/* Generated by dms-blood */\n@define-color accent_color ${accent};\n@define-color accent_bg_color ${accent};\n@define-color accent_fg_color ${on_accent};\n@define-color destructive_bg_color ${err_bg};\n@define-color destructive_fg_color ${err_fg};\n@define-color error_bg_color ${err_bg};\n@define-color error_fg_color ${err_fg};\n@define-color window_bg_color ${win_bg};\n@define-color window_fg_color ${win_fg};\n@define-color view_bg_color ${view_bg};\n@define-color view_fg_color ${win_fg};\n@define-color headerbar_bg_color ${hdr_bg};\n@define-color headerbar_fg_color ${win_fg};\n@define-color headerbar_backdrop_color ${win_bg};\n@define-color card_bg_color ${card_bg};\n@define-color card_fg_color ${win_fg};\n@define-color dialog_bg_color ${hdr_bg};\n@define-color dialog_fg_color ${win_fg};\n@define-color popover_bg_color ${hdr_bg};\n@define-color popover_fg_color ${win_fg};\n@define-color sidebar_bg_color ${side_bg};\n@define-color sidebar_fg_color ${win_fg};\n@define-color sidebar_backdrop_color ${side_bg};\n@define-color secondary_sidebar_bg_color ${side_bg};\n@define-color secondary_sidebar_fg_color ${win_fg};\n"
+    let ok1 = write_file_atomic(std.path.join(dir, "dms-blood.css"), css)
+    let ok2 = write_file_atomic(std.path.join(dir, "gtk.css"), "@import url(\"dms-blood.css\");\n")
+    ok1 && ok2
+}
+
+priv fn color_to_rgb_csv(c: dms.core.Color) -> str {
+    "${c.r},${c.g},${c.b}"
+}
+
+priv fn write_kdeglobals_palette(home: str, pal: dms.core.ThemePalette, light_mode: bool) -> bool needs { std.sys.Fs } {
+    let win_bg = color_to_rgb_csv(pal.surface_container)
+    let win_alt = color_to_rgb_csv(pal.surface_container_high)
+    let view_bg = color_to_rgb_csv(pal.surface)
+    let view_alt = color_to_rgb_csv(pal.surface_container_low)
+    let btn_bg = color_to_rgb_csv(pal.surface_container_high)
+    let fg = color_to_rgb_csv(pal.on_surface)
+    let fg_dim = color_to_rgb_csv(pal.on_surface_variant)
+    let acc = color_to_rgb_csv(pal.primary)
+    let on_acc = color_to_rgb_csv(pal.on_primary)
+    let err = color_to_rgb_csv(pal.error)
+    let ok = color_to_rgb_csv(pal.success)
+    let warn = color_to_rgb_csv(pal.warning)
+    let scheme_name = if light_mode { "dms-blood-light" } else { "dms-blood-dark" }
+    let ini = "[General]\nColorScheme=${scheme_name}\nName=${scheme_name}\n\n[Colors:Window]\nBackgroundNormal=${win_bg}\nBackgroundAlternate=${win_alt}\nForegroundNormal=${fg}\nForegroundInactive=${fg_dim}\nDecorationFocus=${acc}\nDecorationHover=${acc}\nForegroundActive=${acc}\nForegroundLink=${acc}\nForegroundNegative=${err}\nForegroundNeutral=${warn}\nForegroundPositive=${ok}\nForegroundVisited=${acc}\n\n[Colors:View]\nBackgroundNormal=${view_bg}\nBackgroundAlternate=${view_alt}\nForegroundNormal=${fg}\nForegroundInactive=${fg_dim}\nDecorationFocus=${acc}\nDecorationHover=${acc}\nForegroundActive=${acc}\nForegroundLink=${acc}\nForegroundNegative=${err}\nForegroundNeutral=${warn}\nForegroundPositive=${ok}\nForegroundVisited=${acc}\n\n[Colors:Button]\nBackgroundNormal=${btn_bg}\nBackgroundAlternate=${win_alt}\nForegroundNormal=${fg}\nForegroundInactive=${fg_dim}\nDecorationFocus=${acc}\nDecorationHover=${acc}\nForegroundActive=${acc}\nForegroundLink=${acc}\nForegroundNegative=${err}\nForegroundNeutral=${warn}\nForegroundPositive=${ok}\nForegroundVisited=${acc}\n\n[Colors:Selection]\nBackgroundNormal=${acc}\nBackgroundAlternate=${acc}\nForegroundNormal=${on_acc}\nForegroundInactive=${on_acc}\nDecorationFocus=${acc}\nDecorationHover=${acc}\nForegroundActive=${on_acc}\nForegroundLink=${on_acc}\nForegroundNegative=${err}\nForegroundNeutral=${warn}\nForegroundPositive=${ok}\nForegroundVisited=${on_acc}\n\n[Colors:Tooltip]\nBackgroundNormal=${btn_bg}\nBackgroundAlternate=${win_bg}\nForegroundNormal=${fg}\nForegroundInactive=${fg_dim}\nDecorationFocus=${acc}\nDecorationHover=${acc}\nForegroundActive=${acc}\nForegroundLink=${acc}\nForegroundNegative=${err}\nForegroundNeutral=${warn}\nForegroundPositive=${ok}\nForegroundVisited=${acc}\n"
+    write_file_atomic(std.path.join(home, ".config/kdeglobals"), ini)
+}
+
+/// Boost our own systemd user scope (`app-niri-dms\x2dblood-<pid>.scope`) to `CPUWeight=1000 IOWeight=1000`
+/// so the shell stays 10x more responsive under 100% background CPU/IO load while keeping its clean Mission Center app scope!
+pub fn boost_self_cgroup_priority() needs { std.sys.Fs, SysNative } {
+    let raw = (try std.sys.Fs.read_text("/proc/self/cgroup")).ok() ?? ""
+    if raw.is_empty() { return }
+    // Line looks like: 0::/user.slice/.../app-niri-dms\x2dblood-1234.scope
+    let trimmed = raw.trim()
+    let last_slash: Option<u64> = .None
+    for i in 0..trimmed.len() {
+        if trimmed.byte(i) == '/' {
+            last_slash = .Some(i)
+        }
+    }
+    if last_slash is .Some(pos) && pos + 1 < trimmed.len() {
+        let unit: view str = trimmed[pos + 1..trimmed.len()]
+        if unit.ends_with(".scope") || unit.ends_with(".service") {
+            let _ = spawn_detached("systemctl", ["--user", "set-property", "--runtime", unit.to_owned(), "CPUWeight=1000", "IOWeight=1000"])
+        }
+    }
+}
+
+/// Sync Light / Dark mode and Material 3 palette to GTK3, GTK4, libadwaita, xdg-desktop-portal,
+/// Flea / KDE (`~/.config/kdeglobals`), Electron, browsers, and Qt (`QT_QPA_PLATFORMTHEME=gtk3`).
+pub fn sync_system_color_scheme(pal: dms.core.ThemePalette, light_mode: bool) needs { std.sys.Fs, std.sys.Env, SysNative } {
+    let scheme = if light_mode { "prefer-light" } else { "prefer-dark" }
+    let gtk_theme = if light_mode { "adw-gtk3" } else { "adw-gtk3-dark" }
+    let _ = spawn_detached("gsettings", ["set", "org.gnome.desktop.interface", "color-scheme", scheme])
+    let _ = spawn_detached("gsettings", ["set", "org.gnome.desktop.interface", "gtk-theme", gtk_theme])
+    let home = std.sys.Env.var("HOME") ?? ""
+    if !home.is_empty() {
+        let gtk3_dir = std.path.join(home, ".config/gtk-3.0")
+        let gtk4_dir = std.path.join(home, ".config/gtk-4.0")
+        let _ = update_gtk_settings_ini(std.path.join(gtk3_dir, "settings.ini"), light_mode)
+        let _ = update_gtk_settings_ini(std.path.join(gtk4_dir, "settings.ini"), light_mode)
+        let _ = write_gtk_palette_css(gtk3_dir, pal)
+        let _ = write_gtk_palette_css(gtk4_dir, pal)
+        let _ = write_kdeglobals_palette(home, pal, light_mode)
+    }
+}

@@ -1,0 +1,7 @@
+# Build outputs
+/bin/
+.blood/
+*.o
+*.a
+*.so
+*.tmp

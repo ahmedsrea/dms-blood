@@ -1,0 +1,272 @@
+namespace dms.shell
+
+pub const MAX_IPC_BYTES: u64 = 65_536
+pub const IPC_TIMEOUT_MS: i32 = 1_500
+pub const MAX_PENDING_IPC_CLIENTS: u64 = 8
+
+priv fn find_first_newline(slice: [u8]) -> Option<u64> {
+    for i in 0..slice.len() {
+        if slice[i] == '\n' {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Non-blocking incremental IPC client slot (eliminates UI-thread stalls from slow/idle clients!).
+pub linear struct PendingIpcClient {
+    pub fd: std.os.Fd
+    pub buf: std.bytes.Bytes
+    pub deadline_ns: u64
+}
+
+pub fn PendingIpcClient.raw_fd(c: PendingIpcClient) -> i32 {
+    c.fd.borrow().raw_fd()
+}
+
+pub fn PendingIpcClient.close(move c: PendingIpcClient) needs { std.sys.Net } {
+    let PendingIpcClient { fd, buf: _, deadline_ns: _ } = move c
+    std.sys.Net.close_quiet(move fd)
+}
+
+/// Read strictly ONE newline-terminated (or EOF-terminated) IPC line up to `MAX_IPC_BYTES` with a total monotonic deadline.
+priv fn recv_ipc_line(
+    fd: std.os.Fd,
+    timeout_ms: i32,
+) -> std.bytes.Bytes needs { std.sys.Net, dms.services.SysNative } fails { std.sys.IoError } {
+    let buf = std.bytes.Bytes.with_capacity(512)
+    let deadline_ns = std.perf.now_ns() + timeout_ms.to_u64() * 1_000_000u64
+    loop {
+        let now_ns = std.perf.now_ns()
+        if now_ns >= deadline_ns {
+            fail std.sys.io(std.sys.IoKind.TimedOut, "IPC read timed out")
+        }
+        let rem_ms = ((deadline_ns - now_ns) / 1_000_000u64).to_i32()
+        let wait_ms = if rem_ms < 1 { 1 } else { rem_ms }
+        let ready = dms.services.poll_fd_ready(fd, wait_ms, false)
+        if ready == 0 {
+            fail std.sys.io(std.sys.IoKind.TimedOut, "IPC read timed out")
+        }
+        if ready < 0 {
+            if buf.len() > 0 { break }
+            fail std.sys.io_of(std.os.ECONNRESET, "IPC poll error")
+        }
+        let room = if MAX_IPC_BYTES > buf.len() { MAX_IPC_BYTES - buf.len() } else { 0u64 }
+        if room == 0 {
+            fail std.sys.io_of(std.os.EMSGSIZE, "IPC payload exceeded 64 KiB cap")
+        }
+        let chunk = if room < 4096 { room } else { 4096u64 }
+        let n = std.sys.Net.recv_upto(fd, mut buf, chunk)?
+        if n == 0 {
+            break
+        }
+        let cur = buf.view_of()
+        if find_first_newline(cur) is .Some(nl) {
+            let line = std.bytes.Bytes.with_capacity(nl)
+            if nl > 0 {
+                line.push_bytes(cur[0..nl])
+            }
+            return line
+        }
+    }
+    buf
+}
+
+/// Send a single JSON IPC request to the running `dms-blood` daemon with monotonic connect/write deadlines.
+pub fn send_ipc_request(
+    req: dms.core.IpcRequest,
+) -> dms.core.IpcResponse needs { std.sys.Env, std.sys.Fs, std.sys.Net, dms.services.SysNative } fails { std.sys.IoError, std.json.Bad } {
+    let path = dms.core.socket_path()
+    let fd = dms.services.connect_unix_timeout(path, IPC_TIMEOUT_MS)?
+    defer {
+        std.sys.Net.close_quiet(move fd)
+    }
+    let encoded = std.json.encode(req)
+    let payload = std.bytes.Bytes.with_capacity(encoded.len() + 1)
+    payload.push_str(encoded)
+    payload.push_byte('\n')
+    dms.services.send_all_timeout(fd, payload, IPC_TIMEOUT_MS)?
+    std.sys.Net.shutdown_write(fd)?
+
+    // Interactive Dmenu waits for user selection; normal RPCs timeout in 2s.
+    let read_timeout: i32 = if req is .Dmenu { .. } { 60_000 } else { 2_000 }
+    let buf = recv_ipc_line(fd, read_timeout)?
+    let text = buf.to_str() ?? ""
+    std.json.decode<dms.core.IpcResponse>(text.trim())?
+}
+
+/// Send an `IpcResponse` line to a connected client socket and close it cleanly.
+pub fn reply_and_close_client(
+    move client: std.os.Fd,
+    resp: dms.core.IpcResponse,
+) needs { std.sys.Net, std.sys.Stdio, dms.services.SysNative } {
+    defer {
+        std.sys.Net.close_quiet(move client)
+    }
+    let encoded = std.json.encode(resp)
+    let out = std.bytes.Bytes.with_capacity(encoded.len() + 1)
+    out.push_str(encoded)
+    out.push_byte('\n')
+    try {
+        dms.services.send_all_timeout(client, out, 120)?
+    } catch {
+        std.sys.IoError { .. } => std.sys.Stdio.eprintln("dms-blood: failed to send IPC reply")
+    }
+}
+
+/// Dispatch a parsed IPC request line with strict lock isolation (only `.Status` allowed while locked!).
+priv fn dispatch_ipc_line(
+    move client: std.os.Fd,
+    line: str,
+    mut sh: DmsShell,
+    rss_kb: u64,
+) -> (bool, Option<std.os.Fd>) needs { std.sys.Net, std.sys.Stdio, dms.services.SysNative } {
+    let parsed_res = try std.json.decode<dms.core.IpcRequest>(line)
+    let req = match move parsed_res {
+        .Ok { value } => move value
+        .Err { .. } => {
+            reply_and_close_client(move client, .Error { message: "invalid IPC JSON request" })
+            return (false, .None)
+        }
+    }
+
+    // Strict lock isolation: never mutate UI state, open popouts, or strand Dmenu clients while locked!
+    if sh.locked || sh.lock_pending {
+        if !(req is .Status) {
+            reply_and_close_client(move client, .Error { message: "session is locked" })
+            return (false, .None)
+        }
+    }
+
+    match move req {
+        .Dmenu { prompt, items } => {
+            sh.start_dmenu(move prompt, move items)
+            (true, .Some(move client))
+        }
+        .Status => {
+            let resp = sh.handle_ipc(.Status, rss_kb)
+            reply_and_close_client(move client, resp)
+            (false, .None)
+        }
+        other => {
+            let resp = sh.handle_ipc(move other, rss_kb)
+            reply_and_close_client(move client, resp)
+            (true, .None)
+        }
+    }
+}
+
+/// Try to advance a non-blocking `PendingIpcClient` without blocking the Wayland loop!
+/// Returns `(state_changed, deferred_dmenu_fd, still_pending)`.
+pub fn step_pending_ipc_client(
+    move pending: PendingIpcClient,
+    mut sh: DmsShell,
+    rss_kb: u64,
+) -> (bool, Option<std.os.Fd>, Option<PendingIpcClient>) needs { std.sys.Net, std.sys.Stdio, dms.services.SysNative } {
+    let PendingIpcClient { fd, buf, deadline_ns } = move pending
+    let eof = false
+    let failed = false
+
+    loop {
+        let room = if MAX_IPC_BYTES > buf.len() { MAX_IPC_BYTES - buf.len() } else { 0u64 }
+        if room == 0 {
+            reply_and_close_client(move fd, .Error { message: "IPC payload exceeded 64 KiB cap" })
+            return (false, .None, .None)
+        }
+        let chunk = if room < 4096 { room } else { 4096u64 }
+        let res = try std.sys.Net.recv_upto(fd, mut buf, chunk)
+        match move res {
+            .Ok { value: 0 } => {
+                eof = true
+                break
+            }
+            .Ok { value: _ } => {
+                if find_first_newline(buf.view_of()) is .Some(_) {
+                    break
+                }
+            }
+            .Err { error } => {
+                if error.kind is .WouldBlock { break }
+                failed = true
+                break
+            }
+        }
+    }
+
+    if failed {
+        std.sys.Net.close_quiet(move fd)
+        return (false, .None, .None)
+    }
+
+    let cur = buf.view_of()
+    if find_first_newline(cur) is .Some(nl) {
+        let line_slice = cur[0..nl]
+        let line = ((try std.text.from_utf8_slice(line_slice)).ok() ?? "").trim()
+        let (changed, def_fd) = dispatch_ipc_line(move fd, line, mut sh, rss_kb)
+        return (changed, move def_fd, .None)
+    }
+
+    if eof {
+        let line = (buf.to_str() ?? "").trim()
+        if line.is_empty() {
+            std.sys.Net.close_quiet(move fd)
+            return (false, .None, .None)
+        }
+        let (changed, def_fd) = dispatch_ipc_line(move fd, line, mut sh, rss_kb)
+        return (changed, move def_fd, .None)
+    }
+
+    if std.perf.now_ns() >= deadline_ns {
+        reply_and_close_client(move fd, .Error { message: "IPC request timed out" })
+        return (false, .None, .None)
+    }
+
+    (false, .None, .Some(PendingIpcClient { fd: move fd, buf: move buf, deadline_ns }))
+}
+
+/// Process a single nonblocking IPC client socket synchronously with tight 100ms deadline (used by headless mode/tests).
+pub fn handle_ipc_client(
+    move client: std.os.Fd,
+    mut sh: DmsShell,
+    rss_kb: u64,
+) -> (bool, Option<std.os.Fd>) needs { std.sys.Net, std.sys.Stdio, dms.services.SysNative } {
+    try {
+        std.sys.Net.set_nonblocking(client, true)?
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Net.close_quiet(move client)
+            return (false, .None)
+        }
+    }
+    let buf_res = try recv_ipc_line(client, 100)
+    let buf = match move buf_res {
+        .Ok { value } => move value
+        .Err { .. } => {
+            reply_and_close_client(move client, .Error { message: "IPC request timed out or exceeded size limit" })
+            return (false, .None)
+        }
+    }
+    let line = (buf.to_str() ?? "").trim()
+    dispatch_ipc_line(move client, line, mut sh, rss_kb)
+}
+
+/// Safely open a user-private Unix IPC listener (`0600`, private parent dir, only unlinks own stale socket).
+pub fn bind_ipc_listener(
+    sock_path: str,
+) -> std.os.Fd needs { std.sys.Fs, std.sys.Unix, std.sys.Net, dms.services.SysNative } fails { std.sys.IoError } {
+    if (try std.path.parent(sock_path)).ok() is .Some(parent) && !parent.is_empty() {
+        if !dms.services.ensure_private_dir(parent) {
+            fail std.sys.io(std.sys.IoKind.Denied, "failed to create/secure private runtime directory: ${parent}")
+        }
+    }
+    if std.sys.Fs.exists(sock_path) ?? false {
+        if !dms.services.can_unlink_own_socket(sock_path) {
+            fail std.sys.io(std.sys.IoKind.Denied, "refusing to unlink non-socket or unowned path: ${sock_path}")
+        }
+        std.sys.Fs.remove(sock_path)?
+    }
+    let listener = std.sys.Unix.listen_with_mode(sock_path, 16, 384)?
+    errdefer std.sys.Net.close_quiet(move listener)
+    std.sys.Net.set_nonblocking(listener, true)?
+    listener
+}

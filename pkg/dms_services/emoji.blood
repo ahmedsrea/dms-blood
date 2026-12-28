@@ -1,0 +1,62 @@
+namespace dms.services
+
+@derive(Eq, Show)
+pub struct EmojiEntry {
+    pub glyph: str
+    pub name: str
+    pub keywords: str
+}
+
+pub fn built_in_emojis() -> Vec<EmojiEntry> {
+    [
+        EmojiEntry { glyph: "😀", name: "grinning", keywords: "smile happy face joy" }
+        EmojiEntry { glyph: "😂", name: "joy", keywords: "laugh cry funny lol" }
+        EmojiEntry { glyph: "🔥", name: "fire", keywords: "hot flame lit burn" }
+        EmojiEntry { glyph: "🚀", name: "rocket", keywords: "launch ship fast deploy space" }
+        EmojiEntry { glyph: "✨", name: "sparkles", keywords: "magic clean shine star" }
+        EmojiEntry { glyph: "❤️", name: "heart", keywords: "love red like" }
+        EmojiEntry { glyph: "👍", name: "thumbsup", keywords: "ok yes approve good" }
+        EmojiEntry { glyph: "🎉", name: "tada", keywords: "party celebrate congrats" }
+        EmojiEntry { glyph: "🧠", name: "brain", keywords: "think smart idea mind" }
+        EmojiEntry { glyph: "⚡", name: "zap", keywords: "fast lightning bolt power" }
+        EmojiEntry { glyph: "🐛", name: "bug", keywords: "insect issue error debug" }
+        EmojiEntry { glyph: "🔧", name: "wrench", keywords: "fix tool config settings" }
+        EmojiEntry { glyph: "🔒", name: "lock", keywords: "secure security privacy key" }
+        EmojiEntry { glyph: "📦", name: "package", keywords: "box build release crate" }
+        EmojiEntry { glyph: "🎵", name: "music", keywords: "note audio sound song" }
+        EmojiEntry { glyph: "🌙", name: "moon", keywords: "night dark mode sleep" }
+        EmojiEntry { glyph: "☀️", name: "sun", keywords: "day light bright weather" }
+        EmojiEntry { glyph: "💻", name: "laptop", keywords: "code computer dev terminal" }
+        EmojiEntry { glyph: "✅", name: "check", keywords: "done pass ok verified" }
+        EmojiEntry { glyph: "❌", name: "cross", keywords: "no fail error cancel" }
+    ]
+}
+
+pub fn search_emoji(query: str, limit: u64) -> Vec<EmojiEntry> {
+    let q = query.trim()
+    let all = built_in_emojis()
+    if q.is_empty() {
+        if all.len() > limit {
+            all.truncate(limit)
+        }
+        return all
+    }
+    let scored: Vec<(i64, EmojiEntry)> = []
+    for item in move all {
+        let s1 = fuzzy_score(q, item.name)
+        let s2 = fuzzy_score(q, item.keywords)
+        let best = if s1 >= 0 { s1 * 2 + 20 } else { s2 }
+        if best >= 0 {
+            scored.push((best, move item))
+        }
+    }
+    scored.sort_by { a, b => b.0.cmp(a.0) }
+    let out: Vec<EmojiEntry> = []
+    for pair in move scored {
+        if out.len() >= limit {
+            break
+        }
+        out.push(move pair.1)
+    }
+    out
+}

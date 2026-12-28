@@ -1,0 +1,205 @@
+namespace dms.core
+
+priv struct StockSpec {
+    id: str
+    name: str
+    primary: Color
+    on_primary: Color
+    primary_container: Color
+    secondary: Color
+    surface: Color
+    on_surface: Color
+    surface_variant: Color
+    on_surface_variant: Color
+    outline: Color
+    c_lowest: Color
+    c_low: Color
+    c_mid: Color
+    c_high: Color
+    c_highest: Color
+}
+
+priv fn stock_spec_at(idx: u64) -> StockSpec {
+    match idx {
+        1 => StockSpec {
+            id: "blue", name: "Blue"
+            primary: Color.rgb(0x42, 0xa5, 0xf5), on_primary: Color.rgb(0, 0, 0)
+            primary_container: Color.rgb(0x0d, 0x47, 0xa1), secondary: Color.rgb(0x8a, 0xb4, 0xf8)
+            surface: Color.rgb(0x10, 0x14, 0x18), on_surface: Color.rgb(0xe0, 0xe2, 0xe8)
+            surface_variant: Color.rgb(0x42, 0x47, 0x4e), on_surface_variant: Color.rgb(0xc2, 0xc7, 0xcf)
+            outline: Color.rgb(0x8c, 0x91, 0x99)
+            c_lowest: Color.rgb(0x0c, 0x10, 0x14), c_low: Color.rgb(0x19, 0x1c, 0x20)
+            c_mid: Color.rgb(0x1d, 0x20, 0x24), c_high: Color.rgb(0x27, 0x2a, 0x2f)
+            c_highest: Color.rgb(0x32, 0x35, 0x3a)
+        }
+        2 => StockSpec {
+            id: "green", name: "Green"
+            primary: Color.rgb(0x4c, 0xaf, 0x50), on_primary: Color.rgb(0, 0, 0)
+            primary_container: Color.rgb(0x1b, 0x5e, 0x20), secondary: Color.rgb(0x81, 0xc9, 0x95)
+            surface: Color.rgb(0x10, 0x14, 0x0f), on_surface: Color.rgb(0xe0, 0xe4, 0xdb)
+            surface_variant: Color.rgb(0x42, 0x49, 0x40), on_surface_variant: Color.rgb(0xc2, 0xc9, 0xbd)
+            outline: Color.rgb(0x8c, 0x93, 0x88)
+            c_lowest: Color.rgb(0x0c, 0x10, 0x0b), c_low: Color.rgb(0x19, 0x1d, 0x17)
+            c_mid: Color.rgb(0x1d, 0x21, 0x1b), c_high: Color.rgb(0x27, 0x2b, 0x25)
+            c_highest: Color.rgb(0x32, 0x36, 0x30)
+        }
+        3 => StockSpec {
+            id: "orange", name: "Orange"
+            primary: Color.rgb(0xff, 0x6d, 0x00), on_primary: Color.rgb(0, 0, 0)
+            primary_container: Color.rgb(0x3e, 0x27, 0x23), secondary: Color.rgb(0xff, 0xb7, 0x4d)
+            surface: Color.rgb(0x1a, 0x12, 0x0e), on_surface: Color.rgb(0xf0, 0xdf, 0xd8)
+            surface_variant: Color.rgb(0x52, 0x44, 0x3d), on_surface_variant: Color.rgb(0xd7, 0xc2, 0xb9)
+            outline: Color.rgb(0xa0, 0x8d, 0x85)
+            c_lowest: Color.rgb(0x16, 0x0e, 0x0a), c_low: Color.rgb(0x23, 0x1a, 0x16)
+            c_mid: Color.rgb(0x27, 0x1e, 0x1a), c_high: Color.rgb(0x32, 0x28, 0x24)
+            c_highest: Color.rgb(0x3d, 0x33, 0x2e)
+        }
+        4 => StockSpec {
+            id: "red", name: "Red"
+            primary: Color.rgb(0xf4, 0x43, 0x36), on_primary: Color.rgb(0, 0, 0)
+            primary_container: Color.rgb(0x4a, 0x0e, 0x0e), secondary: Color.rgb(0xf2, 0x8b, 0x82)
+            surface: Color.rgb(0x1a, 0x11, 0x10), on_surface: Color.rgb(0xf1, 0xde, 0xdc)
+            surface_variant: Color.rgb(0x53, 0x43, 0x41), on_surface_variant: Color.rgb(0xd8, 0xc2, 0xbe)
+            outline: Color.rgb(0xa0, 0x8c, 0x89)
+            c_lowest: Color.rgb(0x16, 0x0d, 0x0c), c_low: Color.rgb(0x23, 0x19, 0x18)
+            c_mid: Color.rgb(0x27, 0x1d, 0x1c), c_high: Color.rgb(0x32, 0x28, 0x26)
+            c_highest: Color.rgb(0x3d, 0x32, 0x31)
+        }
+        5 => StockSpec {
+            id: "cyan", name: "Cyan"
+            primary: Color.rgb(0x00, 0xbc, 0xd4), on_primary: Color.rgb(0, 0, 0)
+            primary_container: Color.rgb(0x00, 0x4d, 0x5c), secondary: Color.rgb(0x4d, 0xd0, 0xe1)
+            surface: Color.rgb(0x0e, 0x14, 0x16), on_surface: Color.rgb(0xde, 0xe3, 0xe5)
+            surface_variant: Color.rgb(0x3f, 0x48, 0x4a), on_surface_variant: Color.rgb(0xbf, 0xc8, 0xca)
+            outline: Color.rgb(0x89, 0x92, 0x95)
+            c_lowest: Color.rgb(0x0a, 0x10, 0x12), c_low: Color.rgb(0x17, 0x1d, 0x1e)
+            c_mid: Color.rgb(0x1b, 0x21, 0x22), c_high: Color.rgb(0x25, 0x2b, 0x2c)
+            c_highest: Color.rgb(0x30, 0x36, 0x37)
+        }
+        6 => StockSpec {
+            id: "pink", name: "Pink"
+            primary: Color.rgb(0xe9, 0x1e, 0x63), on_primary: Color.rgb(0, 0, 0)
+            primary_container: Color.rgb(0x4a, 0x0e, 0x2f), secondary: Color.rgb(0xf8, 0xbb, 0xd9)
+            surface: Color.rgb(0x19, 0x11, 0x12), on_surface: Color.rgb(0xf0, 0xde, 0xe0)
+            surface_variant: Color.rgb(0x52, 0x43, 0x45), on_surface_variant: Color.rgb(0xd6, 0xc2, 0xc3)
+            outline: Color.rgb(0x9f, 0x8c, 0x8e)
+            c_lowest: Color.rgb(0x15, 0x0d, 0x0e), c_low: Color.rgb(0x22, 0x19, 0x1a)
+            c_mid: Color.rgb(0x26, 0x1d, 0x1e), c_high: Color.rgb(0x31, 0x28, 0x29)
+            c_highest: Color.rgb(0x3c, 0x32, 0x33)
+        }
+        7 => StockSpec {
+            id: "amber", name: "Amber"
+            primary: Color.rgb(0xff, 0xc1, 0x07), on_primary: Color.rgb(0, 0, 0)
+            primary_container: Color.rgb(0x4a, 0x3c, 0x00), secondary: Color.rgb(0xff, 0xe0, 0x82)
+            surface: Color.rgb(0x18, 0x15, 0x0d), on_surface: Color.rgb(0xed, 0xe4, 0xd3)
+            surface_variant: Color.rgb(0x4e, 0x47, 0x36), on_surface_variant: Color.rgb(0xd1, 0xc7, 0xb2)
+            outline: Color.rgb(0x9b, 0x92, 0x7f)
+            c_lowest: Color.rgb(0x14, 0x11, 0x09), c_low: Color.rgb(0x21, 0x1d, 0x14)
+            c_mid: Color.rgb(0x25, 0x21, 0x18), c_high: Color.rgb(0x30, 0x2c, 0x22)
+            c_highest: Color.rgb(0x3b, 0x37, 0x2c)
+        }
+        _ => StockSpec {
+            id: "purple", name: "Purple"
+            primary: Color.rgb(0xD0, 0xBC, 0xFF), on_primary: Color.rgb(0x38, 0x1E, 0x72)
+            primary_container: Color.rgb(0x4F, 0x37, 0x8B), secondary: Color.rgb(0xCC, 0xC2, 0xDC)
+            surface: Color.rgb(0x14, 0x12, 0x18), on_surface: Color.rgb(0xe6, 0xe0, 0xe9)
+            surface_variant: Color.rgb(0x49, 0x45, 0x4e), on_surface_variant: Color.rgb(0xca, 0xc4, 0xcf)
+            outline: Color.rgb(0x94, 0x8f, 0x99)
+            c_lowest: Color.rgb(0x10, 0x0e, 0x14), c_low: Color.rgb(0x1d, 0x1b, 0x20)
+            c_mid: Color.rgb(0x21, 0x1f, 0x24), c_high: Color.rgb(0x2b, 0x29, 0x2f)
+            c_highest: Color.rgb(0x36, 0x34, 0x3a)
+        }
+    }
+}
+
+priv fn ascii_eq_ignore_case(a: str, b: str) -> bool {
+    let alen = a.len()
+    if alen != b.len() {
+        return false
+    }
+    for i in 0..alen {
+        let ba = a.byte(i)
+        let bb = b.byte(i)
+        let ca = if ba >= 'A' && ba <= 'Z' { ba + 32 } else { ba }
+        let cb = if bb >= 'A' && bb <= 'Z' { bb + 32 } else { bb }
+        if ca != cb {
+            return false
+        }
+    }
+    true
+}
+
+pub fn stock_theme_names() -> Vec<str> {
+    ["purple", "blue", "green", "orange", "red", "cyan", "pink", "amber"]
+}
+
+pub fn stock_palette(name: str, is_light: bool, glass_opacity: f32) -> ThemePalette {
+    let idx: u64 = 0
+    for i in 0..8u64 {
+        let s = stock_spec_at(i)
+        if ascii_eq_ignore_case(name, s.id) {
+            idx = i
+            break
+        }
+    }
+    let spec = stock_spec_at(idx)
+    if is_light {
+        return ThemePalette.from_seed(spec.name, spec.primary, true, glass_opacity)
+    }
+    let alpha = std.f32.clamp(glass_opacity, 0.45, 1.0)
+    ThemePalette {
+        name: spec.name
+        is_light: false
+        primary: spec.primary
+        on_primary: spec.on_primary
+        primary_container: spec.primary_container
+        on_primary_container: spec.on_surface
+        secondary: spec.secondary
+        secondary_container: spec.c_high
+        tertiary: spec.secondary.lerp(Color.rgb(239, 184, 200), 0.45)
+        background: spec.surface
+        surface: spec.surface
+        on_surface: spec.on_surface
+        surface_variant: spec.surface_variant
+        on_surface_variant: spec.on_surface_variant
+        outline: spec.outline
+        outline_variant: spec.surface_variant
+        surface_container_lowest: spec.c_lowest
+        surface_container_low: spec.c_low
+        surface_container: spec.c_mid
+        surface_container_high: spec.c_high
+        surface_container_highest: spec.c_highest
+        error: Color.rgb(242, 184, 181)
+        on_error: Color.rgb(96, 20, 16)
+        warning: Color.rgb(255, 183, 77)
+        success: Color.rgb(129, 201, 149)
+        info: Color.rgb(138, 180, 248)
+        glass_surface: Color.rgb(22, 22, 26).lerp(spec.surface, 0.35).with_alpha(alpha)
+        glass_elevated: Color.rgb(32, 32, 38)
+            .lerp(spec.c_high, 0.35)
+            .with_alpha(std.f32.min(alpha + 0.05, 0.98))
+        glass_border: Color.rgba(255, 255, 255, 32)
+        glass_row_hover: Color.rgba(255, 255, 255, 16)
+        glass_row_selected: Color.rgba(255, 255, 255, 28)
+        glass_keycap_bg: Color.rgba(255, 255, 255, 22)
+    }
+}
+
+/// Resolve ThemePalette without any synchronous disk I/O when a cached dynamic seed is supplied.
+pub fn resolve_palette_with_seed(config: DmsConfig, cached_seed: Option<Color>) -> ThemePalette {
+    let opacity = config.theme.glass_opacity
+    match config.theme.mode {
+        .Dynamic => {
+            if cached_seed is .Some(seed) {
+                ThemePalette.from_seed("Dynamic", seed, config.theme.light_mode, opacity)
+            } else {
+                stock_palette(config.theme.stock_name, config.theme.light_mode, opacity)
+            }
+        }
+        .Custom => {
+            let seed = Color.from_hex(config.theme.custom_seed_hex) ?? Color.rgb(208, 188, 255)
+            ThemePalette.from_seed("Custom", seed, config.theme.light_mode, opacity)
+        }
+        .Stock => stock_palette(config.theme.stock_name, config.theme.light_mode, opacity)
+    }
+}

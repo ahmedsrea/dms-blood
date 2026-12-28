@@ -1,0 +1,243 @@
+namespace dms.services
+
+test "niri event stream json updates workspaces windows overview and layouts" {
+    let st = NiriState.new()
+    let ws_ev = """
+        {"WorkspacesChanged":{"workspaces":[{"id":1,"idx":1,"name":"code","output":"DP-1","is_active":true,"is_focused":true,"is_urgent":false},{"id":2,"idx":2,"output":"DP-1","is_active":false,"is_focused":false,"is_urgent":false}]}}
+        """
+    assert apply_niri_event_json(mut st, ws_ev)
+    assert st.workspaces.len() == 2
+    assert st.workspaces[0].is_active
+
+    let act_ev = "{\"WorkspaceActivated\":{\"id\":2,\"focused\":true}}"
+    assert apply_niri_event_json(mut st, act_ev)
+    assert !st.workspaces[0].is_active
+    assert st.workspaces[1].is_active
+    assert st.workspaces[1].is_focused
+
+    let win_ev = "{\"WindowsChanged\":{\"windows\":[{\"id\":10,\"title\":\"Ghostty\",\"app_id\":\"com.mitchellh.ghostty\",\"workspace_id\":2,\"is_focused\":true}]}}"
+    assert apply_niri_event_json(mut st, win_ev)
+    let .Some(focused) = st.focused_window() else {
+        assert false
+        return
+    }
+    assert focused.title == "Ghostty"
+
+    let kl_ev = "{\"KeyboardLayoutsChanged\":{\"keyboard_layouts\":{\"names\":[\"English (US)\",\"Arabic\"],\"current_idx\":1}}}"
+    assert apply_niri_event_json(mut st, kl_ev)
+    assert st.current_keyboard_layout_short() == "AR"
+
+    let ov_ev = "{\"OverviewOpenedOrClosed\":{\"is_open\":true}}"
+    assert apply_niri_event_json(mut st, ov_ev)
+    assert st.in_overview
+}
+
+test "desktop entry parser strips field codes and filters hidden apps" {
+    let raw = """
+        [Desktop Entry]
+        Type=Application
+        Name=Firefox Web Browser
+        GenericName=Web Browser
+        Exec=/usr/bin/firefox %u
+        Icon=firefox
+        Keywords=web;browser;internet;
+        """
+    let .Some(app) = parse_desktop_entry("firefox", "/usr/share/applications/firefox.desktop", raw) else {
+        assert false
+        return
+    }
+    assert app.name == "Firefox Web Browser"
+    assert app.exec == "/usr/bin/firefox"
+
+    let hidden = """
+        [Desktop Entry]
+        Type=Application
+        Name=Helper
+        Exec=/usr/bin/helper
+        NoDisplay=true
+        """
+    assert parse_desktop_entry("helper", "/tmp/h.desktop", hidden) == .None
+}
+
+test "fuzzy matcher ranks exact prefix and favorites highest" {
+    let apps: Vec<DesktopApp> = [
+        DesktopApp { id: "firefox", name: "Firefox", exec: "firefox" }
+        DesktopApp { id: "files", name: "Files", exec: "nautilus" }
+        DesktopApp { id: "ghostty", name: "Ghostty", exec: "ghostty" }
+    ]
+    let favs: Vec<str> = ["firefox"]
+    let res = search_apps(apps, "fi", favs, 10)
+    assert res.len() == 2
+    assert apps[res[0].app_index].id == "firefox"
+}
+
+test "calculator evaluates precedence parentheses and rejects division by zero" {
+    let .Some(v1) = evaluate_expression("2 + 3 * 4") else {
+        assert false
+        return
+    }
+    assert format_calc_result(v1) == "14"
+
+    let .Some(v2) = evaluate_expression("= (10 - 2) ^ 2 / 4") else {
+        assert false
+        return
+    }
+    assert format_calc_result(v2) == "16"
+
+    assert evaluate_expression("1 / 0") == .None
+    assert evaluate_expression("firefox") == .None
+}
+
+test "emoji search clipboard dedup wpctl and notification lifecycle" {
+    let emojis = search_emoji("rock", 5)
+    assert emojis.len() >= 1
+    assert emojis[0].name == "rocket"
+
+    assert parse_wpctl_volume("Volume: 0.75") == .Some((75u8, false))
+    assert parse_wpctl_volume("Volume: 0.40 [MUTED]") == .Some((40u8, true))
+
+    let clip = ClipboardHistory.new(4)
+    clip.push("hello", 1)
+    clip.push("world", 2)
+    clip.push("hello", 3)
+    assert clip.items.len() == 2
+    assert clip.items[0].text == "hello"
+
+    let notifs = NotificationStore.new()
+    let id1 = notifs.push("Niri", "Welcome", "Blood shell ready", .Normal, 1000)
+    assert notifs.unread_count() == 1
+    assert notifs.dismiss(id1)
+    assert notifs.unread_count() == 0
+}
+
+test "sysfs battery and brightness parsers handle valid and invalid inputs" {
+    let .Some(bat) = parse_battery_fields("Battery\n", "82\n", "Charging\n") else {
+        assert false
+        return
+    }
+    assert bat.percent == 82
+    assert bat.charging
+    assert parse_battery_fields("Mains\n", "100\n", "Full\n") == .None
+
+    let .Some(br) = parse_brightness_fields("intel_backlight", "500\n", "1000\n") else {
+        assert false
+        return
+    }
+    assert br.device == "intel_backlight"
+    assert std.f32.abs(br.percent - 0.5) < 0.01
+    assert parse_brightness_fields("bad", "10", "0") == .None
+
+    // Peripheral device-scoped battery (e.g. wireless mouse) must be filtered out
+    assert parse_battery_sysfs(BatterySysfsFields { kind: "Battery\n", scope: "Device\n", capacity: "40\n", status: "Discharging\n" }) == .None
+    assert parse_battery_sysfs(BatterySysfsFields { kind: "Battery\n", scope: "System\n", capacity: "85\n", status: "Discharging\n" }) is .Some(_)
+}
+
+test "desktop exec tokenizer handles quotes, escapes, and valid vs literal percent codes" {
+    let argv = tokenize_desktop_exec("env FOO=\"hello world\" /usr/bin/app --fmt=%Y --pct=100%% %U")
+    assert argv.len() == 5
+    assert argv[0] == "env"
+    assert argv[1] == "FOO=hello world"
+    assert argv[2] == "/usr/bin/app"
+    assert argv[3] == "--fmt=%Y"
+    assert argv[4] == "--pct=100%"
+
+    assert parse_wpctl_volume("Volume:   0.85\t[MUTED]") == .Some((85u8, true))
+
+    let clip = ClipboardHistory.new(4)
+    clip.push("  alpha  ", 1)
+    clip.push("alpha", 2)
+    assert clip.items.len() == 1
+    assert clip.items[0].text == "alpha"
+
+    // Calculator unary minus vs exponentiation precedence (-2^2 = -4, (-2)^2 = 4, 2^-3 = 0.125)
+    assert evaluate_expression("-2^2") == .Some(-4.0)
+    assert evaluate_expression("(-2)^2") == .Some(4.0)
+    assert evaluate_expression("2^-3") == .Some(0.125)
+
+    // %c and %k desktop field code expansion
+    let ctx_argv = tokenize_desktop_exec_with_context("/usr/bin/app --name %c --file %k", "Demo", "/usr/share/applications/demo.desktop")
+    assert ctx_argv.len() == 5
+    assert ctx_argv[2] == "Demo"
+    assert ctx_argv[4] == "/usr/share/applications/demo.desktop"
+
+    // Niri WindowUrgencyChanged event handling
+    let ns = NiriState.new()
+    assert apply_niri_event_json(mut ns, "{\"WindowsChanged\":{\"windows\":[{\"id\":7,\"title\":\"Term\",\"app_id\":\"foot\",\"is_focused\":false,\"is_urgent\":false}]}}")
+    assert apply_niri_event_json(mut ns, "{\"WindowUrgencyChanged\":{\"id\":7,\"urgent\":true}}")
+    let .Some(w7) = ns.windows.get_view(7) else { assert false; return }
+    assert w7.is_urgent
+
+    // Calculator depth limit rejects deeply nested expressions without overflowing the stack
+    let deep = std.bytes.Bytes.with_capacity(200)
+    for _ in 0..80u64 { deep.push_byte('(') }
+    deep.push_byte('1')
+    for _ in 0..80u64 { deep.push_byte(')') }
+    assert evaluate_expression(deep.to_str() ?? "") == .None
+
+    // Single-expansion Exec=: `%%f` yields literal `%f` in `exec_argv`
+    let pct_raw = """
+        [Desktop Entry]
+        Type=Application
+        Name=FmtApp
+        Exec=/usr/bin/fmt --arg=%%f %u
+        """
+    let .Some(fmt_app) = parse_desktop_entry("fmt", "/tmp/fmt.desktop", pct_raw) else {
+        assert false
+        return
+    }
+    assert fmt_app.exec_argv.len() == 2
+    assert fmt_app.exec_argv[1] == "--arg=%f"
+
+    // Full battery should not report charging=true
+    let .Some(full_bat) = parse_battery_fields("Battery\n", "100\n", "Full\n") else {
+        assert false
+        return
+    }
+    assert !full_bat.charging
+}
+
+test "network proc/net/dev, resolv.conf, dns preset, and nmcli parsers" {
+    let dev_raw = """
+    Inter-|   Receive                                                |  Transmit
+     face |bytes    packets errs drop fifo frame compressed multicast|bytes    packets errs drop fifo colls carrier compressed
+        lo: 10000 50 0 0 0 0 0 0 10000 50 0 0 0 0 0 0
+     wlan0: 524288 400 0 0 0 0 0 0 131072 200 0 0 0 0 0 0
+    """
+    let .Some(st) = parse_proc_net_dev(dev_raw, "") else {
+        assert false
+        return
+    }
+    assert st.iface == "wlan0"
+    assert st.rx_bytes == 524288
+    assert st.tx_bytes == 131072
+
+    let resolv_raw = """
+    # Generated by NetworkManager
+    nameserver 1.1.1.1
+    nameserver 1.0.0.1
+    nameserver 1.1.1.1
+    """
+    let servers = parse_resolv_conf(resolv_raw)
+    assert servers.len() == 2
+    assert detect_dns_preset(servers) == "cloudflare"
+    assert detect_dns_preset(["9.9.9.9"]) == "quad9"
+    assert detect_dns_preset(["8.8.8.8"]) == "google"
+    assert detect_dns_preset(["94.140.14.14"]) == "adguard"
+    assert detect_dns_preset(["192.168.1.1"]) == "auto"
+
+    let wifi_raw = """
+    :Office:45:WPA2
+    *:Home\\:5G:92:WPA2
+    :Office:78:WPA2
+    """
+    let nets = parse_nmcli_wifi_list(wifi_raw)
+    assert nets.len() == 2
+    assert nets[0].active
+    assert nets[0].ssid == "Home:5G"
+    assert nets[1].ssid == "Office"
+    assert nets[1].signal == 78
+
+    assert fmt_bytes_compact(512) == "512B"
+    assert fmt_bytes_compact(2048) == "2K"
+    assert fmt_bytes_compact(1_572_864) == "1.5M"
+}

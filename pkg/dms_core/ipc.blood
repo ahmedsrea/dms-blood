@@ -1,0 +1,122 @@
+namespace dms.core
+
+@derive(Eq, Show, std.Json)
+pub enum OsdPayload {
+    Volume { percent: u8, muted: bool }
+    Mic { percent: u8, muted: bool }
+    Brightness { percent: u8 }
+    CapsLock { active: bool }
+    KeyboardLayout { name: str }
+    Message { title: str, subtitle: Option<str> }
+}
+
+@derive(Eq, Show, std.Json)
+pub enum IpcRequest {
+    ToggleLauncher
+    OpenLauncher { clipboard: bool }
+    ToggleControlCenter
+    ToggleNotifications
+    ToggleClipboard
+    ToggleWallpaperPicker
+    NextWallpaper
+    PrevWallpaper
+    RandomWallpaper
+    ToggleWindowSwitcher
+    WindowSwitcherNext
+    WindowSwitcherPrev
+    Dmenu { prompt: Option<str>, items: Vec<str> }
+    ToggleSettings
+    TogglePowerMenu
+    Lock
+    VolumeUp
+    VolumeDown
+    VolumeMute
+    MicMute
+    BrightnessUp
+    BrightnessDown
+    MediaPlayPause
+    MediaNext
+    MediaPrev
+    ShowOsd { payload: OsdPayload }
+    SetTheme { name: str }
+    SetLauncherStyle { style: str }
+    ToggleLightMode
+    SetWallpaper { path: str }
+    ReloadConfig
+    Status
+    Quit
+}
+
+@derive(Eq, Show, std.Json)
+pub enum IpcResponse {
+    Ok { message: Option<str> }
+    Error { message: str }
+    DmenuSelection { selected: Option<str> }
+    Status {
+        version: str
+        rss_kb: u64
+        theme: str
+        launcher_style: str
+        locked: bool
+        workspaces: u64
+        notifications: u64
+    }
+}
+
+priv fn is_safe_runtime_dir(path: str) -> bool needs { std.sys.Fs } {
+    let st = try { std.sys.Fs.lstat(path)? } catch {
+        std.sys.IoError { .. } => return false
+    }
+    if !(st.kind is .Dir) {
+        return false
+    }
+    // Reject world/group-writable or non-0700 directories on POSIX hosts (mode != 0).
+    if st.mode != 0u16 && (st.mode & 0o077u16) != 0u16 {
+        return false
+    }
+    true
+}
+
+/// Resolve the user-private IPC socket path, validating that the parent runtime dir is a non-symlink private directory.
+pub fn socket_path() -> str needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var("XDG_RUNTIME_DIR") is .Some(runtime) {
+        let rt = runtime.trim()
+        if !rt.is_empty() && rt.starts_with("/") && is_safe_runtime_dir(rt) {
+            return std.path.join(rt, "dms-blood.sock")
+        }
+    }
+    let dir = std.path.join(DmsConfig.cache_dir(), "run")
+    let created = try {
+        std.sys.Fs.make_dir_all(dir)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if created && is_safe_runtime_dir(dir) {
+        std.path.join(dir, "dms-blood.sock")
+    } else {
+        std.path.join(DmsConfig.cache_dir(), "dms-blood.sock")
+    }
+}
+
+/// Parse RSS in KiB from Linux `/proc/self/statm` text and page size in bytes.
+pub fn parse_rss_kb_from_statm(statm: str, page_size: u64) -> u64 {
+    let parts = statm.trim().split(" ")
+    if parts.len() < 2 {
+        return 0
+    }
+    let pages = std.num.parse_u64(parts[1]) ?? 0
+    (pages * page_size) / 1024
+}
+
+/// Read current process RSS in KiB using Blood's OS-accurate `std.perf.rss_bytes()` (handles 4K/16K/64K pages),
+/// falling back to `/proc/self/statm` only when unavailable.
+pub fn current_rss_kb() -> u64 needs { std.sys.Fs } {
+    if std.perf.rss_bytes() is .Some(bytes) {
+        return bytes / 1024
+    }
+    let raw = try { std.sys.Fs.read_text("/proc/self/statm")? } catch {
+        std.sys.IoError { .. } | std.Malformed => return 0
+    }
+    parse_rss_kb_from_statm(raw, 4096)
+}

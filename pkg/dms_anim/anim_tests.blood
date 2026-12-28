@@ -1,0 +1,95 @@
+namespace dms.anim
+
+@budget(max_heap_allocs: 0)
+priv fn run_spring_zero_alloc() -> f32 {
+    let s = Spring.new(0.0, SPRING_BALANCED)
+    s.set_target(100.0, true)
+    for _ in 0..120u64 {
+        let _ = s.step(1.0 / 120.0)
+    }
+    s.value
+}
+
+test "spring settles cleanly to target" {
+    let s = Spring.new(0.0, SPRING_BALANCED)
+    s.set_target(100.0, true)
+    let frames: u64 = 0
+    while s.step(1.0 / 120.0) && frames < 600 {
+        frames += 1
+    }
+    assert !s.is_active()
+    assert std.f32.abs(s.value - 100.0) < 0.01
+    assert frames > 10 && frames < 240
+}
+
+test "spring handles large dt without exploding" {
+    let s = Spring.new(0.0, SPRING_SNAPPY)
+    s.set_target(1.0, true)
+    for _ in 0..30u64 {
+        let _ = s.step(0.25)
+        assert std.f32.is_finite(s.value)
+        assert std.f32.abs(s.value) < 5.0
+    }
+}
+
+test "disabled animation snaps immediately" {
+    let s = Spring.new(0.0, SPRING_EXPRESSIVE)
+    s.set_target(42.0, false)
+    assert !s.is_active()
+    assert s.value == 42.0
+}
+
+test "spring stepping uses zero heap allocations" {
+    let v = run_spring_zero_alloc()
+    assert std.f32.abs(v - 100.0) < 1.0
+}
+
+test "animated color transitions and settles" {
+    let c = AnimatedColor.new(dms.core.Color.rgb(0, 0, 0), SPRING_SNAPPY)
+    c.set_target(dms.core.Color.rgb(200, 100, 50), true)
+    assert c.is_active()
+    let frames: u64 = 0
+    while c.step(1.0 / 120.0) && frames < 600 {
+        frames += 1
+    }
+    assert !c.is_active()
+    assert c.current() == dms.core.Color.rgb(200, 100, 50)
+}
+
+test "m3 easing curves are bounded and monotonic" {
+    let e0 = m3_emphasized_decelerate(0.0)
+    let e1 = m3_emphasized_decelerate(0.5)
+    let e2 = m3_emphasized_decelerate(1.0)
+    assert std.f32.abs(e0) < 0.001
+    assert e1 > 0.5 && e1 < 1.0
+    assert std.f32.abs(e2 - 1.0) < 0.001
+    assert m3_standard(0.5) > 0.5
+}
+
+test "analytic spring is unconditionally stable across all sanitized extremes" {
+    let ks: [f32; 3] = [100.0, 600.0, 2000.0]
+    let cs: [f32; 3] = [5.0, 50.0, 200.0]
+    let ms: [f32; 3] = [0.2, 1.0, 5.0]
+    let dts: [f32; 3] = [0.004, 0.0167, 0.1]
+    for ki in 0..3u64 {
+        for ci in 0..3u64 {
+            for mi in 0..3u64 {
+                for di in 0..3u64 {
+                    let s = Spring.new(0.0, SpringParams {
+                        stiffness: ks[ki]
+                        damping: cs[ci]
+                        mass: ms[mi]
+                        epsilon: 0.004
+                    })
+                    s.set_target(1.0, true)
+                    for _ in 0..120u64 {
+                        let _ = s.step(dts[di])
+                        assert std.f32.is_finite(s.value)
+                        assert std.f32.is_finite(s.velocity)
+                        assert std.f32.abs(s.value) < 3.0
+                    }
+                }
+            }
+        }
+    }
+}

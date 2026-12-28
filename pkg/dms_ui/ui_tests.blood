@@ -1,0 +1,112 @@
+namespace dms.ui
+
+test "rect geometry contains inset and centers" {
+    let r = Rect.new(10.0, 20.0, 100.0, 40.0)
+    assert r.contains(10.0, 20.0)
+    assert r.contains(60.0, 40.0)
+    assert !r.contains(111.0, 40.0)
+    assert r.center_x() == 60.0
+    assert r.center_y() == 40.0
+    let inner = r.inset(5.0)
+    assert inner == Rect.new(15.0, 25.0, 90.0, 30.0)
+}
+
+test "pixmap sdf rounded rect fills interior and trims corners" {
+    let pm = Pixmap.new(40, 40)
+    pm.clear(dms.core.COLOR_TRANSPARENT)
+    pm.fill_rounded_rect(Rect.new(4.0, 4.0, 32.0, 32.0), 10.0, dms.core.Color.rgb(208, 188, 255))
+
+    // Center pixel must be fully opaque target color
+    let center = pm.get_pixel(20, 20)
+    assert (center >> 24) == 255
+    assert ((center >> 16) & 255) == 208
+
+    // Extreme corner outside rounded radius must remain transparent
+    let corner = pm.get_pixel(4, 4)
+    assert (corner >> 24) == 0
+}
+
+test "hit map returns topmost overlapping target" {
+    let hm = HitMap.new()
+    hm.push("backdrop", Rect.new(0.0, 0.0, 200.0, 200.0))
+    hm.push("button", Rect.new(40.0, 40.0, 60.0, 30.0))
+
+    assert hm.hit_test(50.0, 50.0) == .Some("button")
+    assert hm.hit_test(10.0, 10.0) == .Some("backdrop")
+    assert hm.hit_test(250.0, 10.0) == .None
+
+    hm.clear()
+    assert hm.hit_test(50.0, 50.0) == .None
+}
+
+test "widgets icons text and ppm output render pixels cleanly" {
+    provide { FontNative } {
+        let pal = dms.core.stock_palette("purple", false, 0.90)
+        let pm = Pixmap.new(160, 48)
+        pm.clear(pal.background)
+        draw_glass_panel(mut pm, Rect.new(4.0, 4.0, 152.0, 40.0), 12.0, pal)
+        draw_icon(mut pm, .Search, Rect.new(12.0, 12.0, 24.0, 24.0), pal.primary)
+        draw_toggle_switch(mut pm, Rect.new(104.0, 14.0, 40.0, 20.0), 1.0, pal)
+        pm.draw_text("DMS", 42.0, 17.0, 60.0, 14.0, pal.on_surface, .Left)
+
+        let ppm = pm.to_ppm()
+        assert ppm.len() > 160u64 * 48u64 * 3u64
+        assert ppm.view_of()[0] == 'P'
+        assert ppm.view_of()[1] == '6'
+    }
+}
+
+test "freetype font renderer measures and renders crisp text" {
+    provide { FontNative } {
+        let w = measure_text_ft("Hello Blood", 16.0, true)
+        assert w > 40.0 && w < 200.0
+        let pm = Pixmap.new(200, 48)
+        pm.clear(dms.core.Color.rgb(20, 18, 24))
+        pm.draw_text_ft("Hello Blood", Rect.new(0.0, 0.0, 200.0, 48.0), 16.0, true, dms.core.COLOR_WHITE, .Center)
+        let lit: u64 = 0
+        for i in 0..pm.pixels.len() {
+            let r = (pm.pixels[i] >> 16) & 255
+            if r > 60 { lit += 1 }
+        }
+        assert lit > 40
+    }
+}
+
+test "pixmap caps huge dimensions and zero-value slider draws no primary fill" {
+    provide { FontNative } {
+        let huge = Pixmap.new(999_999, 999_999)
+        assert huge.width <= MAX_PIXMAP_DIM
+        assert huge.width.to_u64() * huge.height.to_u64() <= MAX_PIXMAP_PIXELS
+
+        let pal = dms.core.stock_palette("purple", false, 0.90)
+        let pm = Pixmap.new(120, 24)
+        pm.clear(dms.core.COLOR_BLACK)
+        draw_slider(mut pm, Rect.new(10.0, 4.0, 100.0, 16.0), 0.0, pal)
+        // Track center at x=30 must NOT have primary purple fill when value == 0
+        let px = pm.get_pixel(30, 12)
+        let pr = (px >> 16) & 255
+        assert pr < 120
+    }
+}
+
+test "wallpaper png save load and dynamic seed extraction roundtrip" {
+    provide { FontNative } {
+        let src = Pixmap.new(32, 32)
+        src.clear(dms.core.Color.rgb(0, 188, 212))
+        let path = "/tmp/dms-blood-test-wall.png"
+        assert src.save_png(path)
+
+        let dst = Pixmap.new(64, 36)
+        assert dst.load_wallpaper(path, .Cover)
+        let center = dst.get_pixel(32, 18)
+        let cg = (center >> 8) & 255
+        let cb = center & 255
+        assert cg > 170 && cb > 195
+
+        let .Some(seed) = extract_wallpaper_seed(path) else {
+            assert false
+            return
+        }
+        assert seed.b > 180 && seed.g > 150 && seed.r < 40
+    }
+}

@@ -1,0 +1,747 @@
+namespace dms.greeter
+
+pub const GREETER_VERSION: str = "0.2.0"
+pub const MAX_VISIBLE_SESSIONS: u64 = 5
+
+@derive(Eq, Show)
+pub enum GreeterAction {
+    StartAuth { username: str, password: str, session: SessionEntry }
+    CancelAuth
+    Power { action: dms.services.PowerAction }
+}
+
+pub struct GreeterApp {
+    pub preview: bool
+    pub cfg: dms.core.DmsConfig
+    pub palette: dms.core.ThemePalette
+    pub dynamic_seed: Option<dms.core.Color> = .None
+    pub hostname: str
+    pub battery: Option<dms.services.BatteryState>
+    pub users: Vec<str>
+    pub user_idx: u64 = 0
+    pub sessions: Vec<SessionEntry>
+    pub session_idx: u64 = 0
+    pub session_menu_open: bool = false
+    pub session_scroll: u64 = 0
+    pub password: str = ""
+    pub authenticating: bool = false
+    pub auth_cancelling: bool = false
+    pub pending_auth_user: Option<str> = .None
+    pub pending_auth_session_id: Option<str> = .None
+    pub status_msg: Option<str> = .None
+    pub is_error: bool = false
+    pub pending_power: Option<dms.services.PowerAction> = .None
+    pub hovered: Option<str> = .None
+    pub enter_spring: dms.anim.Spring
+    pub menu_spring: dms.anim.Spring
+    pub shake_spring: dms.anim.Spring
+    pub quit_requested: bool = false
+    pub pending_actions: Vec<GreeterAction> = []
+}
+
+pub fn GreeterApp.new(
+    preview: bool,
+    move cfg: dms.core.DmsConfig,
+    hostname: str,
+    battery: Option<dms.services.BatteryState>,
+    move users: Vec<str>,
+    move sessions: Vec<SessionEntry>,
+    last: LastChoice,
+) -> GreeterApp {
+    let palette = dms.core.resolve_palette_with_seed(cfg, .None)
+    let user_idx: u64 = 0
+    if last.username is .Some(lu) {
+        for i in 0..users.len() {
+            if users[i] == lu { user_idx = i; break }
+        }
+    }
+    let session_idx: u64 = 0
+    if last.session_id is .Some(ls) {
+        for i in 0..sessions.len() {
+            if sessions[i].id == ls { session_idx = i; break }
+        }
+    }
+
+    let enter_spring = dms.anim.Spring.new(0.0, dms.anim.SPRING_BALANCED)
+    enter_spring.set_target(1.0, cfg.animations.enabled)
+    let shake_params = dms.anim.SpringParams {
+        stiffness: 1200.0
+        damping: 22.0
+        mass: 1.0
+        epsilon: 0.05
+    }
+
+    GreeterApp {
+        preview
+        cfg: move cfg
+        palette
+        hostname: hostname.clone()
+        battery: battery.clone()
+        users: move users
+        user_idx
+        sessions: move sessions
+        session_idx
+        enter_spring
+        menu_spring: dms.anim.Spring.new(0.0, dms.anim.SPRING_SNAPPY)
+        shake_spring: dms.anim.Spring.new(0.0, shake_params)
+    }
+}
+
+pub fn GreeterApp.set_dynamic_seed(mut app: GreeterApp, seed: Option<dms.core.Color>) {
+    app.dynamic_seed = seed
+    app.palette = dms.core.resolve_palette_with_seed(app.cfg, app.dynamic_seed)
+}
+
+pub fn GreeterApp.take_actions(mut app: GreeterApp) -> Vec<GreeterAction> {
+    std.mem.take(mut app.pending_actions)
+}
+
+pub fn GreeterApp.current_user(app: GreeterApp) -> str {
+    app.users.get_cloned(app.user_idx) ?? "user"
+}
+
+pub fn GreeterApp.current_session(app: GreeterApp) -> SessionEntry {
+    if app.sessions.is_empty() {
+        return SessionEntry {
+            id: "niri-dms-blood"
+            name: "Niri (DMS-Blood)"
+            badge: "Blood Shell"
+            cmd: ["/usr/local/bin/dms-blood-session"]
+            env: []
+        }
+    }
+    let idx = if app.session_idx < app.sessions.len() { app.session_idx } else { 0 }
+    app.sessions[idx].clone()
+}
+
+pub fn GreeterApp.toggle_session_menu(mut app: GreeterApp) {
+    app.session_menu_open = !app.session_menu_open
+    if app.session_menu_open {
+        // Keep active session visible in scroll window
+        if app.session_idx >= app.session_scroll + MAX_VISIBLE_SESSIONS {
+            app.session_scroll = app.session_idx - MAX_VISIBLE_SESSIONS + 1
+        } else if app.session_idx < app.session_scroll {
+            app.session_scroll = app.session_idx
+        }
+    }
+    app.menu_spring.set_target(if app.session_menu_open { 1.0 } else { 0.0 }, app.cfg.animations.enabled)
+}
+
+pub fn GreeterApp.trigger_error(mut app: GreeterApp, msg: str) {
+    app.authenticating = false
+    app.auth_cancelling = false
+    app.pending_auth_user = .None
+    app.pending_auth_session_id = .None
+    app.is_error = true
+    app.status_msg = .Some(msg.clone())
+    app.shake_spring.snap(0.0)
+    app.shake_spring.impulse(560.0)
+}
+
+pub fn GreeterApp.tick(mut app: GreeterApp, dt: f32) -> bool {
+    let a1 = app.enter_spring.step(dt)
+    let a2 = app.menu_spring.step(dt)
+    let a3 = app.shake_spring.step(dt)
+    if !app.session_menu_open && app.menu_spring.value <= 0.025 {
+        app.menu_spring.snap(0.0)
+    }
+    a1 || a2 || a3
+}
+
+pub fn GreeterApp.submit_preview_login(mut app: GreeterApp) {
+    if app.password.is_empty() {
+        app.trigger_error("Enter any password to test login (preview mode)")
+        return
+    }
+    let user = app.current_user()
+    let sess = app.current_session()
+    app.password = ""
+    app.is_error = false
+    app.authenticating = false
+    app.status_msg = .Some("Preview OK — would boot '${sess.name}' for ${user}")
+}
+
+/// Begin login flow (captures immutable submitted user/session, sets `authenticating = true`, and queues async greetd worker!).
+pub fn GreeterApp.begin_submit(mut app: GreeterApp) {
+    if app.authenticating {
+        return
+    }
+    if app.preview {
+        app.submit_preview_login()
+        return
+    }
+    if app.password.is_empty() {
+        app.trigger_error("Enter your password")
+        return
+    }
+    let user = app.current_user()
+    let sess = app.current_session()
+    let pw = std.mem.take(mut app.password)
+    app.session_menu_open = false
+    app.menu_spring.set_target(0.0, app.cfg.animations.enabled)
+    app.authenticating = true
+    app.auth_cancelling = false
+    app.pending_auth_user = .Some(user.clone())
+    app.pending_auth_session_id = .Some(sess.id.clone())
+    app.is_error = false
+    app.status_msg = .Some("Authenticating ${user}...")
+    app.pending_actions.push(.StartAuth {
+        username: move user
+        password: move pw
+        session: move sess
+    })
+}
+
+pub fn GreeterApp.scroll_sessions(mut app: GreeterApp, delta: i32) -> bool {
+    if !app.session_menu_open || app.sessions.len() <= MAX_VISIBLE_SESSIONS {
+        return false
+    }
+    let max_scroll = app.sessions.len() - MAX_VISIBLE_SESSIONS
+    if delta > 0 && app.session_scroll < max_scroll {
+        app.session_scroll += 1
+        return true
+    } else if delta < 0 && app.session_scroll > 0 {
+        app.session_scroll -= 1
+        return true
+    }
+    false
+}
+
+/// Full keyboard accessibility: session/user navigation, BackSpace, Return submit, Escape cancel/close.
+pub fn GreeterApp.handle_key(
+    mut app: GreeterApp,
+    keysym: u32,
+    utf8: str,
+    mods: dms.wayland.KeyModifiers,
+) -> bool {
+    if keysym == 0xff1b {
+        // Escape: request cancellation of in-flight auth (staying locked until worker exits), close menu, or quit preview
+        if app.authenticating {
+            if !app.auth_cancelling {
+                app.auth_cancelling = true
+                app.status_msg = .Some("Cancelling...")
+                app.pending_actions.push(.CancelAuth)
+            }
+            return true
+        }
+        if app.session_menu_open {
+            app.toggle_session_menu()
+            return true
+        }
+        if app.preview {
+            app.quit_requested = true
+            return true
+        }
+        return false
+    }
+    if app.authenticating {
+        return false
+    }
+    if keysym == 0xffbf {
+        // F2 toggles session picker
+        app.toggle_session_menu()
+        return true
+    }
+    if keysym == 0xffc0 || ((keysym == 0xff09 || keysym == 0xfe20) && !app.session_menu_open) {
+        // F3 / Tab / Shift+Tab cycles user when session menu is closed; clear password & error so prior user's pw cannot be resubmitted!
+        if app.users.len() > 1 {
+            if keysym == 0xfe20 || mods.shift {
+                app.user_idx = if app.user_idx == 0 { app.users.len() - 1 } else { app.user_idx - 1 }
+            } else {
+                app.user_idx = (app.user_idx + 1) % app.users.len()
+            }
+            app.password = ""
+            app.is_error = false
+            app.status_msg = .None
+            return true
+        }
+        return false
+    }
+    if app.session_menu_open {
+        if keysym == 0xff52 && !app.sessions.is_empty() {
+            // Up arrow in session menu
+            app.session_idx = if app.session_idx == 0 { app.sessions.len() - 1 } else { app.session_idx - 1 }
+            if app.session_idx < app.session_scroll { app.session_scroll = app.session_idx }
+            if app.session_idx >= app.session_scroll + MAX_VISIBLE_SESSIONS {
+                app.session_scroll = app.session_idx - MAX_VISIBLE_SESSIONS + 1
+            }
+            return true
+        }
+        if keysym == 0xff54 && !app.sessions.is_empty() {
+            // Down arrow in session menu
+            app.session_idx = (app.session_idx + 1) % app.sessions.len()
+            if app.session_idx < app.session_scroll { app.session_scroll = app.session_idx }
+            if app.session_idx >= app.session_scroll + MAX_VISIBLE_SESSIONS {
+                app.session_scroll = app.session_idx - MAX_VISIBLE_SESSIONS + 1
+            }
+            return true
+        }
+        if keysym == 0xff0d || keysym == 0xff8d {
+            // Return / KP_Enter confirms highlighted session
+            app.toggle_session_menu()
+            return true
+        }
+        return false
+    }
+    if keysym == 0xff08 {
+        if !app.password.is_empty() {
+            if mods.ctrl {
+                app.password = ""
+            } else {
+                let n = app.password.floor_char_boundary(app.password.len() - 1)
+                let cut: view str = app.password[0..n]
+                app.password = cut.to_owned()
+            }
+            app.is_error = false
+            app.status_msg = .None
+            return true
+        }
+        return false
+    }
+    if (keysym == 0x75 || keysym == 0x55) && mods.ctrl {
+        // Ctrl+U clears password field quickly
+        if !app.password.is_empty() {
+            app.password = ""
+            app.is_error = false
+            app.status_msg = .None
+            return true
+        }
+        return false
+    }
+    if keysym == 0xff0d || keysym == 0xff8d {
+        app.begin_submit()
+        return true
+    }
+    if !utf8.is_empty() && !mods.ctrl && !mods.alt && !mods.super_key {
+        app.password.push(utf8)
+        app.is_error = false
+        app.status_msg = .None
+        return true
+    }
+    false
+}
+
+pub fn GreeterApp.handle_click(mut app: GreeterApp, hits: dms.ui.HitMap, x: f32, y: f32) -> bool {
+    if app.authenticating {
+        return false
+    }
+    let target: Option<str> = match hits.hit_test(x, y) {
+        .Some(v) => .Some(v.to_owned())
+        .None => .None
+    }
+    let .Some(id) = target else {
+        if app.session_menu_open {
+            app.toggle_session_menu()
+            return true
+        }
+        return false
+    }
+    if id == "greeter:user" {
+        if app.users.len() > 1 {
+            app.user_idx = (app.user_idx + 1) % app.users.len()
+            app.password = ""
+            app.is_error = false
+            app.status_msg = .None
+        }
+        return true
+    }
+    if id == "greeter:session" {
+        app.toggle_session_menu()
+        return true
+    }
+    if id == "greeter:submit" {
+        app.begin_submit()
+        return true
+    }
+    if id == "greeter:poweroff" {
+        if app.preview {
+            app.is_error = false
+            app.status_msg = .Some("Preview: Power Off requested")
+        } else if app.pending_power is .Some(.PowerOff) {
+            app.pending_power = .None
+            app.pending_actions.push(.Power { action: .PowerOff })
+        } else {
+            app.pending_power = .Some(.PowerOff)
+            app.is_error = true
+            app.status_msg = .Some("Click Power Off again to confirm (Esc to cancel)")
+        }
+        return true
+    }
+    if id == "greeter:reboot" {
+        if app.preview {
+            app.is_error = false
+            app.status_msg = .Some("Preview: Reboot requested")
+        } else if app.pending_power is .Some(.Reboot) {
+            app.pending_power = .None
+            app.pending_actions.push(.Power { action: .Reboot })
+        } else {
+            app.pending_power = .Some(.Reboot)
+            app.is_error = true
+            app.status_msg = .Some("Click Reboot again to confirm (Esc to cancel)")
+        }
+        return true
+    }
+    if id == "greeter:suspend" {
+        if app.preview {
+            app.is_error = false
+            app.status_msg = .Some("Preview: Suspend requested")
+        } else if app.pending_power is .Some(.Suspend) {
+            app.pending_power = .None
+            app.pending_actions.push(.Power { action: .Suspend })
+        } else {
+            app.pending_power = .Some(.Suspend)
+            app.is_error = false
+            app.status_msg = .Some("Click Suspend again to confirm (Esc to cancel)")
+        }
+        return true
+    }
+    app.pending_power = .None
+    if id.starts_with("greeter:sess:") {
+        let rest: view str = id[13..]
+        if (try std.num.parse_u64(rest)).ok() is .Some(idx) && idx < app.sessions.len() {
+            app.session_idx = idx
+            app.toggle_session_menu()
+            return true
+        }
+    }
+    false
+}
+
+priv fn first_upper_char(s: str) -> str {
+    if s.is_empty() {
+        return "U"
+    }
+    let b0 = s.byte(0)
+    if b0 < 0x80u8 {
+        let up = if b0 >= 'a' && b0 <= 'z' { b0 - 32 } else { b0 }
+        let out = std.bytes.Bytes.with_capacity(1)
+        out.push_byte(up)
+        return out.to_str() ?? "U"
+    }
+    let dec = std.text.decode_char(s, 0)
+    if dec.len > 0 && dec.len <= s.len() {
+        let v: view str = s[0..dec.len]
+        return v.to_owned()
+    }
+    "U"
+}
+
+priv fn is_hovered(hovered: Option<str>, id: str) -> bool {
+    if hovered is .Some(h) { h == id } else { false }
+}
+
+priv fn char_count(s: str) -> u64 {
+    let n: u64 = 0
+    for _ in s.chars() {
+        n += 1
+    }
+    n
+}
+
+priv const DOTS_28: str = "••••••••••••••••••••••••••••"
+
+priv fn repeat_dots(n: u64) -> str {
+    let count = if n > 28 { 28u64 } else { n }
+    let byte_len = count * 3
+    if byte_len == 0 || byte_len > DOTS_28.len() {
+        return ""
+    }
+    let v: view str = DOTS_28[0..byte_len]
+    v.to_owned()
+}
+
+/// Cached backdrop for the Greeter (caches BOTH wallpaper and procedural mesh at physical HiDPI resolution so typing/hover is 60 FPS!).
+pub struct GreeterBackdrop {
+    pub width: u32 = 0
+    pub height: u32 = 0
+    pub phys_w: u32 = 0
+    pub phys_h: u32 = 0
+    pub palette_hash: u64 = 0
+    pub wallpaper_path: Option<str> = .None
+    pub failed_path: Option<str> = .None
+    pub wallpaper_fit: dms.core.WallpaperFit = .Cover
+    pub render_wallpaper: bool = true
+    pub pixmap: dms.ui.Pixmap
+}
+
+pub fn GreeterBackdrop.new() -> GreeterBackdrop {
+    GreeterBackdrop { pixmap: dms.ui.Pixmap.new(0, 0) }
+}
+
+priv fn greeter_palette_hash(pal: dms.core.ThemePalette) -> u64 {
+    let h: u64 = if pal.is_light { 1 } else { 0 }
+    (h << 48)
+        | (pal.primary.to_premul_argb8888().to_u64() << 16)
+        ^ pal.surface.to_premul_argb8888().to_u64()
+        ^ (pal.tertiary.to_premul_argb8888().to_u64() << 8)
+}
+
+priv fn render_procedural_greeter_bg(mut pm: dms.ui.Pixmap, pal: dms.core.ThemePalette) {
+    let w = pm.width.to_f32()
+    let h = pm.height.to_f32()
+    let top_col = if pal.is_light { pal.surface_container_low } else { pal.surface_container_lowest }
+    let bot_col = if pal.is_light { pal.primary_container.lerp(pal.surface, 0.65) } else { pal.surface_container.lerp(pal.primary_container, 0.25) }
+    pm.fill_gradient_v(dms.ui.Rect.new(0.0, 0.0, w, h), 0.0, top_col, bot_col)
+    pm.fill_radial_glow(w * 0.24, h * 0.22, w * 0.44, pal.primary.with_alpha(if pal.is_light { 0.22 } else { 0.17 }))
+    pm.fill_radial_glow(w * 0.78, h * 0.78, w * 0.40, pal.tertiary.with_alpha(if pal.is_light { 0.16 } else { 0.11 }))
+}
+
+priv fn ensure_greeter_backdrop(
+    mut bg: GreeterBackdrop,
+    mut pm: dms.ui.Pixmap,
+    pal: dms.core.ThemePalette,
+    theme_cfg: dms.core.ThemeConfig,
+) needs { dms.ui.FontNative } {
+    let phash = greeter_palette_hash(pal)
+    let want_wp = theme_cfg.render_wallpaper && theme_cfg.wallpaper_path is .Some(_) && bg.failed_path != theme_cfg.wallpaper_path
+    let size_match = bg.width == pm.width && bg.height == pm.height && bg.phys_w == pm.phys_w && bg.phys_h == pm.phys_h
+    if !want_wp {
+        if !size_match || bg.wallpaper_path is .Some(_) || bg.palette_hash != phash {
+            bg.width = pm.width
+            bg.height = pm.height
+            bg.phys_w = pm.phys_w
+            bg.phys_h = pm.phys_h
+            bg.palette_hash = phash
+            bg.wallpaper_path = .None
+            bg.render_wallpaper = false
+            bg.pixmap.resize_scaled(pm.width, pm.height, pm.dpr)
+            render_procedural_greeter_bg(mut bg.pixmap, pal)
+        }
+        pm.blit_from(bg.pixmap)
+        return
+    }
+    if !size_match
+        || bg.wallpaper_path != theme_cfg.wallpaper_path
+        || bg.wallpaper_fit != theme_cfg.wallpaper_fit
+        || !bg.render_wallpaper
+    {
+        bg.width = pm.width
+        bg.height = pm.height
+        bg.phys_w = pm.phys_w
+        bg.phys_h = pm.phys_h
+        bg.palette_hash = phash
+        bg.wallpaper_path = theme_cfg.wallpaper_path.clone()
+        bg.wallpaper_fit = theme_cfg.wallpaper_fit
+        bg.render_wallpaper = true
+        bg.failed_path = .None
+        bg.pixmap.resize_scaled(pm.width, pm.height, pm.dpr)
+        let loaded = if theme_cfg.wallpaper_path is .Some(wp) {
+            bg.pixmap.load_wallpaper(wp, theme_cfg.wallpaper_fit)
+        } else {
+            false
+        }
+        if !loaded {
+            bg.failed_path = theme_cfg.wallpaper_path.clone()
+            bg.wallpaper_path = .None
+            bg.render_wallpaper = false
+            render_procedural_greeter_bg(mut bg.pixmap, pal)
+        }
+    }
+    pm.blit_from(bg.pixmap)
+}
+
+/// Render the pixel-perfect Noctalia/DMS frosted-glass Greeter screen (zero per-frame user/session cloning).
+pub fn render_greeter_cached(
+    mut pm: dms.ui.Pixmap,
+    mut bg: GreeterBackdrop,
+    mut hits: dms.ui.HitMap,
+    app: GreeterApp,
+    time_str: str,
+    date_str: str,
+) needs { dms.ui.FontNative } {
+    hits.clear()
+    // The instant the user presses Enter to sign in, switch cleanly to solid black for a seamless handoff!
+    if app.authenticating && !app.auth_cancelling {
+        pm.clear_native(dms.core.Color.rgb(0, 0, 0))
+        return
+    }
+    let w = pm.width.to_f32()
+    let h = pm.height.to_f32()
+    let pal = app.palette
+    let t = std.f32.clamp(app.enter_spring.value, 0.0, 1.0)
+
+    ensure_greeter_backdrop(mut bg, mut pm, pal, app.cfg.theme)
+
+    // 1. Top status strip: Hostname pill + Battery + Power action icons
+    let top_y = 14.0f32
+    let label = if app.preview { "${app.hostname} · Greeter Preview" } else { app.hostname.clone() }
+    let pill_w = std.f32.max(dms.ui.measure_text_ft(label, 12.0, true) + 32.0, 180.0)
+    let left_pill = dms.ui.Rect.new(18.0, top_y, pill_w, 32.0)
+    dms.ui.draw_glass_panel(mut pm, left_pill, 16.0, pal)
+    pm.draw_text_ft(label, left_pill.inset(6.0), 12.0, true, pal.on_surface.mul_alpha(0.92), .Center)
+
+    let rx = w - 18.0
+    let pwr_ids: [str; 3] = ["greeter:poweroff", "greeter:reboot", "greeter:suspend"]
+    for i in 0..3u64 {
+        rx -= 34.0
+        let r = dms.ui.Rect.new(rx, top_y, 32.0, 32.0)
+        let is_danger = i == 0
+        let hov = is_hovered(app.hovered, pwr_ids[i])
+        let btn_bg = if hov {
+            if is_danger { pal.error.with_alpha(0.28) } else { pal.primary_container }
+        } else {
+            pal.glass_surface
+        }
+        pm.fill_rounded_rect_native(r, 16.0, btn_bg)
+        pm.stroke_rounded_rect_native(r, 16.0, 1.0, pal.glass_border)
+        let ic: dms.ui.IconKind = match i {
+            0 => .Power
+            1 => .Restart
+            _ => .Suspend
+        }
+        let ic_col = if hov && is_danger { pal.error } else { pal.on_surface }
+        dms.ui.draw_icon(mut pm, ic, r.inset(7.0), ic_col)
+        hits.push(pwr_ids[i].clone(), r)
+        rx -= 8.0
+    }
+
+    if app.battery is .Some(bat) {
+        rx -= 74.0
+        let br = dms.ui.Rect.new(rx, top_y, 70.0, 32.0)
+        dms.ui.draw_glass_panel(mut pm, br, 16.0, pal)
+        dms.ui.draw_icon(mut pm, .Battery, dms.ui.Rect.new(br.x + 10.0, br.center_y() - 7.5, 15.0, 15.0), if bat.charging { pal.success } else { pal.on_surface })
+        pm.draw_text_ft("${bat.percent}%", dms.ui.Rect.new(br.x + 28.0, br.y, 36.0, br.h), 11.5, true, pal.on_surface, .Left)
+    }
+
+    // 2. Hero Clock & Date (clamped cleanly for short outputs)
+    let clock_y = std.f32.max(54.0, (h * 0.15) - (1.0 - t) * 18.0)
+    let clock_sz = if h < 540.0 { 56.0f32 } else { 82.0f32 }
+    let clock_h = if h < 540.0 { 66.0f32 } else { 96.0f32 }
+    pm.draw_text_ft(time_str, dms.ui.Rect.new(0.0, clock_y, w, clock_h), clock_sz, true, pal.on_surface.mul_alpha(t), .Center)
+    pm.draw_text_ft(date_str, dms.ui.Rect.new(0.0, clock_y + clock_h, w, 28.0), 18.0, false, pal.on_surface_variant.mul_alpha(t * 0.9), .Center)
+
+    // 3. Centered Glass Login Card (responsive width clamped even on narrow <292px outputs!)
+    let min_w = std.f32.min(260.0, std.f32.max(w - 16.0, 120.0))
+    let card_w = std.f32.min(404.0, std.f32.max(w - 32.0, min_w))
+    let card_h = 264.0f32
+    let card_y = std.f32.min(std.f32.max((h * 0.43), clock_y + clock_h + 34.0), std.f32.max(16.0, h - card_h - 16.0))
+    let card = dms.ui.Rect.new(
+        (w - card_w) * 0.5 + app.shake_spring.value,
+        card_y + (1.0 - t) * 20.0,
+        card_w,
+        card_h,
+    )
+    let g_opts = dms.ui.PanelSurfaceOptions {
+        style: app.cfg.theme.panel_style
+        screen_x: card.x
+        screen_y: card.y
+        out_w: w
+        out_h: h
+        alpha: t
+        sample_existing: true
+    }
+    dms.ui.draw_panel_surface(mut pm, card, 26.0, pal, g_opts)
+
+    // 3a. User selector pill (inline <=23B str copy, zero Vec/Session cloning)
+    let user_r = dms.ui.Rect.new(card.x + 22.0, card.y + 22.0, card.w - 44.0, 48.0)
+    let uhov = is_hovered(app.hovered, "greeter:user")
+    pm.fill_rounded_rect_native(user_r, 16.0, if uhov { pal.surface_container_highest.with_alpha(0.88) } else { pal.surface_container_high.with_alpha(0.75) })
+    let uname: str = if app.user_idx < app.users.len() { app.users[app.user_idx].clone() } else { "user" }
+    let initial = first_upper_char(uname)
+    pm.fill_circle_native(user_r.x + 24.0, user_r.center_y(), 15.0, pal.primary)
+    pm.draw_text_ft(initial, dms.ui.Rect.new(user_r.x + 9.0, user_r.y, 30.0, user_r.h), 14.0, true, pal.on_primary, .Center)
+    pm.draw_text_ft(uname, dms.ui.Rect.new(user_r.x + 48.0, user_r.y, user_r.w - 90.0, user_r.h), 15.0, true, pal.on_surface, .Left)
+    if app.users.len() > 1 {
+        dms.ui.draw_icon(mut pm, .ChevronRight, dms.ui.Rect.new(user_r.right() - 28.0, user_r.center_y() - 7.5, 15.0, 15.0), pal.on_surface_variant)
+    }
+    hits.push("greeter:user", user_r)
+
+    // 3b. Session Picker Pill (avoids cloning SessionEntry cmd/env Vecs)
+    let sess_r = dms.ui.Rect.new(card.x + 22.0, card.y + 82.0, card.w - 44.0, 44.0)
+    let shov = is_hovered(app.hovered, "greeter:session")
+    pm.fill_rounded_rect_native(sess_r, 14.0, if app.session_menu_open || shov { pal.primary_container.with_alpha(0.78) } else { pal.surface_container_high.with_alpha(0.75) })
+    if app.session_menu_open {
+        pm.stroke_rounded_rect_native(sess_r, 14.0, 1.3, pal.primary)
+    }
+    dms.ui.draw_icon(mut pm, .AppGrid, dms.ui.Rect.new(sess_r.x + 14.0, sess_r.center_y() - 8.0, 16.0, 16.0), pal.primary)
+    let sidx = if app.session_idx < app.sessions.len() { app.session_idx } else { 0 }
+    let sname: str = if !app.sessions.is_empty() { app.sessions[sidx].name.clone() } else { "Niri (DMS-Blood)" }
+    let sbadge: str = if !app.sessions.is_empty() { app.sessions[sidx].badge.clone() } else { "Blood Shell" }
+    pm.draw_text_ft(sname, dms.ui.Rect.new(sess_r.x + 40.0, sess_r.y, sess_r.w - 144.0, sess_r.h), 13.5, true, pal.on_surface, .Left)
+    let badge_w = std.f32.max(dms.ui.measure_text_ft(sbadge, 10.5, true) + 16.0, 68.0)
+    let badge_r = dms.ui.Rect.new(sess_r.right() - badge_w - 28.0, sess_r.center_y() - 11.0, badge_w, 22.0)
+    pm.fill_rounded_rect_native(badge_r, 11.0, pal.primary_container)
+    pm.draw_text_ft(sbadge, badge_r, 10.5, true, pal.on_primary_container, .Center)
+    dms.ui.draw_icon(mut pm, .ChevronRight, dms.ui.Rect.new(sess_r.right() - 24.0, sess_r.center_y() - 7.0, 14.0, 14.0), pal.on_surface_variant)
+    hits.push("greeter:session", sess_r)
+
+    // 3c. Password input pill + submit button
+    let pass_r = dms.ui.Rect.new(card.x + 22.0, card.y + 138.0, card.w - 44.0, 48.0)
+    pm.fill_rounded_rect_native(pass_r, 24.0, pal.surface_container_highest.with_alpha(0.88))
+    let border_col = if app.is_error { pal.error } else { pal.primary.with_alpha(0.75) }
+    pm.stroke_rounded_rect_native(pass_r, 24.0, 1.4, border_col)
+    dms.ui.draw_icon(mut pm, .Lock, dms.ui.Rect.new(pass_r.x + 16.0, pass_r.center_y() - 8.0, 16.0, 16.0), pal.primary)
+
+    if app.password.is_empty() || app.authenticating {
+        let hint = if app.authenticating { "Authenticating..." } else { "Password" }
+        pm.draw_text_ft(hint, dms.ui.Rect.new(pass_r.x + 42.0, pass_r.y, pass_r.w - 92.0, pass_r.h), 14.0, app.authenticating, pal.on_surface_variant.mul_alpha(0.75), .Left)
+    } else {
+        let dots = repeat_dots(char_count(app.password))
+        pm.draw_text_ft(dots, dms.ui.Rect.new(pass_r.x + 42.0, pass_r.y, pass_r.w - 92.0, pass_r.h), 19.0, true, pal.on_surface, .Left)
+    }
+
+    let submit_r = dms.ui.Rect.new(pass_r.right() - 42.0, pass_r.y + 6.0, 36.0, 36.0)
+    let sub_hov = is_hovered(app.hovered, "greeter:submit")
+    let sub_bg = if app.authenticating {
+        pal.surface_container_high
+    } else if sub_hov {
+        pal.primary.lerp(dms.core.COLOR_WHITE, 0.15)
+    } else {
+        pal.primary
+    }
+    pm.fill_rounded_rect_native(submit_r, 18.0, sub_bg)
+    dms.ui.draw_icon(mut pm, .ChevronRight, submit_r.inset(9.0), if app.authenticating { pal.on_surface_variant } else { pal.on_primary })
+    hits.push("greeter:submit", submit_r)
+
+    // 3d. Status / Error line + keycap hint footer
+    if app.status_msg is .Some(msg) {
+        let col = if app.is_error { pal.error } else if app.authenticating { pal.primary } else { pal.success }
+        pm.draw_text_ft(msg, dms.ui.Rect.new(card.x + 18.0, card.y + 194.0, card.w - 36.0, 22.0), 11.5, app.is_error, col, .Center)
+    }
+
+    let fy = card.bottom() - 34.0
+    dms.ui.draw_keycap_ft(mut pm, dms.ui.Rect.new(card.x + 26.0, fy, 28.0, 22.0), "F2", pal)
+    pm.draw_text_ft("Session", dms.ui.Rect.new(card.x + 60.0, fy, 70.0, 22.0), 11.5, false, pal.on_surface_variant, .Left)
+    dms.ui.draw_keycap_ft(mut pm, dms.ui.Rect.new(card.x + 132.0, fy, 32.0, 22.0), "Tab", pal)
+    pm.draw_text_ft("User", dms.ui.Rect.new(card.x + 170.0, fy, 46.0, 22.0), 11.5, false, pal.on_surface_variant, .Left)
+    dms.ui.draw_keycap_ft(mut pm, dms.ui.Rect.new(card.right() - 106.0, fy, 24.0, 22.0), "↵", pal)
+    pm.draw_text_ft("Sign In", dms.ui.Rect.new(card.right() - 76.0, fy, 54.0, 22.0), 11.5, false, pal.on_surface_variant, .Left)
+
+    // 4. Spring-animated, height-clamped, scrollable Session Picker Dropdown (rendered on top!)
+    let mt = std.f32.clamp(app.menu_spring.value, 0.0, 1.0)
+    if mt > 0.02 && !app.sessions.is_empty() {
+        let total = app.sessions.len()
+        let vis_count = if total > MAX_VISIBLE_SESSIONS { MAX_VISIBLE_SESSIONS } else { total }
+        let start_idx = if app.session_scroll + vis_count > total { total - vis_count } else { app.session_scroll }
+        let row_h = 44.0f32
+        let menu_h = vis_count.to_f32() * (row_h + 4.0) + 16.0
+        let menu_r = dms.ui.Rect.new(
+            sess_r.x,
+            std.f32.min(sess_r.bottom() + 6.0 + (1.0 - mt) * 8.0, h - menu_h - 14.0),
+            sess_r.w,
+            menu_h,
+        )
+        let mpal = pal.clone()
+        pal.mul_alpha_into(mt, mut mpal)
+        mpal.glass_surface = pal.surface_container_high.with_alpha(0.98 * mt)
+        dms.ui.draw_glass_panel_elevated(mut pm, menu_r, 18.0, mpal)
+
+        for v in 0..vis_count {
+            let idx = start_idx + v
+            let sess = app.sessions[idx]
+            let r = dms.ui.Rect.new(menu_r.x + 8.0, menu_r.y + 8.0 + v.to_f32() * (row_h + 4.0), menu_r.w - 16.0, row_h)
+            let active = idx == app.session_idx
+            let sid = "greeter:sess:${idx}"
+            let hov = is_hovered(app.hovered, sid)
+            if active {
+                pm.fill_rounded_rect_native(r, 12.0, pal.primary_container.mul_alpha(mt))
+            } else if hov {
+                pm.fill_rounded_rect_native(r, 12.0, pal.glass_row_hover.mul_alpha(mt))
+            }
+            let fg = if active { pal.on_primary_container.mul_alpha(mt) } else { pal.on_surface.mul_alpha(mt) }
+            pm.draw_text_ft(sess.name, dms.ui.Rect.new(r.x + 14.0, r.y, r.w - 108.0, r.h), 13.5, active, fg, .Left)
+            pm.draw_text_ft(sess.badge, dms.ui.Rect.new(r.right() - 94.0, r.y, 82.0, r.h), 11.0, false, pal.on_surface_variant.mul_alpha(mt), .Right)
+            hits.push(move sid, r)
+        }
+    }
+}

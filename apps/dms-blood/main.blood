@@ -1,0 +1,2228 @@
+namespace dms.shell
+
+priv fn format_status(
+    version: str,
+    rss_kb: u64,
+    theme: str,
+    launcher_style: str,
+    locked: bool,
+    workspaces: u64,
+    notifications: u64,
+) -> str {
+    let mb = rss_kb.to_f32() / 1024.0
+    "dms-blood v${version}\n  RAM:            ${mb} MB (${rss_kb} KiB)\n  Theme:          ${theme}\n  Launcher style: ${launcher_style}\n  Locked:         ${locked}\n  Workspaces:     ${workspaces}\n  Notifications:  ${notifications}\n"
+}
+
+priv fn write_stdout_line(text: str) needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out(text)?
+    } catch {
+        std.sys.IoError { .. } => std.sys.Stdio.eprintln("dms-blood: stdout write failed")
+    }
+}
+
+priv fn current_username() -> str needs { dms.services.SysNative } {
+    dms.services.current_username()
+}
+
+priv fn apply_font_config(cfg: dms.core.DmsConfig, _output_scale: i32) needs { dms.ui.FontNative } {
+    // Physical HiDPI crispness is handled by Pixmap.dpr + wp_viewporter; font_scale is pure typography preference!
+    dms.ui.set_font_scale(cfg.theme.font_scale)
+    dms.ui.set_font_families(cfg.theme.font_family, cfg.theme.font_mono)
+}
+
+priv fn slot_dpr(slot: i32, cfg: dms.core.DmsConfig) -> f32 needs { dms.wayland.NativeWl } {
+    if cfg.theme.scale_override is .Some(s) {
+        return std.f32.clamp(s, 0.5, 4.0)
+    }
+    let s120 = dms.wayland.NativeWl.slot_scale_120(slot)
+    if s120 >= 60 {
+        return std.f32.clamp(s120.to_f32() / 120.0, 0.5, 4.0)
+    }
+    1.0
+}
+
+priv fn sync_glass_wallpaper_cache(cfg: dms.core.DmsConfig) needs { dms.ui.FontNative } {
+    if cfg.theme.panel_style is .LiquidGlass {
+        if cfg.theme.wallpaper_path is .Some(wp) && !wp.is_empty() {
+            let _ = dms.ui.set_glass_wallpaper(wp, cfg.theme.wallpaper_fit)
+        } else {
+            dms.ui.clear_glass_wallpaper()
+        }
+    } else {
+        dms.ui.clear_glass_wallpaper()
+    }
+}
+
+priv fn sync_wallpaper_seed(mut sh: DmsShell, wp_opt: Option<str>) needs { dms.ui.FontNative, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    if wp_opt is .Some(wp) {
+        if dms.ui.extract_wallpaper_seed(wp) is .Some(seed) {
+            sh.set_dynamic_seed(.Some(seed))
+        }
+    }
+    sync_glass_wallpaper_cache(sh.cfg)
+    let sync = dms.core.GreeterSyncState.from_config(sh.cfg)
+    try {
+        sync.save()?
+    } catch {
+        std.sys.IoError { .. } => std.sys.Stdio.eprintln("dms-blood: failed to persist greeter-sync.json")
+    }
+}
+
+priv fn send_niri_logged(action_json: str) needs { std.sys.Env, std.sys.Net, std.sys.Stdio, dms.services.SysNative } {
+    try {
+        dms.services.send_niri_action(action_json)?
+    } catch {
+        std.sys.IoError { .. } => std.sys.Stdio.eprintln("dms-blood: failed to send Niri IPC action")
+    }
+}
+
+priv fn open_bar_layer_surface(sh: DmsShell) -> i32 needs { dms.wayland.NativeWl } {
+    let surf_h = bar_surface_height(sh.cfg.bar)
+    let excl = sh.cfg.bar.effective_surface_height().to_i32()
+    let anchor = if sh.cfg.bar.position is .Top {
+        dms.wayland.Anchor.top_bar()
+    } else {
+        dms.wayland.Anchor.bottom_bar()
+    }
+    dms.wayland.NativeWl.open_layer(
+        "dms-bar",
+        dms.wayland.layer_code(.Top),
+        dms.wayland.anchor_bits(anchor),
+        0,
+        surf_h,
+        excl,
+        dms.wayland.keyboard_code(.None),
+        0, 0, 0, 0,
+    )
+}
+
+@derive(Copy, Eq, Show)
+priv struct ActionDirty {
+    bar: bool = false
+    pop: bool = false
+    osd: bool = false
+    lock: bool = false
+    bg: bool = false
+    reconfigure_bar: bool = false
+    auto_paste: bool = false
+    volume_chime: bool = false
+    probe: bool = false
+}
+
+/// Execute all queued pure `ShellAction`s against real Linux/Wayland/Niri/PipeWire/async-PAM services.
+priv fn execute_shell_actions(
+    mut sh: DmsShell,
+    mut lock_slot: i32,
+    mut dmenu_client: Option<std.os.Fd>,
+) -> ActionDirty needs {
+    std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Stdio,
+    dms.ui.FontNative, dms.wayland.NativeWl, dms.services.SysNative
+} {
+    let actions = sh.take_actions()
+    let d = ActionDirty {}
+    for act in move actions {
+        match move act {
+            .LaunchApp { app } => {
+                if !dms.services.launch_desktop_app(app) {
+                    let _ = sh.notify("dms-blood", "Launch Failed", "Could not start ${app.name}", .Normal, 0)
+                    d.bar = true
+                    d.pop = true
+                }
+            }
+            .CopyClipboard { text } => {
+                if dms.services.copy_to_clipboard(text) {
+                    d.auto_paste = true
+                }
+            }
+            .FocusWorkspace { idx } => {
+                send_niri_logged(dms.services.action_focus_workspace(idx))
+            }
+            .FocusWindow { id } => {
+                send_niri_logged(dms.services.action_focus_window(id))
+            }
+            .ToggleOverview => {
+                send_niri_logged(dms.services.action_toggle_overview())
+            }
+            .SwitchKeyboardLayout => {
+                send_niri_logged(dms.services.action_switch_layout_next())
+            }
+            .SetVolume { percent } => {
+                let _ = dms.services.set_volume_percent(percent)
+                d.bar = true
+                d.pop = true
+                d.osd = true
+                d.volume_chime = true
+            }
+            .SetMicVolume { percent } => {
+                let _ = dms.services.set_mic_volume_percent(percent)
+                d.pop = true
+            }
+            .ToggleMute => {
+                let _ = dms.services.toggle_volume_mute()
+                d.bar = true
+                d.pop = true
+                d.osd = true
+            }
+            .ToggleMicMute => {
+                let _ = dms.services.toggle_mic_mute()
+                d.osd = true
+            }
+            .SetBrightness { percent } => {
+                let _ = dms.services.set_brightness_percent(percent)
+                d.bar = true
+                d.pop = true
+                d.osd = true
+            }
+            .SetWifi { enabled } => {
+                let _ = dms.services.set_wifi_enabled(enabled)
+                d.bar = true
+                d.pop = true
+            }
+            .SetBluetooth { enabled } => {
+                let _ = dms.services.set_bluetooth_enabled(enabled)
+                d.bar = true
+                d.pop = true
+            }
+            .MediaControl { action } => {
+                let _ = dms.services.dispatch_media_action(action)
+                d.bar = true
+                d.pop = true
+                d.osd = true
+            }
+            .Power { action } => {
+                let _ = dms.services.execute_power_action(action)
+            }
+            .PersistClipboard => {
+                sh.clipboard.save_to_disk()
+            }
+            .PersistConfig => {
+                try {
+                    sh.cfg.save()?
+                } catch {
+                    std.sys.IoError { .. } => std.sys.Stdio.eprintln("dms-blood: failed to save config.toml")
+                }
+                let sync = dms.core.GreeterSyncState.from_config(sh.cfg)
+                try {
+                    sync.save()?
+                } catch {
+                    std.sys.IoError { .. } => std.sys.Stdio.eprintln("dms-blood: failed to save greeter-sync.json")
+                }
+            }
+            .ReloadConfigFromDisk => {
+                let fresh = dms.core.DmsConfig.load_or_create()
+                if fresh.load_failed {
+                    let msg = fresh.load_error.clone() ?? "Failed to reload config.toml"
+                    let _ = sh.notify("dms-blood", "Config Reload Failed", msg, .Critical, 0)
+                }
+                sh.cfg = move fresh
+                apply_font_config(sh.cfg, dms.wayland.NativeWl.primary_output_scale())
+                sync_wallpaper_seed(mut sh, sh.cfg.theme.wallpaper_path.clone())
+                sh.refresh_palette()
+                d.bar = true
+                d.pop = true
+                d.osd = true
+                d.lock = true
+                d.bg = true
+                d.reconfigure_bar = true
+            }
+            .ReconfigureBar => {
+                d.reconfigure_bar = true
+                d.bar = true
+            }
+            .SyncWallpaper { path } => {
+                sync_wallpaper_seed(mut sh, path)
+                d.bar = true
+                d.pop = true
+                d.lock = true
+                d.bg = true
+            }
+            .ApplyDnsPreset { preset } => {
+                if !dms.services.apply_dns_preset(sh.net.active_con_name, preset) {
+                    sh.set_net_status(.Some("No active NM connection — edit /etc/resolv.conf"))
+                }
+                if dms.services.start_system_probe_async(dms.services.ProbeRequest {}) {
+                    d.probe = true
+                }
+                d.pop = true
+            }
+            .FlushDnsCache => {
+                if !dms.services.flush_dns_cache() {
+                    sh.set_net_status(.Some("resolvectl not available"))
+                }
+                d.pop = true
+            }
+            .ConnectWifi { ssid, password } => {
+                let ssid_echo = ssid.clone()
+                if dms.services.connect_wifi_network(ssid, password) {
+                    sh.wifi_connect_ssid = ssid_echo.clone()
+                    sh.set_net_status(.Some("Connecting to ${ssid_echo}..."))
+                } else {
+                    sh.set_net_status(.Some("Unable to start Wi-Fi connection"))
+                }
+                d.pop = true
+            }
+            .DisconnectWifi => {
+                if !dms.services.disconnect_wifi_iface(sh.net.iface) {
+                    sh.set_net_status(.Some("No active interface"))
+                } else {
+                    sh.set_net_status(.Some("Disconnecting..."))
+                }
+                if dms.services.start_system_probe_async(dms.services.ProbeRequest {}) {
+                    d.probe = true
+                }
+                d.pop = true
+            }
+            .RequestWifiScan => {
+                if dms.services.start_system_probe_async(dms.services.ProbeRequest { wifi_scan: true }) {
+                    sh.net.wifi_scanning = true
+                    d.probe = true
+                } else {
+                    sh.net.wifi_scanning = false
+                    sh.set_net_status(.Some("Unable to start Wi-Fi scan"))
+                }
+                d.pop = true
+            }
+            .SubmitPolkitPassword { password } => {
+                if dms.services.SysNative.polkit_submit_password(password) == 0 {
+                    if sh.polkit is .Some(pk) && pk.is_real_polkit {
+                        let next_pk = pk.clone()
+                        next_pk.verifying = false
+                        next_pk.error = .Some("Unable to submit — try again")
+                        sh.polkit = .Some(move next_pk)
+                    }
+                }
+                d.pop = true
+            }
+            .CancelPolkit => {
+                dms.services.SysNative.polkit_cancel()
+                d.pop = true
+            }
+            .ActivateTrayApp { index, x, y } => {
+                dms.services.SysNative.tray_activate(index, x, y)
+            }
+            .ClickTrayMenuItem { app_index, item_id } => {
+                dms.services.SysNative.tray_menu_click(app_index, item_id)
+            }
+            .CancelPamAuth { gen } => {
+                dms.services.cancel_pam_verify_async(gen)
+            }
+            .EngageSessionLock => {
+                if sh.preview_mode {
+                    sh.confirm_session_lock()
+                    d.bar = true
+                } else if lock_slot < 0 {
+                    if dms.wayland.NativeWl.has_session_lock() != 0 {
+                        let sl = dms.wayland.NativeWl.lock_session()
+                        if sl >= 0 {
+                            lock_slot = sl
+                            // Wait for compositor `.LockState { locked: true }` before claiming `sh.locked = true`!
+                            d.lock = true
+                        } else {
+                            sh.fail_session_lock("Compositor rejected session lock request")
+                            d.bar = true
+                        }
+                    } else {
+                        sh.fail_session_lock("Compositor does not support ext-session-lock-v1")
+                        d.bar = true
+                    }
+                }
+            }
+            .VerifyLockPassword { password, owner } => {
+                if sh.preview_mode {
+                    let ok = !password.is_empty()
+                    if owner is .DemoAuth {
+                        if ok {
+                            sh.polkit = .None
+                            sh.pam_owner = .None
+                            sh.close_popout()
+                        } else if sh.polkit is .Some(pk) {
+                            let next_pk = pk.clone()
+                            next_pk.password = ""
+                            next_pk.verifying = false
+                            next_pk.error = .Some("Enter any password (preview)")
+                            sh.polkit = .Some(move next_pk)
+                        }
+                        d.pop = true
+                    } else if ok {
+                        sh.pam_owner = .None
+                        sh.unlock_ok()
+                        d.bar = true
+                    } else {
+                        sh.pam_owner = .None
+                        sh.lock_auth_failed("Enter any password to unlock (preview)")
+                        d.bar = true
+                    }
+                } else {
+                    // Launch generation-tracked NON-BLOCKING background PAM worker!
+                    let gen = dms.services.start_pam_verify_async(current_username(), password)
+                    if gen == 0 {
+                        if owner is .DemoAuth {
+                            if sh.polkit is .Some(pk) {
+                                let next_pk = pk.clone()
+                                next_pk.verifying = false
+                                next_pk.error = .Some("Authentication busy — try again")
+                                sh.polkit = .Some(move next_pk)
+                            }
+                            sh.pam_owner = .None
+                            d.pop = true
+                        } else {
+                            sh.pam_owner = .None
+                            sh.lock_auth_failed("Authentication busy — try again")
+                            d.lock = true
+                        }
+                    } else {
+                        sh.pam_gen = gen
+                        sh.pam_owner = owner
+                        if owner is .DemoAuth { d.pop = true } else { d.lock = true }
+                    }
+                }
+            }
+            .ReleaseSessionLock => {
+                if lock_slot >= 0 {
+                    dms.wayland.NativeWl.unlock_session(lock_slot)
+                    lock_slot = -1
+                }
+                d.lock = true
+                d.bar = true
+            }
+            .DmenuFinished { selected } => {
+                if std.mem.take(mut dmenu_client) is .Some(cfd) {
+                    reply_and_close_client(move cfd, .DmenuSelection { selected: move selected })
+                }
+            }
+        }
+    }
+    d
+}
+
+priv fn accept_ipc_into_pending(
+    listener: std.os.Fd,
+    mut pending: Vec<PendingIpcClient>,
+    now_ns: u64,
+) needs { std.sys.Net } {
+    while pending.len() < MAX_PENDING_IPC_CLIENTS {
+        let acc = try std.sys.Net.accept_nonblocking(listener)
+        match move acc {
+            .Ok { value: client } => {
+                let ok_nb = try {
+                    std.sys.Net.set_nonblocking(client, true)?
+                    true
+                } catch {
+                    std.sys.IoError { .. } => false
+                }
+                if !ok_nb {
+                    std.sys.Net.close_quiet(move client)
+                    continue
+                }
+                pending.push_linear(PendingIpcClient {
+                    fd: move client
+                    buf: std.bytes.Bytes.with_capacity(512)
+                    deadline_ns: now_ns + 500_000_000u64
+                })
+            }
+            .Err { error } => {
+                if error.kind is .WouldBlock { break }
+                break
+            }
+        }
+    }
+}
+
+priv fn step_all_pending_ipc(
+    mut pending: Vec<PendingIpcClient>,
+    mut sh: DmsShell,
+    mut dmenu_client: Option<std.os.Fd>,
+) -> bool needs { std.sys.Net, std.sys.Fs, std.sys.Stdio, dms.services.SysNative } {
+    let changed = false
+    let rss = dms.core.current_rss_kb()
+    let keep = Vec.new_linear<PendingIpcClient>()
+    let batch = std.mem.replace(mut pending, Vec.new_linear<PendingIpcClient>())
+    loop {
+        let next = (try batch.pop_linear()).ok()
+        let .Some(client) = next else { break }
+        let (did_change, deferred, still) = step_pending_ipc_client(move client, mut sh, rss)
+        if did_change { changed = true }
+        match move deferred {
+            .Some(deferred_fd) => {
+                if std.mem.replace(mut dmenu_client, .Some(move deferred_fd)) is .Some(old_fd) {
+                    reply_and_close_client(move old_fd, .DmenuSelection { selected: .None })
+                }
+            }
+            .None => ()
+        }
+        match move still {
+            .Some(rem) => keep.push_linear(move rem)
+            .None => ()
+        }
+    }
+    match std.Vec.into_empty(move batch) {
+        .Ok { .. } => ()
+        .Err { error: leftover } => std.Vec.drain_with(move leftover) { move pc => pc.close() }
+    }
+    loop {
+        let next_k = (try keep.pop_linear()).ok()
+        let .Some(rem) = next_k else { break }
+        pending.push_linear(move rem)
+    }
+    match std.Vec.into_empty(move keep) {
+        .Ok { .. } => ()
+        .Err { error: leftover } => std.Vec.drain_with(move leftover) { move pc => pc.close() }
+    }
+    changed
+}
+
+priv fn apply_probe_results(mut sh: DmsShell) -> ActionDirty needs { std.sys.Fs, std.sys.Env, std.sys.Clock, dms.services.SysNative } {
+    let d = ActionDirty {}
+    let wifi_scanned = dms.services.probe_wifi_scanned()
+    let sink_out = dms.services.read_probe_field(0, 256)
+    let src_out = dms.services.read_probe_field(1, 256)
+    let mstat = dms.services.read_probe_field(2, 64)
+    let mtitle = dms.services.read_probe_field(3, 256)
+    let wrad = dms.services.read_probe_field(4, 64)
+    let nm_act = dms.services.read_probe_field(5, 512)
+    let nm_wifi = dms.services.read_probe_field(6, 16384)
+    let clip = dms.services.read_probe_field(7, 1024)
+    dms.services.consume_system_probe()
+
+    if !sink_out.is_empty() {
+        if dms.services.parse_wpctl_volume(sink_out) is .Some((vol, muted)) {
+            if vol != sh.audio.volume_percent || muted != sh.audio.muted {
+                sh.audio.volume_percent = vol
+                sh.audio.muted = muted
+                d.bar = true
+                d.pop = true
+            }
+        }
+    }
+    if !src_out.is_empty() {
+        if dms.services.parse_wpctl_volume(src_out) is .Some((mp, mm)) {
+            if mp != sh.audio.mic_percent || mm != sh.audio.mic_muted {
+                sh.audio.mic_percent = mp
+                sh.audio.mic_muted = mm
+                d.pop = true
+            }
+        }
+    }
+    if !mstat.is_empty() {
+        let playing = mstat.trim() == "Playing"
+        let trimmed = mtitle.trim()
+        let title = if trimmed.is_empty() { "No Media Playing" } else { move trimmed }
+        if playing != sh.media_playing || title != sh.media_title {
+            sh.media_playing = playing
+            sh.media_title = move title
+            d.bar = true
+            d.pop = true
+            d.lock = true
+        }
+    }
+    if !wrad.is_empty() {
+        let enabled = wrad.trim() == "enabled"
+        if enabled != sh.wifi_enabled || enabled != sh.net.wifi_enabled {
+            sh.wifi_enabled = enabled
+            sh.net.wifi_enabled = enabled
+            d.bar = true
+            d.pop = true
+        }
+    }
+    let has_active = if nm_act.is_empty() {
+        false
+    } else if dms.services.parse_nmcli_active_info(nm_act) is .Some((kind, con_name, dev)) {
+        if !sh.net.connected || sh.net.active_con_name != con_name || sh.net.iface != dev {
+            d.pop = true
+        }
+        sh.net.connected = true
+        sh.net.active_con_name = move con_name
+        sh.net.iface = move dev
+        if !kind.contains("wireless") && (!sh.net.ssid.is_empty() || sh.net.signal != 0) {
+            sh.net.ssid = ""
+            sh.net.signal = 0
+            d.pop = true
+        }
+        true
+    } else {
+        false
+    }
+    if !has_active {
+        if sh.net.connected || !sh.net.active_con_name.is_empty() || !sh.net.iface.is_empty() {
+            d.pop = true
+        }
+        sh.net.connected = false
+        sh.net.active_con_name = ""
+        sh.net.iface = ""
+        if !sh.net.ssid.is_empty() || sh.net.signal != 0 {
+            sh.net.ssid = ""
+            sh.net.signal = 0
+            d.pop = true
+        }
+        let clear_disc = if sh.net.status_msg is .Some(msg) {
+            msg == "Disconnecting..."
+        } else {
+            false
+        }
+        if clear_disc {
+            sh.set_net_status(.None)
+            d.pop = true
+        }
+    }
+    if wifi_scanned {
+        let list = dms.services.parse_nmcli_wifi_list(nm_wifi)
+        let active_ssid: str = ""
+        let active_sig: u8 = 0
+        for entry in list {
+            if entry.active {
+                active_ssid = entry.ssid.clone()
+                active_sig = entry.signal
+                break
+            }
+        }
+        sh.net.wifi_scanning = false
+        sh.net.ssid = move active_ssid
+        sh.net.signal = active_sig
+        sh.net.wifi_list = move list
+        let clear_scan = if sh.net.status_msg is .Some(msg) {
+            msg == "Scanning Wi-Fi networks..."
+        } else {
+            false
+        }
+        if clear_scan {
+            sh.set_net_status(.None)
+        }
+        d.pop = true
+    }
+    if !clip.is_empty() {
+        let now_u = (std.sys.Clock.wall().ns / 1_000_000_000).to_u64()
+        let prev_top = if !sh.clipboard.items.is_empty() { sh.clipboard.items[0].text.clone() } else { "" }
+        let trimmed = clip.trim()
+        let pruned = sh.clipboard.prune_expired(now_u)
+        if !trimmed.is_empty() && trimmed != prev_top {
+            sh.clipboard.push(clip, now_u)
+            sh.clipboard.save_to_disk()
+            if sh.active_popout is .Clipboard || sh.active_popout is .Launcher { d.pop = true }
+        } else if pruned {
+            sh.clipboard.save_to_disk()
+        }
+    }
+    d
+}
+
+priv fn drain_ipc_listener(
+    listener: std.os.Fd,
+    mut sh: DmsShell,
+    mut dmenu_client: Option<std.os.Fd>,
+) -> bool needs { std.sys.Net, std.sys.Fs, std.sys.Stdio, dms.services.SysNative } {
+    let changed = false
+    let handled: u32 = 0
+    while handled < 8 {
+        let acc = try std.sys.Net.accept_nonblocking(listener)
+        match move acc {
+            .Ok { value: client } => {
+                handled += 1
+                let rss = dms.core.current_rss_kb()
+                let (did_change, deferred) = handle_ipc_client(move client, mut sh, rss)
+                match move deferred {
+                    .Some(deferred_fd) => {
+                        if std.mem.replace(mut dmenu_client, .Some(move deferred_fd)) is .Some(old_fd) {
+                            reply_and_close_client(move old_fd, .DmenuSelection { selected: .None })
+                        }
+                    }
+                    .None => ()
+                }
+                if did_change {
+                    changed = true
+                }
+            }
+            .Err { error } => {
+                if error.kind is .WouldBlock { break }
+                break
+            }
+        }
+    }
+    changed
+}
+
+priv fn bar_tooltip_text(sh: DmsShell, key: str, now: dms.core.LocalDateTime) -> str {
+    if key.starts_with("bar:tray_app:") && key.len() > 13 {
+        let idx_s: view str = key[13..key.len()]
+        if (try std.num.parse_u64(idx_s)).ok() is .Some(ti) && ti < sh.tray_apps.len() {
+            let ta = sh.tray_apps[ti]
+            if !ta.title.is_empty() { return ta.title.clone() }
+            if !ta.id.is_empty() { return ta.id.clone() }
+        }
+        return ""
+    }
+    if key.starts_with("bar:ws:") && key.len() > 7 {
+        let ws_s: view str = key[7..key.len()]
+        return "Workspace ${ws_s}"
+    }
+    match key {
+        "bar:launcher" => "Search ${sh.apps.len()} apps · Mod+Space"
+        "bar:calendar" => now.format_long_date()
+        "bar:volume" => {
+            if sh.audio.muted {
+                "Muted (${sh.audio.volume_percent}%) · Click for Audio"
+            } else {
+                "Volume ${sh.audio.volume_percent}% · Scroll to adjust"
+            }
+        }
+        "bar:brightness" => {
+            if sh.brightness is .Some(b) {
+                let pct = std.f32.round(b.percent * 100.0).to_u32()
+                "Brightness ${pct}% · Scroll to adjust"
+            } else {
+                "Display brightness"
+            }
+        }
+        "bar:network" => {
+            if !sh.wifi_enabled {
+                "Wi-Fi Off · Click to enable"
+            } else if sh.net.connected && !sh.net.ssid.is_empty() {
+                "Wi-Fi: ${sh.net.ssid} (${sh.net.signal}%)"
+            } else if sh.net.connected && !sh.net.iface.is_empty() {
+                "Connected (${sh.net.iface})"
+            } else {
+                "Wi-Fi Disconnected · Click to connect"
+            }
+        }
+        "bar:battery" => {
+            if sh.battery is .Some(b) {
+                "Battery ${b.percent}% · ${b.status}"
+            } else {
+                "AC Power"
+            }
+        }
+        "bar:theme_toggle" => if sh.cfg.theme.light_mode { "Switch to Dark Mode" } else { "Switch to Light Mode" }
+        "bar:bluetooth" => if sh.bluetooth_enabled { "Bluetooth: On" } else { "Bluetooth: Off" }
+        "bar:notifications" => {
+            let n = sh.notifications.items.len()
+            if sh.cfg.notifications.dnd {
+                "Do Not Disturb (${n} saved)"
+            } else if n == 0 {
+                "No unread notifications"
+            } else {
+                "${n} unread notification${if n == 1 { "" } else { "s" }}"
+            }
+        }
+        "bar:control_center" => "Quick Settings · Mod+S"
+        "bar:power" => "Lock · Log Out · Reboot · Power Off"
+        "bar:wallpaper" => "${sh.wallpapers.len()} wallpapers available"
+        "bar:clipboard" => "${sh.clipboard.items.len()} clipboard items saved"
+        "bar:layout" => "Keyboard layout: ${sh.niri.current_keyboard_layout_short()}"
+        "bar:media" => sh.media_title.clone()
+        _ => ""
+    }
+}
+
+/// Unified live Wayland runtime:
+/// - Production (`preview == false`): `wlr-layer-shell-v1` (Bar + lazy Popouts + lazy click-through OSD)
+///   + protocol-compliant multi-output `ext-session-lock-v1`, multiplexed in ONE `poll_multi()`.
+/// - Preview (`preview == true`): shares the exact same event/action/input pipeline inside an `xdg_toplevel`.
+priv fn run_live_wayland_shell(
+    mut sh: DmsShell,
+    listener: std.os.Fd,
+) needs {
+    std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock,
+    dms.ui.FontNative, dms.wayland.NativeWl, dms.services.SysNative
+} {
+    let use_layer = !sh.preview_mode && dms.wayland.NativeWl.has_layer_shell() != 0
+    let out_w = dms.wayland.NativeWl.primary_output_width().to_u32()
+    let out_h = dms.wayland.NativeWl.primary_output_height().to_u32()
+    let out_scale = dms.wayland.NativeWl.primary_output_scale()
+    apply_font_config(sh.cfg, out_scale)
+    if !use_layer {
+        sync_glass_wallpaper_cache(sh.cfg)
+    }
+
+    let main_slot: i32 = -1
+    let backdrop_slot: i32 = -1
+    let backdrop_committed = false
+    let pop_slot: i32 = -1
+    let pop_kind: ActivePopout = .None
+    let pop_pad: u32 = 0
+    let pop_w: u32 = 0
+    let pop_h: u32 = 0
+    let pop_tray_anchor_x: f32 = -1.0
+    let osd_slot: i32 = -1
+    let toast_slot: i32 = -1
+    let toast_w: u32 = 380
+    let toast_h: u32 = 260
+    let tip_slot: i32 = -1
+    let tip_key: str = ""
+    let tip_w: u32 = 200
+    let tip_committed = false
+    let lock_slot: i32 = -1
+    let osd_w: u32 = 340
+    let osd_h: u32 = 96
+
+    let bar_h_init = bar_surface_height(sh.cfg.bar)
+    let bg_slots: Vec<i32> = []
+    if use_layer {
+        if sh.cfg.bar.enabled {
+            main_slot = open_bar_layer_surface(sh)
+        }
+        if sh.cfg.theme.render_wallpaper {
+            let n_out = dms.wayland.NativeWl.output_count()
+            let count = if n_out > 0 { n_out } else { 1 }
+            for oi in 0..count {
+                let bs = dms.wayland.NativeWl.open_layer_on_output(
+                    if n_out > 0 { oi } else { -1 },
+                    "dms-wallpaper",
+                    dms.wayland.layer_code(.Background),
+                    dms.wayland.anchor_bits(dms.wayland.Anchor.all()),
+                    0,
+                    0,
+                    -1,
+                    dms.wayland.keyboard_code(.None),
+                    0, 0, 0, 0,
+                )
+                if bs >= 0 {
+                    dms.wayland.NativeWl.set_input_region(bs, 0, 0, 0, 0)
+                    bg_slots.push(bs)
+                }
+            }
+        }
+    } else {
+        main_slot = dms.wayland.NativeWl.open_xdg_app("dms-blood preview", "dms-blood", 1280, 720, 0)
+    }
+
+    if main_slot < 0 && (!use_layer || sh.cfg.bar.enabled) {
+        std.sys.Stdio.eprintln("dms-blood: failed to open primary Wayland surface")
+        return
+    }
+    defer {
+        if lock_slot >= 0 {
+            dms.wayland.NativeWl.unlock_session(lock_slot)
+        }
+        for bs in bg_slots {
+            dms.wayland.NativeWl.close_slot(bs)
+        }
+        if tip_slot >= 0 { dms.wayland.NativeWl.close_slot(tip_slot) }
+        if toast_slot >= 0 { dms.wayland.NativeWl.close_slot(toast_slot) }
+        if osd_slot >= 0 { dms.wayland.NativeWl.close_slot(osd_slot) }
+        if pop_slot >= 0 { dms.wayland.NativeWl.close_slot(pop_slot) }
+        if backdrop_slot >= 0 { dms.wayland.NativeWl.close_slot(backdrop_slot) }
+        if main_slot >= 0 { dms.wayland.NativeWl.close_slot(main_slot) }
+    }
+
+    let niri_stream: Option<dms.services.NiriStream> = dms.services.NiriStream.connect()
+    defer {
+        match move niri_stream {
+            .Some(ns) => ns.close()
+            .None => ()
+        }
+    }
+    let pending_ipc = Vec.new_linear<PendingIpcClient>()
+    defer {
+        std.Vec.drain_with(move pending_ipc) { move pc => pc.close() }
+    }
+    let dmenu_client: Option<std.os.Fd> = .None
+    defer {
+        match move dmenu_client {
+            .Some(cfd) => reply_and_close_client(move cfd, .DmenuSelection { selected: .None })
+            .None => ()
+        }
+    }
+
+    let main_w: u32 = if use_layer { out_w } else { 1280 }
+    let main_h: u32 = if use_layer { bar_h_init } else { 720 }
+    let main_pm = dms.ui.Pixmap.new(0, 0)
+    let pop_pm = dms.ui.Pixmap.new(0, 0)
+    let pop_cache_pm = dms.ui.Pixmap.new(0, 0)
+    let pop_cache_valid = false
+    let osd_pm = dms.ui.Pixmap.new(0, 0)
+    let toast_pm = dms.ui.Pixmap.new(0, 0)
+    let tip_pm = dms.ui.Pixmap.new(0, 0)
+    let lock_pm = dms.ui.Pixmap.new(0, 0)
+    let wp_old_pm = dms.ui.Pixmap.new(0, 0)
+    let wp_new_pm = dms.ui.Pixmap.new(0, 0)
+    let wp_blend_pm = dms.ui.Pixmap.new(0, 0)
+    let wp_trans_active = false
+    let wp_trans_t: f32 = 1.0
+    let last_bg_wp_path: Option<str> = sh.cfg.theme.wallpaper_path.clone()
+    let bg = BackdropCache.new()
+    let main_hits = dms.ui.HitMap.new()
+    let pop_hits = dms.ui.HitMap.new()
+    let toast_hits = dms.ui.HitMap.new()
+    let lock_hits_map: Map<i32, dms.ui.HitMap> = Map.new()
+
+    if sh.preview_mode {
+        sh.open_popout(.Launcher)
+    }
+
+    // Kick off non-blocking startup status probe AFTER Wayland connects so the bar renders instantaneously!
+    let probe_active = dms.services.start_system_probe_async(dms.services.ProbeRequest { clipboard: true })
+    let _ = dms.services.sample_network_traffic(mut sh.net, std.perf.now_ns())
+
+    // Register real native Polkit Authentication Agent (for mounting drives, pkexec, etc.) in live sessions!
+    let polkit_fd: i32 = if !sh.preview_mode { dms.services.SysNative.polkit_start() } else { -1 }
+    defer {
+        if polkit_fd >= 0 {
+            dms.services.SysNative.polkit_stop()
+        }
+    }
+    let last_polkit_seq: u32 = 0
+
+    // Start real D-Bus StatusNotifierWatcher system tray host in live sessions!
+    let tray_started = if !sh.preview_mode { dms.services.SysNative.tray_start() != 0 } else { false }
+    let tray_fd: i32 = if tray_started { dms.services.SysNative.tray_eventfd() } else { -1 }
+    let probe_fd: i32 = dms.services.SysNative.probe_eventfd()
+    defer {
+        if tray_started {
+            dms.services.SysNative.tray_stop()
+        }
+    }
+    let last_tray_seq: u32 = 0
+    let last_tray_menu_seq: u32 = 0
+    let last_thumb_seq: u32 = dms.ui.thumb_ready_seq()
+    let last_synced_light_mode = sh.cfg.theme.light_mode
+    let last_synced_primary = sh.palette.primary
+    if !sh.preview_mode {
+        dms.services.sync_system_color_scheme(sh.palette, last_synced_light_mode)
+        dms.services.boost_self_cgroup_priority()
+    }
+    dms.ui.perf_log("startup: use_layer=${use_layer} out=${out_w}x${out_h} out_scale=${out_scale} panel_style=${sh.cfg.theme.panel_style}")
+
+    let dirty_main = true
+    let dirty_pop = true
+    let dirty_pop_anim = false
+    let dirty_osd = true
+    let dirty_toast = false
+    let dirty_lock = false
+    let dirty_bg = !bg_slots.is_empty()
+    let deferred_discovery_done = sh.preview_mode
+    let last_active_ns = std.perf.now_ns()
+    let last_min: u8 = 255
+    let last_ns = last_active_ns
+    let last_sysfs_ns = last_ns
+    let last_clip_probe_ns = last_ns
+    let last_net_ns = last_ns
+    let last_niri_retry_ns = last_ns
+    let pending_paste_ns: u64 = 0
+    let last_vol_chime_ns: u64 = 0
+    let last_net_status_seq: u32 = sh.net_status_seq
+    let net_status_deadline_ns: u64 = 0
+
+    while !sh.quit_requested {
+        let now_ns = std.perf.now_ns()
+        let dt_raw = (now_ns - last_ns).to_f64() / 1_000_000_000.0
+        last_ns = now_ns
+        let dt_sec = std.f32.clamp(dt_raw.to_f32(), 0.001, 0.05)
+
+        if sh.net_status_seq != last_net_status_seq {
+            last_net_status_seq = sh.net_status_seq
+            net_status_deadline_ns = if sh.net.status_msg is .Some(_) { now_ns + 5_000_000_000u64 } else { 0u64 }
+        }
+        if sh.net.status_msg is .Some(_) && net_status_deadline_ns > 0 && now_ns >= net_status_deadline_ns {
+            sh.set_net_status(.None)
+            last_net_status_seq = sh.net_status_seq
+            net_status_deadline_ns = 0
+            if !sh.locked {
+                if use_layer { dirty_pop = true } else { dirty_main = true }
+            }
+        }
+
+        let now = dms.core.current_local_time()
+        if now.minute != last_min {
+            last_min = now.minute
+            if !sh.locked { dirty_main = true }
+            if sh.locked { dirty_lock = true }
+            if sh.active_popout is .Calendar { dirty_pop = true }
+        }
+
+        // Poll non-blocking async background system probe worker (zero UI stalls!)
+        if tray_started {
+            let tseq = dms.services.SysNative.tray_seq()
+            if tseq != last_tray_seq {
+                last_tray_seq = tseq
+                sh.tray_apps = dms.services.read_live_tray_apps()
+                if !sh.locked { dirty_main = true }
+            }
+            let mseq = dms.services.SysNative.tray_menu_seq()
+            if mseq != last_tray_menu_seq {
+                last_tray_menu_seq = mseq
+                let app_i = dms.services.SysNative.tray_menu_app_index()
+                let rows = dms.services.read_live_tray_menu()
+                if !sh.locked && app_i >= 0 && app_i.to_u64() < sh.tray_apps.len() && !rows.is_empty() {
+                    let items: Vec<TrayMenuEntry> = []
+                    for r in 0..rows.len() {
+                        let row = rows[r]
+                        items.push(TrayMenuEntry {
+                            id: row.id
+                            label: row.label.clone()
+                            enabled: row.enabled
+                            checked: row.checked
+                            is_separator: row.is_separator
+                            parent: row.parent
+                            has_children: row.has_children
+                            has_toggle: row.has_toggle
+                            is_radio: row.is_radio
+                        })
+                    }
+                    sh.active_tray_idx = app_i
+                    sh.open_tray_menu(move items)
+                    if use_layer { dirty_pop = true } else { dirty_main = true }
+                }
+            }
+        }
+
+        // Poll non-blocking async Wi-Fi connect worker (woken via probe eventfd).
+        let wfc_st = dms.services.poll_wifi_connect_async()
+        if wfc_st == 2 || wfc_st == 3 {
+            let ssid = sh.wifi_connect_ssid.clone()
+            sh.wifi_connect_ssid = ""
+            if wfc_st == 2 {
+                if ssid.is_empty() {
+                    sh.set_net_status(.Some("Wi-Fi connected"))
+                } else {
+                    sh.set_net_status(.Some("Connected to ${ssid}"))
+                }
+                if dms.services.start_system_probe_async(dms.services.ProbeRequest { wifi_scan: true }) {
+                    probe_active = true
+                    sh.net.wifi_scanning = true
+                }
+            } else if ssid.is_empty() {
+                sh.set_net_status(.Some("Wi-Fi connection failed"))
+            } else {
+                sh.set_net_status(.Some("Failed to connect to ${ssid}"))
+            }
+            if !sh.locked { dirty_pop = true }
+        }
+        if !sh.popout_spring.is_active() && (sh.active_popout is .WallpaperPicker || sh.active_popout is .Settings || sh.active_popout is .Clipboard || sh.active_popout is .Launcher) {
+            let th_seq = dms.ui.thumb_ready_seq()
+            if th_seq != last_thumb_seq {
+                last_thumb_seq = th_seq
+                dirty_pop = true
+            }
+        }
+        if probe_active || sh.net.wifi_scanning {
+            let pr_st = dms.services.poll_system_probe_async()
+            if pr_st == 2 {
+                probe_active = false
+                let pd = apply_probe_results(mut sh)
+                if pd.bar && !sh.locked { dirty_main = true }
+                if pd.pop && !sh.locked { dirty_pop = true }
+                if pd.lock && sh.locked { dirty_lock = true }
+            } else if pr_st == 0 {
+                probe_active = false
+            }
+        }
+
+        // Instant kernel `/proc/net/dev` + `/etc/resolv.conf` refresh every 1s ONLY while Network Panel is open!
+        if (sh.active_popout is .NetworkPanel) && now_ns >= last_net_ns + 1_000_000_000u64 {
+            last_net_ns = now_ns
+            if dms.services.sample_network_traffic(mut sh.net, now_ns) {
+                dirty_pop = true
+            }
+        }
+
+        // Periodic lightweight sysfs refresh (every 10s) + 24h network traffic accounting + async probe kick!
+        if now_ns >= last_sysfs_ns + 10_000_000_000u64 {
+            last_sysfs_ns = now_ns
+            let _ = dms.services.sample_network_traffic(mut sh.net, now_ns)
+            let now_u_net = (std.sys.Clock.wall().ns / 1_000_000_000).to_u64()
+            let _ = sh.net.sync_daily_usage(now_u_net)
+            let next_bat = dms.services.read_battery()
+            if next_bat != sh.battery {
+                sh.battery = move next_bat
+                if !sh.locked { dirty_main = true }
+            }
+            let next_br = dms.services.read_brightness()
+            if next_br != sh.brightness {
+                sh.brightness = move next_br
+                if !sh.locked { dirty_main = true }
+                if sh.active_popout is .ControlCenter { dirty_pop = true }
+            }
+            if !probe_active && now_ns >= last_clip_probe_ns + 30_000_000_000u64 && dms.services.start_system_probe_async(dms.services.ProbeRequest { clipboard: true }) {
+                last_clip_probe_ns = now_ns
+                probe_active = true
+            }
+        }
+        if niri_stream is .None && now_ns >= last_niri_retry_ns + 5_000_000_000u64 {
+            last_niri_retry_ns = now_ns
+            if dms.services.NiriStream.connect() is .Some(ns) {
+                if std.mem.replace(mut niri_stream, .Some(move ns)) is .Some(old) {
+                    old.close()
+                }
+            }
+        }
+
+        // Poll generation-tracked async PAM worker (cancelling stale dialogs never corrupts other popouts!)
+        if sh.pam_gen > 0 {
+            let owner = sh.pam_owner
+            match dms.services.poll_pam_verify_async(sh.pam_gen) {
+                .Succeeded => {
+                    sh.pam_gen = 0
+                    sh.pam_owner = .None
+                    if owner is .DemoAuth {
+                        if sh.active_popout is .PolkitDialog {
+                            sh.polkit = .None
+                            sh.close_popout()
+                            dirty_pop = true
+                        }
+                    } else if owner is .Lock {
+                        sh.unlock_ok()
+                        if !sh.lock_unlocking {
+                            lock_pm.resize(0, 0)
+                            bg.clear()
+                            lock_hits_map = Map.new()
+                            dirty_main = true
+                        } else {
+                            dirty_lock = true
+                        }
+                    }
+                }
+                .Failed => {
+                    sh.pam_gen = 0
+                    sh.pam_owner = .None
+                    if owner is .DemoAuth {
+                        if sh.active_popout is .PolkitDialog && sh.polkit is .Some(pk) {
+                            let next_pk = pk.clone()
+                            next_pk.password = ""
+                            next_pk.verifying = false
+                            next_pk.error = .Some("Authentication failed")
+                            sh.polkit = .Some(move next_pk)
+                            dirty_pop = true
+                        }
+                    } else if owner is .Lock {
+                        sh.lock_auth_failed("Incorrect password")
+                        dirty_lock = true
+                    }
+                }
+                .Idle => {
+                    sh.pam_gen = 0
+                    sh.pam_owner = .None
+                }
+                .InProgress => ()
+            }
+        }
+
+        let act_d = execute_shell_actions(mut sh, mut lock_slot, mut dmenu_client)
+        if act_d.probe { probe_active = true }
+        if sh.net_status_seq != last_net_status_seq {
+            last_net_status_seq = sh.net_status_seq
+            net_status_deadline_ns = if sh.net.status_msg is .Some(_) { now_ns + 5_000_000_000u64 } else { 0u64 }
+        }
+        if !sh.preview_mode && (sh.cfg.theme.light_mode != last_synced_light_mode || sh.palette.primary != last_synced_primary) {
+            last_synced_light_mode = sh.cfg.theme.light_mode
+            last_synced_primary = sh.palette.primary
+            dms.services.sync_system_color_scheme(sh.palette, last_synced_light_mode)
+        }
+        if act_d.bar { dirty_main = true }
+        if act_d.pop { dirty_pop = true }
+        if act_d.osd { dirty_osd = true }
+        if act_d.lock { dirty_lock = true }
+        if act_d.bg && !bg_slots.is_empty() { dirty_bg = true }
+        if act_d.auto_paste && use_layer {
+            pending_paste_ns = now_ns + 100_000_000u64
+        }
+        if act_d.volume_chime && !sh.audio.muted && now_ns >= last_vol_chime_ns + 140_000_000u64 {
+            last_vol_chime_ns = now_ns
+            dms.services.play_volume_feedback()
+        }
+        if pending_paste_ns > 0 && now_ns >= pending_paste_ns {
+            pending_paste_ns = 0
+            let _ = dms.wayland.NativeWl.send_ctrl_v()
+        }
+
+        // Live bar reconfiguration (position/style/preset/opacity/height/enabled changes take effect immediately!)
+        if use_layer && act_d.reconfigure_bar {
+            if main_slot >= 0 {
+                dms.wayland.NativeWl.close_slot(main_slot)
+                main_slot = -1
+                main_pm.resize(0, 0)
+                main_hits.clear()
+            }
+            if sh.cfg.bar.enabled {
+                main_h = bar_surface_height(sh.cfg.bar)
+                main_slot = open_bar_layer_surface(sh)
+                dirty_main = true
+            } else {
+                dirty_main = false
+            }
+        }
+
+        // Reclaim lock buffers immediately once unlocked
+        if !sh.locked && lock_pm.width > 0 {
+            lock_pm.resize(0, 0)
+            if use_layer { bg.clear() }
+            lock_hits_map = Map.new()
+            dms.wayland.NativeWl.trim_all_idle_shm()
+            dms.ui.trim_heap_memory()
+        }
+
+        let tick = sh.tick(dt_sec)
+        if tick.any_animating() {
+            last_active_ns = now_ns
+            if use_layer {
+                if tick.osd { dirty_osd = true }
+                if tick.lock { dirty_lock = true }
+                if tick.notification_popups { dirty_toast = true }
+                if tick.launcher || tick.control_center || tick.notification_center || tick.calendar
+                    || tick.clipboard || tick.wallpaper_picker || tick.window_switcher || tick.power_menu
+                    || tick.settings || tick.tray_menu || tick.polkit
+                {
+                    dirty_pop_anim = true
+                }
+            } else {
+                dirty_main = true
+            }
+        }
+
+        if use_layer {
+            // 1. Lazy Popout + 4-byte Click-Outside Dismissal Backdrop lifecycle!
+            // Unified `dms-panel` surface (pad_side=0, geometry-corner-radius 24) means switching Solid/Frosted/LiquidGlass
+            // NEVER destroys or reopens the surface -> ZERO 0.1s disappear/flicker!
+            let pop_tray_moved = sh.active_popout is .TrayMenu && pop_kind is .TrayMenu && sh.tray_menu_anchor_x != pop_tray_anchor_x
+            let pop_tray_resized = false
+            if sh.active_popout is .TrayMenu && pop_kind is .TrayMenu {
+                let (raw_pw, raw_ph) = popout_dimensions(sh, .TrayMenu)
+                let max_pw = if out_w > 100 { out_w - 16 } else { 240u32 }
+                let max_ph = if out_h > 100 { out_h - 16 } else { 200u32 }
+                let want_pw = ((if raw_pw > max_pw { max_pw } else { raw_pw } + 3) / 4) * 4
+                let want_ph = ((if raw_ph > max_ph { max_ph } else { raw_ph } + 3) / 4) * 4
+                if want_pw != pop_w || want_ph != pop_h {
+                    pop_tray_resized = true
+                }
+            }
+            if sh.active_popout != pop_kind || pop_tray_moved || pop_tray_resized {
+                if (pop_kind is .WallpaperPicker || pop_kind is .Settings) && !(sh.active_popout is .WallpaperPicker || sh.active_popout is .Settings) {
+                    dms.ui.clear_wallpaper_thumbs()
+                    dms.ui.trim_heap_memory()
+                }
+                if pop_slot >= 0 {
+                    dms.wayland.NativeWl.close_slot(pop_slot)
+                    pop_slot = -1
+                    pop_pm.resize(0, 0)
+                    pop_cache_pm.resize(0, 0)
+                    pop_cache_valid = false
+                    pop_hits.clear()
+                    pop_w = 0
+                    pop_h = 0
+                    dms.wayland.NativeWl.trim_all_idle_shm()
+                    dms.ui.trim_heap_memory()
+                }
+                if backdrop_slot >= 0 {
+                    dms.wayland.NativeWl.close_slot(backdrop_slot)
+                    backdrop_slot = -1
+                    backdrop_committed = false
+                }
+                pop_kind = sh.active_popout
+                pop_tray_anchor_x = if pop_kind is .TrayMenu { sh.tray_menu_anchor_x } else { -1.0 }
+                if pop_kind != .None && !sh.locked {
+                    if pop_kind is .PowerMenu || pop_kind is .BatteryPanel {
+                        sh.uptime_text = dms.services.read_uptime_short()
+                        sh.battery = dms.services.read_battery()
+                    }
+                    if (pop_kind is .ControlCenter || pop_kind is .AudioPanel || pop_kind is .NetworkPanel || pop_kind is .Clipboard || pop_kind is .Launcher) && !probe_active {
+                        let _ = dms.services.sample_network_traffic(mut sh.net, now_ns)
+                        probe_active = dms.services.start_system_probe_async(dms.services.ProbeRequest {
+                            wifi_scan: pop_kind is .NetworkPanel
+                            clipboard: (pop_kind is .Clipboard || pop_kind is .Launcher)
+                        })
+                    }
+                    // Open 4-byte transparent click-outside dismissal shield on Layer.Top (always below Overlay pop_slot!)
+                    if !(pop_kind is .PolkitDialog) {
+                        backdrop_slot = dms.wayland.NativeWl.open_layer(
+                            "dms-click-shield",
+                            dms.wayland.layer_code(.Top),
+                            dms.wayland.anchor_bits(dms.wayland.Anchor.all()),
+                            0,
+                            0,
+                            -1,
+                            dms.wayland.keyboard_code(.None),
+                            0, 0, 0, 0,
+                        )
+                        backdrop_committed = false
+                    }
+                    let (raw_pw, raw_ph) = popout_dimensions(sh, pop_kind)
+                    let max_pw = if out_w > 100 { out_w - 16 } else { 240u32 }
+                    let max_ph = if out_h > 100 { out_h - 16 } else { 200u32 }
+                    let pw = ((if raw_pw > max_pw { max_pw } else { raw_pw } + 3) / 4) * 4
+                    let ph = ((if raw_ph > max_ph { max_ph } else { raw_ph } + 3) / 4) * 4
+                    let pad_side: u32 = 0
+                    pop_pad = pad_side
+                    let sw = pw
+                    let sh_h = ph
+                    let anchor = match pop_kind {
+                        .ControlCenter | .AudioPanel | .NetworkPanel | .BatteryPanel | .Notifications | .Clipboard | .TrayMenu => dms.wayland.Anchor { top: true, right: true }
+                        .WallpaperPicker => dms.wayland.Anchor { top: true, left: true }
+                        .Calendar | .Launcher => dms.wayland.Anchor { top: true }
+                        _ => dms.wayland.Anchor {}
+                    }
+                    let bar_excl = sh.cfg.bar.effective_surface_height().to_i32()
+                    let m_top: i32 = match pop_kind {
+                        .ControlCenter | .AudioPanel | .NetworkPanel | .BatteryPanel | .Notifications | .Calendar | .Clipboard | .WallpaperPicker | .TrayMenu => bar_excl + 6
+                        .Launcher => sh.cfg.launcher.top_offset
+                        _ => 0
+                    }
+                    let tray_m_right: i32 = if sh.tray_menu_anchor_x >= 0.0 {
+                        let ml = tray_menu_anchor_left(sh.tray_menu_anchor_x, sw.to_f32(), main_w.to_f32())
+                        std.f32.max(main_w.to_f32() - ml - sw.to_f32(), 0.0).to_i32()
+                    } else {
+                        12
+                    }
+                    let m_right: i32 = match pop_kind {
+                        .ControlCenter | .AudioPanel | .NetworkPanel | .BatteryPanel | .Notifications | .Clipboard => 12
+                        .TrayMenu => tray_m_right
+                        _ => 0
+                    }
+                    let m_left: i32 = match pop_kind {
+                        .WallpaperPicker => 12
+                        _ => 0
+                    }
+                    pop_slot = dms.wayland.NativeWl.open_layer(
+                        "dms-panel",
+                        dms.wayland.layer_code(.Overlay),
+                        dms.wayland.anchor_bits(anchor),
+                        sw,
+                        sh_h,
+                        -1,
+                        dms.wayland.keyboard_code(.Exclusive),
+                        m_top, m_right, 0, m_left,
+                    )
+                    if pop_slot >= 0 {
+                        pop_w = sw
+                        pop_h = sh_h
+                        dms.wayland.NativeWl.set_input_region(pop_slot, 0, 0, pw.to_i32(), ph.to_i32())
+                        dirty_pop = true
+                        pop_cache_valid = false
+                        last_active_ns = now_ns
+                    }
+                }
+            }
+
+            // 2. Lazy OSD layer-shell lifecycle (empty click-through input region!)
+            if sh.osd_payload is .Some(_) && osd_slot < 0 && !sh.locked {
+                osd_w = 340
+                osd_h = 96
+                osd_slot = dms.wayland.NativeWl.open_layer(
+                    "dms-osd",
+                    dms.wayland.layer_code(.Overlay),
+                    dms.wayland.anchor_bits(dms.wayland.Anchor { bottom: true }),
+                    osd_w,
+                    osd_h,
+                    0,
+                    dms.wayland.keyboard_code(.None),
+                    0, 0, 28, 0,
+                )
+                if osd_slot >= 0 {
+                    dms.wayland.NativeWl.set_input_region(osd_slot, 0, 0, 0, 0)
+                    dirty_osd = true
+                    last_active_ns = now_ns
+                }
+            } else if (sh.osd_payload is .None || sh.locked) && osd_slot >= 0 {
+                dms.wayland.NativeWl.close_slot(osd_slot)
+                osd_slot = -1
+                osd_pm.resize(0, 0)
+            }
+
+            // 2b. Lazy Notification Toast layer-shell lifecycle (real production toasts!)
+            let want_toast = sh.cfg.notifications.enabled && !sh.cfg.notifications.dnd
+                && !(sh.active_popout is .Notifications) && !sh.locked
+                && !sh.notifications.items.is_empty() && sh.toast_spring.value > 0.01
+            if want_toast && toast_slot < 0 {
+                toast_w = 380
+                toast_h = 260
+                let t_anchor = match sh.cfg.notifications.position {
+                    .TopRight => dms.wayland.Anchor { top: true, right: true }
+                    .TopCenter => dms.wayland.Anchor { top: true }
+                    .BottomRight => dms.wayland.Anchor { bottom: true, right: true }
+                }
+                let bar_ex = sh.cfg.bar.effective_surface_height().to_i32()
+                toast_slot = dms.wayland.NativeWl.open_layer(
+                    "dms-toast",
+                    dms.wayland.layer_code(.Overlay),
+                    dms.wayland.anchor_bits(t_anchor),
+                    toast_w,
+                    toast_h,
+                    0,
+                    dms.wayland.keyboard_code(.None),
+                    if sh.cfg.notifications.position is .BottomRight { 0 } else { bar_ex + 8 },
+                    if sh.cfg.notifications.position is .TopCenter { 0 } else { 12 },
+                    if sh.cfg.notifications.position is .BottomRight { 12 } else { 0 },
+                    0,
+                )
+                if toast_slot >= 0 {
+                    dirty_toast = true
+                    last_active_ns = now_ns
+                }
+            } else if !want_toast && toast_slot >= 0 {
+                dms.wayland.NativeWl.close_slot(toast_slot)
+                toast_slot = -1
+                toast_pm.resize(0, 0)
+                toast_hits.clear()
+            }
+
+            // 2c. Lazy click-through Bar Tooltip layer-shell lifecycle
+            let cur_tip = if sh.active_popout == .None && !sh.locked && sh.hovered is .Some(hv) && hv.starts_with("bar:") {
+                hv.clone()
+            } else {
+                ""
+            }
+            if cur_tip != tip_key {
+                if tip_slot >= 0 {
+                    dms.wayland.NativeWl.close_slot(tip_slot)
+                    tip_slot = -1
+                    tip_pm.resize(0, 0)
+                    tip_committed = false
+                }
+                tip_key = move cur_tip
+                if !tip_key.is_empty() && main_hits.find_rect(tip_key) is .Some(anchor_r) {
+                    let tip_txt = bar_tooltip_text(sh, tip_key, now)
+                    if !tip_txt.is_empty() {
+                        let raw_tw = std.f32.clamp(dms.ui.measure_text_ft(tip_txt, 11.5, true) + 28.0, 68.0, 340.0).to_u32()
+                        let tw_u: u32 = ((raw_tw + 3) / 4) * 4
+                        let th_u: u32 = 34
+                        tip_w = tw_u
+                        // Clamp against logical `main_w` (NOT physical `out_w`) so far-right bar tooltips NEVER clip off-screen!
+                        let max_left = std.f32.max(main_w.to_f32() - tw_u.to_f32() - 6.0, 6.0)
+                        let m_left = std.f32.clamp(anchor_r.center_x() - tw_u.to_f32() * 0.5, 6.0, max_left).to_i32()
+                        let bar_ex = sh.cfg.bar.effective_surface_height().to_i32()
+                        let t_anchor = if sh.cfg.bar.position is .Top {
+                            dms.wayland.Anchor { top: true, left: true }
+                        } else {
+                            dms.wayland.Anchor { bottom: true, left: true }
+                        }
+                        tip_slot = dms.wayland.NativeWl.open_layer(
+                            "dms-tooltip",
+                            dms.wayland.layer_code(.Overlay),
+                            dms.wayland.anchor_bits(t_anchor),
+                            tw_u,
+                            th_u,
+                            -1,
+                            dms.wayland.keyboard_code(.None),
+                            if sh.cfg.bar.position is .Top { bar_ex + 4 } else { 0 },
+                            0,
+                            if sh.cfg.bar.position is .Bottom { bar_ex + 4 } else { 0 },
+                            m_left,
+                        )
+                        if tip_slot >= 0 {
+                            dms.wayland.NativeWl.set_input_region(tip_slot, 0, 0, 0, 0)
+                            tip_committed = false
+                        }
+                    }
+                }
+            }
+
+            // 3. Render dirty layer surfaces (checking logical pop_w/osd_w so idle reclaim NEVER freezes repaints!)
+            if (dirty_bg || wp_trans_active) && !bg_slots.is_empty() && !sh.locked {
+                if dirty_bg && sh.cfg.animations.enabled && sh.cfg.theme.wallpaper_path != last_bg_wp_path && last_bg_wp_path is .Some(prev_wp) && !prev_wp.is_empty() && sh.cfg.theme.wallpaper_path is .Some(next_wp) && !next_wp.is_empty() {
+                    let bs0 = bg_slots[0]
+                    if dms.wayland.NativeWl.slot_is_configured(bs0) != 0 {
+                        let bw0 = dms.wayland.NativeWl.slot_width(bs0).to_u32()
+                        let bh0 = dms.wayland.NativeWl.slot_height(bs0).to_u32()
+                        if bw0 > 64 && bh0 > 64 {
+                            let dpr0 = slot_dpr(bs0, sh.cfg)
+                            wp_old_pm.resize_scaled(bw0, bh0, dpr0)
+                            let old_ok = wp_old_pm.load_wallpaper(prev_wp, sh.cfg.theme.wallpaper_fit)
+                            wp_new_pm.resize_scaled(bw0, bh0, dpr0)
+                            let new_ok = wp_new_pm.load_wallpaper(next_wp, sh.cfg.theme.wallpaper_fit)
+                            if old_ok && new_ok {
+                                wp_blend_pm.resize_scaled(bw0, bh0, dpr0)
+                                wp_trans_active = true
+                                wp_trans_t = 0.0
+                                last_bg_wp_path = sh.cfg.theme.wallpaper_path.clone()
+                                dirty_bg = false
+                            } else {
+                                wp_old_pm.resize(0, 0)
+                                wp_new_pm.resize(0, 0)
+                                wp_blend_pm.resize(0, 0)
+                                wp_trans_active = false
+                            }
+                        }
+                    }
+                }
+
+                if wp_trans_active {
+                    wp_trans_t += dt_sec / 0.45
+                    let done_t = wp_trans_t >= 1.0
+                    let prog = if done_t { 1.0f32 } else { wp_trans_t }
+                    if !done_t {
+                        wp_blend_pm.blit_wallpaper_reveal(wp_old_pm, wp_new_pm, 0.5, 0.42, prog)
+                    }
+                    let all_tr_ok = true
+                    for bs in bg_slots {
+                        if dms.wayland.NativeWl.slot_is_configured(bs) != 0 {
+                            let wf: i32 = if done_t { 0 } else { 1 }
+                            let rc = if done_t {
+                                dms.wayland.NativeWl.commit_pixels_scaled(bs, wp_new_pm.pixels.view_of(), wp_new_pm.phys_w, wp_new_pm.phys_h, wp_new_pm.width, wp_new_pm.height, 0)
+                            } else {
+                                dms.wayland.NativeWl.commit_pixels_scaled(bs, wp_blend_pm.pixels.view_of(), wp_blend_pm.phys_w, wp_blend_pm.phys_h, wp_blend_pm.width, wp_blend_pm.height, wf)
+                            }
+                            if rc != 0 {
+                                all_tr_ok = false
+                            } else if done_t {
+                                dms.wayland.NativeWl.trim_idle_shm(bs)
+                            }
+                        }
+                    }
+                    if done_t && all_tr_ok {
+                        wp_trans_active = false
+                        wp_old_pm.resize(0, 0)
+                        wp_new_pm.resize(0, 0)
+                        wp_blend_pm.resize(0, 0)
+                        dms.ui.trim_heap_memory()
+                    }
+                    last_active_ns = now_ns
+                } else if dirty_bg {
+                    let all_bg_ok = true
+                    for bs in bg_slots {
+                        if dms.wayland.NativeWl.slot_is_configured(bs) != 0 {
+                            let bw = dms.wayland.NativeWl.slot_width(bs).to_u32()
+                            let bh = dms.wayland.NativeWl.slot_height(bs).to_u32()
+                            if bw > 64 && bh > 64 {
+                                let dpr = slot_dpr(bs, sh.cfg)
+                                let tmp_bg = dms.ui.Pixmap.new(0, 0)
+                                tmp_bg.resize_scaled(bw, bh, dpr)
+                                let loaded = if sh.cfg.theme.wallpaper_path is .Some(wp) && !wp.is_empty() {
+                                    tmp_bg.load_wallpaper(wp, sh.cfg.theme.wallpaper_fit)
+                                } else {
+                                    false
+                                }
+                                if !loaded {
+                                    render_backdrop(mut tmp_bg, sh.palette)
+                                }
+                                if dms.wayland.NativeWl.commit_pixels_scaled(bs, tmp_bg.pixels.view_of(), tmp_bg.phys_w, tmp_bg.phys_h, tmp_bg.width, tmp_bg.height, 0) != 0 {
+                                    all_bg_ok = false
+                                } else {
+                                    dms.wayland.NativeWl.trim_idle_shm(bs)
+                                }
+                            }
+                        } else {
+                            all_bg_ok = false
+                        }
+                    }
+                    if all_bg_ok {
+                        dirty_bg = false
+                        last_bg_wp_path = sh.cfg.theme.wallpaper_path.clone()
+                        dms.ui.trim_heap_memory()
+                    }
+                }
+            }
+            if dirty_main && !sh.locked {
+                if !sh.cfg.bar.enabled || main_slot < 0 {
+                    dirty_main = false
+                } else if main_w > 32 && main_h > 16 && dms.wayland.NativeWl.slot_is_configured(main_slot) != 0 {
+                    let dpr = slot_dpr(main_slot, sh.cfg)
+                    main_pm.resize_scaled(main_w, main_h, dpr)
+                    main_hits.clear()
+                    main_pm.clear_native(dms.core.COLOR_TRANSPARENT)
+                    render_bar(mut main_pm, mut main_hits, sh, now.format_bar_clock(sh.cfg.bar))
+                    let br = bar_bounds(sh.cfg.bar, main_w.to_f32(), main_h.to_f32())
+                    dms.wayland.NativeWl.set_input_region(
+                        main_slot,
+                        br.x.to_i32(),
+                        br.y.to_i32(),
+                        br.w.to_i32(),
+                        br.h.to_i32(),
+                    )
+                    if dms.wayland.NativeWl.commit_pixels_scaled(main_slot, main_pm.pixels.view_of(), main_pm.phys_w, main_pm.phys_h, main_pm.width, main_pm.height, 0) == 0 {
+                        dirty_main = false
+                        last_active_ns = now_ns
+                    }
+                }
+            }
+            // Commit 4-byte 1x1 transparent click-outside dismissal shield stretched via wp_viewport!
+            if backdrop_slot >= 0 && !backdrop_committed && dms.wayland.NativeWl.slot_is_configured(backdrop_slot) != 0 {
+                let bw = dms.wayland.NativeWl.slot_width(backdrop_slot).to_u32()
+                let bh = dms.wayland.NativeWl.slot_height(backdrop_slot).to_u32()
+                let tw = if bw > 0 { bw } else { out_w }
+                let th = if bh > 0 { bh } else { out_h }
+                let one_px: [u32; 1] = [0u32]
+                if dms.wayland.NativeWl.commit_pixels_scaled(backdrop_slot, one_px, 1, 1, tw, th, 0) == 0 {
+                    backdrop_committed = true
+                }
+            }
+            if (dirty_pop || dirty_pop_anim) && pop_slot >= 0 && !sh.locked && pop_w > pop_pad * 2 && pop_h > pop_pad * 2 && dms.wayland.NativeWl.slot_is_configured(pop_slot) != 0 {
+                let t_pop0 = std.perf.now_ns()
+                let dpr = slot_dpr(pop_slot, sh.cfg)
+                pop_pm.resize_scaled(pop_w, pop_h, dpr)
+                let pad_f = pop_pad.to_f32()
+                let inner = dms.ui.Rect.new(pad_f, pad_f, (pop_w - pop_pad * 2).to_f32(), (pop_h - pop_pad * 2).to_f32())
+                let sp_t = std.f32.clamp(sh.popout_spring.value, 0.0, 1.0)
+                if dirty_pop {
+                    pop_cache_valid = false
+                }
+                if tick.any_animating() {
+                    if !pop_cache_valid {
+                        let saved_sp = sh.popout_spring.value
+                        sh.popout_spring.value = 1.0
+                        pop_cache_pm.resize_scaled(pop_w, pop_h, dpr)
+                        pop_hits.clear()
+                        pop_cache_pm.clear_native(dms.core.COLOR_TRANSPARENT)
+                        render_popout_into_rect(mut pop_cache_pm, mut pop_hits, mut sh, inner, now)
+                        sh.popout_spring.value = saved_sp
+                        pop_cache_valid = true
+                    }
+                    // Silky 60fps spring zoom (94% -> 100%) + gentle vertical settle + smooth fade!
+                    let anim_scale = 0.94 + 0.06 * sp_t
+                    let anim_dy = (1.0 - sp_t) * -10.0
+                    let anim_alpha = 0.30 + 0.70 * sp_t
+                    pop_pm.blit_scale_alpha(pop_cache_pm, anim_scale, anim_dy, anim_alpha)
+                } else if pop_cache_valid && !dirty_pop {
+                    pop_pm.blit_alpha_offset(pop_cache_pm, 0.0, 1.0)
+                    pop_cache_pm.resize(0, 0)
+                    pop_cache_valid = false
+                } else {
+                    if pop_cache_pm.width > 0 {
+                        pop_cache_pm.resize(0, 0)
+                        pop_cache_valid = false
+                    }
+                    pop_hits.clear()
+                    pop_pm.clear_native(dms.core.COLOR_TRANSPARENT)
+                    render_popout_into_rect(mut pop_pm, mut pop_hits, mut sh, inner, now)
+                }
+                let t_pop1 = std.perf.now_ns()
+                let wf: i32 = if tick.any_animating() { 1 } else { 0 }
+                if dms.wayland.NativeWl.commit_pixels_scaled(pop_slot, pop_pm.pixels.view_of(), pop_pm.phys_w, pop_pm.phys_h, pop_pm.width, pop_pm.height, wf) == 0 {
+                    dirty_pop = false
+                    dirty_pop_anim = false
+                    last_active_ns = now_ns
+                }
+                let t_pop2 = std.perf.now_ns()
+                let ren_ms = (t_pop1 - t_pop0) / 1_000_000u64
+                let com_ms = (t_pop2 - t_pop1) / 1_000_000u64
+                if ren_ms + com_ms >= 8u64 {
+                    dms.ui.perf_log("frame pop=${sh.active_popout} phys=${pop_pm.phys_w}x${pop_pm.phys_h} dpr=${dpr} render=${ren_ms}ms commit=${com_ms}ms anim=${wf}")
+                }
+            }
+            if dirty_osd && osd_slot >= 0 && !sh.locked && osd_w > 40 && osd_h > 40 && dms.wayland.NativeWl.slot_is_configured(osd_slot) != 0 {
+                let dpr = slot_dpr(osd_slot, sh.cfg)
+                osd_pm.resize_scaled(osd_w, osd_h, dpr)
+                osd_pm.clear_native(dms.core.COLOR_TRANSPARENT)
+                render_osd(mut osd_pm, sh, dms.ui.Rect.new(20.0, 20.0, (osd_w - 40).to_f32(), (osd_h - 40).to_f32()))
+                let wf: i32 = if tick.osd { 1 } else { 0 }
+                if dms.wayland.NativeWl.commit_pixels_scaled(osd_slot, osd_pm.pixels.view_of(), osd_pm.phys_w, osd_pm.phys_h, osd_pm.width, osd_pm.height, wf) == 0 {
+                    dirty_osd = false
+                    last_active_ns = now_ns
+                }
+            }
+            if dirty_toast && toast_slot >= 0 && !sh.locked && dms.wayland.NativeWl.slot_is_configured(toast_slot) != 0 {
+                let dpr = slot_dpr(toast_slot, sh.cfg)
+                toast_pm.resize_scaled(toast_w, toast_h, dpr)
+                toast_hits.clear()
+                toast_pm.clear_native(dms.core.COLOR_TRANSPARENT)
+                render_notification_toasts(mut toast_pm, mut toast_hits, sh)
+                let wf: i32 = if tick.notification_popups { 1 } else { 0 }
+                if dms.wayland.NativeWl.commit_pixels_scaled(toast_slot, toast_pm.pixels.view_of(), toast_pm.phys_w, toast_pm.phys_h, toast_pm.width, toast_pm.height, wf) == 0 {
+                    dirty_toast = false
+                    last_active_ns = now_ns
+                }
+            }
+            if tip_slot >= 0 && !tip_committed && !tip_key.is_empty() && dms.wayland.NativeWl.slot_is_configured(tip_slot) != 0 {
+                let dpr = slot_dpr(tip_slot, sh.cfg)
+                tip_pm.resize_scaled(tip_w, 34, dpr)
+                tip_pm.clear_native(dms.core.COLOR_TRANSPARENT)
+                let tip_txt = bar_tooltip_text(sh, tip_key, now)
+                if !tip_txt.is_empty() {
+                    let tr = dms.ui.Rect.new(2.0, 4.0, tip_w.to_f32() - 4.0, 26.0)
+                    let tip_bg = if sh.palette.is_light { dms.core.Color.rgba(28, 26, 36, 240) } else { dms.core.Color.rgba(242, 240, 248, 242) }
+                    let tip_fg = if sh.palette.is_light { dms.core.Color.rgb(248, 248, 252) } else { dms.core.Color.rgb(20, 18, 28) }
+                    tip_pm.fill_rounded_rect_native(tr, 9.0, tip_bg)
+                    tip_pm.draw_text_ft(tip_txt, tr, 11.5, true, tip_fg, .Center)
+                    if dms.wayland.NativeWl.commit_pixels_scaled(tip_slot, tip_pm.pixels.view_of(), tip_pm.phys_w, tip_pm.phys_h, tip_pm.width, tip_pm.height, 0) == 0 {
+                        tip_committed = true
+                    }
+                }
+            }
+            if dirty_lock && (sh.locked || sh.lock_pending) {
+                let n_lock = dms.wayland.NativeWl.lock_slots_count()
+                let all_committed = true
+                let any_ready = false
+                for li in 0..n_lock {
+                    let sl = dms.wayland.NativeWl.lock_slot_at(li)
+                    if sl >= 0 && dms.wayland.NativeWl.slot_is_configured(sl) != 0 {
+                        any_ready = true
+                        let sw = dms.wayland.NativeWl.slot_width(sl).to_u32()
+                        let sh_l = dms.wayland.NativeWl.slot_height(sl).to_u32()
+                        if sw > 32 && sh_l > 32 {
+                            let dpr = slot_dpr(sl, sh.cfg)
+                            lock_pm.resize_scaled(sw, sh_l, dpr)
+                            let lhits = dms.ui.HitMap.new()
+                            render_lock_screen_cached(mut lock_pm, mut bg, mut lhits, sh, now)
+                            lock_hits_map.insert(sl, move lhits)
+                            let wf: i32 = if tick.lock { 1 } else { 0 }
+                            if dms.wayland.NativeWl.commit_pixels_scaled(sl, lock_pm.pixels.view_of(), lock_pm.phys_w, lock_pm.phys_h, lock_pm.width, lock_pm.height, wf) != 0 {
+                                all_committed = false
+                            }
+                        }
+                    } else {
+                        all_committed = false
+                    }
+                }
+                if any_ready && all_committed {
+                    dirty_lock = false
+                    last_active_ns = now_ns
+                }
+            }
+        } else if (sh.locked || sh.lock_pending) && lock_slot >= 0 && dirty_lock {
+            // Non-layer-shell session lock fallback renders lock screen onto its lock slot too!
+            let sw = dms.wayland.NativeWl.slot_width(lock_slot).to_u32()
+            let sh_l = dms.wayland.NativeWl.slot_height(lock_slot).to_u32()
+            if sw > 32 && sh_l > 32 && dms.wayland.NativeWl.slot_is_configured(lock_slot) != 0 {
+                let dpr = slot_dpr(lock_slot, sh.cfg)
+                lock_pm.resize_scaled(sw, sh_l, dpr)
+                let lhits = dms.ui.HitMap.new()
+                render_lock_screen_cached(mut lock_pm, mut bg, mut lhits, sh, now)
+                lock_hits_map.insert(lock_slot, move lhits)
+                if dms.wayland.NativeWl.commit_pixels_scaled(lock_slot, lock_pm.pixels.view_of(), lock_pm.phys_w, lock_pm.phys_h, lock_pm.width, lock_pm.height, 0) == 0 {
+                    dirty_lock = false
+                }
+            }
+        } else if dirty_main && main_w > 32 && main_h > 16 && dms.wayland.NativeWl.slot_is_configured(main_slot) != 0 {
+            let dpr = slot_dpr(main_slot, sh.cfg)
+            main_pm.resize_scaled(main_w, main_h, dpr)
+            render_preview_frame_cached(mut main_pm, mut bg, mut main_hits, mut sh, now)
+            let want_frame: i32 = if tick.any_animating() { 1 } else { 0 }
+            if dms.wayland.NativeWl.commit_pixels_scaled(main_slot, main_pm.pixels.view_of(), main_pm.phys_w, main_pm.phys_h, main_pm.width, main_pm.height, want_frame) == 0 {
+                dirty_main = false
+                last_active_ns = now_ns
+            }
+        }
+
+        // Run app & wallpaper directory scan AFTER first wallpaper + bar frame is already on screen (instant login!)
+        if !deferred_discovery_done && !dirty_bg && !dirty_main {
+            deferred_discovery_done = true
+            sh.apps = dms.services.discover_apps()
+            sh.set_wallpapers(dms.services.discover_wallpapers(sh.cfg.theme.wallpaper_dirs))
+            sh.invalidate_launcher_cache()
+        }
+
+        // Delayed idle memory reclaim (2s grace period avoids alloc churn during hover/typing/scroll!)
+        let anim_now = tick.any_animating() || wp_trans_active
+        let has_alloc = main_pm.width > 0 || pop_pm.width > 0 || pop_cache_pm.width > 0 || osd_pm.width > 0
+            || toast_pm.width > 0 || tip_pm.width > 0 || (!sh.locked && lock_pm.width > 0)
+        if !anim_now && has_alloc && now_ns >= last_active_ns + 2_000_000_000u64 {
+            main_pm.resize(0, 0)
+            pop_pm.resize(0, 0)
+            pop_cache_pm.resize(0, 0)
+            pop_cache_valid = false
+            osd_pm.resize(0, 0)
+            toast_pm.resize(0, 0)
+            tip_pm.resize(0, 0)
+            if !sh.locked { lock_pm.resize(0, 0) }
+            dms.wayland.NativeWl.trim_all_idle_shm()
+            dms.ui.trim_heap_memory()
+        }
+
+        // Compute exact minimum wake timeout across ALL active deadlines -> 0.00% idle CPU & ZERO polling!
+        // Tray & system probes wake instantaneously via kernel eventfds in `poll_multi5`!
+        let timeout: i32 = now.ms_until_next_minute()
+        if anim_now {
+            timeout = 16
+        } else {
+            if sh.pam_gen > 0 || ((sh.active_popout is .WallpaperPicker || sh.active_popout is .Settings || sh.active_popout is .Clipboard || sh.active_popout is .Launcher) && dms.ui.thumbs_pending()) {
+                if 25 < timeout { timeout = 25 }
+            }
+            if !pending_ipc.is_empty() || pending_paste_ns > 0 {
+                if 20 < timeout { timeout = 20 }
+            }
+            if sh.active_popout is .NetworkPanel {
+                let rem = if last_net_ns + 1_000_000_000u64 > now_ns {
+                    ((last_net_ns + 1_000_000_000u64 - now_ns) / 1_000_000u64).to_i32()
+                } else { 10 }
+                if rem < timeout { timeout = if rem < 10 { 10 } else { rem } }
+            }
+            if net_status_deadline_ns > 0 {
+                let rem = if net_status_deadline_ns > now_ns {
+                    ((net_status_deadline_ns - now_ns) / 1_000_000u64).to_i32()
+                } else { 10 }
+                if rem < timeout { timeout = if rem < 10 { 10 } else { rem } }
+            }
+            if niri_stream is .None {
+                let rem = if last_niri_retry_ns + 5_000_000_000u64 > now_ns {
+                    ((last_niri_retry_ns + 5_000_000_000u64 - now_ns) / 1_000_000u64).to_i32()
+                } else { 20 }
+                if rem < timeout { timeout = if rem < 20 { 20 } else { rem } }
+            }
+            let sys_rem = if last_sysfs_ns + 10_000_000_000u64 > now_ns {
+                ((last_sysfs_ns + 10_000_000_000u64 - now_ns) / 1_000_000u64).to_i32()
+            } else { 50 }
+            if sys_rem < timeout { timeout = if sys_rem < 50 { 50 } else { sys_rem } }
+            if has_alloc {
+                let grace_rem = if last_active_ns + 2_000_000_000u64 > now_ns {
+                    ((last_active_ns + 2_000_000_000u64 - now_ns) / 1_000_000u64).to_i32()
+                } else { 10 }
+                if grace_rem < timeout { timeout = if grace_rem < 10 { 10 } else { grace_rem } }
+            }
+            if tick.next_wake_ms is .Some(w_ms) {
+                let wi = w_ms.to_i32()
+                if wi < timeout { timeout = if wi < 1 { 1 } else { wi } }
+            }
+        }
+
+        let ipc_raw = listener.borrow().raw_fd()
+        let niri_raw: i32 = if niri_stream is .Some(ns) { ns.raw_fd() } else { -1 }
+        // While locked, do not poll the level-triggered Polkit eventfd (would busy-spin);
+        // pending events remain queued and are processed immediately after unlock.
+        let poll_polkit_fd: i32 = if sh.locked { -1 } else { polkit_fd }
+        let ready = dms.wayland.NativeWl.poll_multi5(timeout, ipc_raw, niri_raw, poll_polkit_fd, tray_fd, probe_fd)
+        if ready < 0 {
+            break
+        }
+        if (ready & 16) != 0 && tray_fd >= 0 {
+            dms.services.SysNative.tray_drain_eventfd()
+        }
+        if (ready & 32) != 0 && probe_fd >= 0 {
+            dms.services.SysNative.probe_drain_eventfd()
+        }
+
+        // Instant zero-polling native Polkit authentication agent wakeup!
+        if polkit_fd >= 0 && !sh.locked && ((ready & 8) != 0 || dms.services.SysNative.polkit_seq() != last_polkit_seq || (dms.services.SysNative.polkit_state() == 1 && !(sh.active_popout is .PolkitDialog))) {
+            dms.services.SysNative.polkit_drain_eventfd()
+            last_polkit_seq = dms.services.SysNative.polkit_seq()
+            let pk_st = dms.services.SysNative.polkit_state()
+            if pk_st == 1 {
+                let cur_tx = dms.services.SysNative.polkit_tx_id()
+                let msg = dms.services.read_polkit_field(0, 512)
+                let usr = dms.services.read_polkit_field(1, 128)
+                let prm = dms.services.read_polkit_field(2, 256)
+                let err = dms.services.read_polkit_field(3, 256)
+                let echo_on = dms.services.SysNative.polkit_echo_on() != 0
+                // Preserve typed password across show-info/status seq bumps for the SAME transaction!
+                let keep_pw: str = ""
+                let keep_verifying = false
+                if err.is_empty() && sh.polkit is .Some(prev) && prev.is_real_polkit && prev.tx_id == cur_tx {
+                    keep_pw = prev.password.clone()
+                    keep_verifying = prev.verifying
+                }
+                sh.polkit = .Some(PolkitPromptState {
+                    action_message: if msg.is_empty() { "Authentication is required" } else { move msg }
+                    username: if usr.is_empty() { current_username() } else { move usr }
+                    password: move keep_pw
+                    error: if err.is_empty() { .None } else { .Some(move err) }
+                    verifying: keep_verifying
+                    is_real_polkit: true
+                    tx_id: cur_tx
+                    prompt_label: if prm.is_empty() { "Enter password" } else { move prm }
+                    echo_on
+                })
+                if !(sh.active_popout is .PolkitDialog) {
+                    sh.open_popout(.PolkitDialog)
+                }
+                dirty_pop = true
+            } else if pk_st == 3 || pk_st == 4 {
+                dms.services.SysNative.polkit_ack_done()
+                if sh.polkit is .Some(pk) && pk.is_real_polkit {
+                    sh.polkit = .None
+                    if sh.active_popout is .PolkitDialog {
+                        sh.close_popout()
+                    }
+                    dirty_pop = true
+                }
+            }
+        }
+
+        if (ready & 2) != 0 {
+            accept_ipc_into_pending(listener, mut pending_ipc, std.perf.now_ns())
+        }
+        if !pending_ipc.is_empty() {
+            if step_all_pending_ipc(mut pending_ipc, mut sh, mut dmenu_client) {
+                if sh.locked {
+                    dirty_lock = true
+                } else {
+                    dirty_main = true
+                    if pop_slot >= 0 || sh.active_popout != .None { dirty_pop = true }
+                    if osd_slot >= 0 || sh.osd_payload is .Some(_) { dirty_osd = true }
+                }
+            }
+        }
+
+        if (ready & 4) != 0 {
+            if std.mem.take(mut niri_stream) is .Some(ns) {
+                let (changed, open) = ns.drain_events(mut sh.niri)
+                if changed {
+                    sh.niri_windows_rev += 1
+                    if !sh.locked {
+                        dirty_main = true
+                        if sh.active_popout is .WindowSwitcher { dirty_pop = true }
+                    }
+                }
+                if open {
+                    if std.mem.replace(mut niri_stream, .Some(move ns)) is .Some(old) {
+                        old.close()
+                    }
+                } else {
+                    ns.close()
+                }
+            }
+        }
+
+        while dms.wayland.poll_next_event() is .Some(ev) {
+            match move ev {
+                .Close { slot } => {
+                    if slot == main_slot {
+                        sh.quit_requested = true
+                    } else if slot == pop_slot {
+                        sh.close_popout()
+                    } else if slot == osd_slot {
+                        sh.osd_payload = .None
+                    }
+                }
+                .ScaleChanged { slot, .. } => {
+                    if slot == main_slot {
+                        dirty_main = true
+                    } else if slot == pop_slot {
+                        dirty_pop = true
+                    } else if slot == osd_slot {
+                        dirty_osd = true
+                    } else if slot == toast_slot {
+                        dirty_toast = true
+                    } else if dms.wayland.NativeWl.is_lock_slot(slot) != 0 {
+                        dirty_lock = true
+                    } else if bg_slots.contains(slot) {
+                        dirty_bg = true
+                    }
+                }
+                .Configure { slot, width, height } => {
+                    if width > 32 && height > 16 {
+                        if slot == main_slot && (width != main_w || height != main_h) {
+                            main_w = width
+                            main_h = height
+                            dirty_main = true
+                        } else if slot == pop_slot {
+                            pop_w = width
+                            pop_h = height
+                            if width > pop_pad * 2 && height > pop_pad * 2 {
+                                dms.wayland.NativeWl.set_input_region(pop_slot, pop_pad.to_i32(), pop_pad.to_i32(), (width - pop_pad * 2).to_i32(), (height - pop_pad * 2).to_i32())
+                            }
+                            dirty_pop = true
+                        } else if slot == osd_slot {
+                            osd_w = width
+                            osd_h = height
+                            dirty_osd = true
+                        } else if slot == toast_slot {
+                            toast_w = width
+                            toast_h = height
+                            dirty_toast = true
+                        } else if dms.wayland.NativeWl.is_lock_slot(slot) != 0 {
+                            dirty_lock = true
+                        } else if bg_slots.contains(slot) {
+                            dirty_bg = true
+                        }
+                    }
+                }
+                .PointerMotion { slot, x, y } => {
+                    if sh.locked {
+                        if !use_layer || dms.wayland.NativeWl.is_lock_slot(slot) != 0 {
+                            if use_layer {
+                                if lock_hits_map.get_view(slot) is .Some(lh) {
+                                    if sh.handle_pointer_motion(lh, x, y) { dirty_lock = true }
+                                }
+                            } else if sh.handle_pointer_motion(main_hits, x, y) {
+                                dirty_main = true
+                            }
+                        }
+                    } else if use_layer && (slot == osd_slot || slot == tip_slot) {
+                        ()
+                    } else if use_layer && slot == toast_slot {
+                        if sh.handle_pointer_motion(toast_hits, x, y) { dirty_toast = true }
+                    } else if slot == pop_slot && use_layer {
+                        if sh.handle_pointer_motion(pop_hits, x, y) { dirty_pop = true }
+                    } else if slot == main_slot {
+                        if sh.handle_pointer_motion(main_hits, x, y) { dirty_main = true }
+                    }
+                }
+                .PointerLeave { slot } => {
+                    if sh.handle_pointer_leave() {
+                        if sh.locked {
+                            if use_layer { dirty_lock = true } else { dirty_main = true }
+                        } else if slot == pop_slot && use_layer {
+                            dirty_pop = true
+                        } else if slot == toast_slot && use_layer {
+                            dirty_toast = true
+                        } else if slot == main_slot {
+                            dirty_main = true
+                        }
+                    }
+                }
+                .PointerButton { slot, x, y, button, pressed } => {
+                    if button == 273 && pressed && !sh.locked && slot == main_slot {
+                        // Right-click on any StatusNotifierItem tray icon opens its real DBusMenu context menu!
+                        if main_hits.hit_test(x, y) is .Some(hid) && hid.starts_with("bar:tray_app:") && hid.len() > 13 {
+                            let idx_s: view str = hid[13..hid.len()]
+                            if (try std.num.parse_u64(idx_s)).ok() is .Some(ti) && ti < sh.tray_apps.len() {
+                                // Remember the clicked icon's bar-local center so the async DBusMenu opens beneath it.
+                                sh.tray_menu_anchor_x = if main_hits.find_rect(hid) is .Some(ar) { ar.center_x() } else { x }
+                                // Fetch the DBusMenu asynchronously on the tray context; completion wakes poll via tray eventfd.
+                                let _ = dms.services.SysNative.tray_fetch_menu_async(ti.to_i32())
+                            }
+                        }
+                    } else if button == 272 {
+                        if pressed {
+                            if sh.locked {
+                                if !use_layer || dms.wayland.NativeWl.is_lock_slot(slot) != 0 {
+                                    if use_layer {
+                                        if lock_hits_map.get_view(slot) is .Some(lh) {
+                                            if sh.handle_click(lh, x, y) { dirty_lock = true }
+                                        }
+                                    } else if sh.handle_click(main_hits, x, y) {
+                                        dirty_main = true
+                                    }
+                                }
+                            } else if use_layer && slot == backdrop_slot && backdrop_slot >= 0 {
+                                if sh.active_popout != .None && !(sh.active_popout is .PolkitDialog) {
+                                    sh.close_popout()
+                                    dirty_pop = true
+                                }
+                            } else if use_layer && (slot == osd_slot || slot == tip_slot) {
+                                ()
+                            } else if use_layer && slot == toast_slot {
+                                if sh.handle_click(toast_hits, x, y) {
+                                    dirty_toast = true
+                                    dirty_main = true
+                                }
+                            } else if slot == pop_slot && use_layer {
+                                if sh.handle_click(pop_hits, x, y) {
+                                    dirty_pop = true
+                                    dirty_main = true
+                                    if sh.osd_payload is .Some(_) { dirty_osd = true }
+                                }
+                            } else if slot == main_slot {
+                                if sh.handle_click(main_hits, x, y) {
+                                    dirty_main = true
+                                    if pop_slot >= 0 || sh.active_popout != .None { dirty_pop = true }
+                                    if sh.osd_payload is .Some(_) { dirty_osd = true }
+                                }
+                            }
+                        } else {
+                            sh.handle_pointer_release()
+                        }
+                    }
+                }
+                .PointerScroll { slot, delta, axis } => {
+                    if axis == 0 && !sh.locked && !(use_layer && (slot == osd_slot || slot == tip_slot)) {
+                        if sh.handle_scroll(delta) {
+                            if use_layer && slot == pop_slot {
+                                dirty_pop = true
+                            } else {
+                                dirty_main = true
+                                if sh.active_popout != .None { dirty_pop = true }
+                                if sh.osd_payload is .Some(_) { dirty_osd = true }
+                            }
+                        }
+                    }
+                }
+                .KeyPress { keysym, utf8, mods, .. } => {
+                    if sh.handle_key(keysym, utf8, mods) {
+                        if sh.locked {
+                            if use_layer { dirty_lock = true } else { dirty_main = true }
+                        } else if use_layer {
+                            dirty_pop = true
+                            if sh.osd_payload is .Some(_) { dirty_osd = true }
+                        } else {
+                            dirty_main = true
+                        }
+                    }
+                }
+                .FrameDone { slot } => {
+                    if slot == pop_slot && use_layer {
+                        if tick.any_animating() { dirty_pop_anim = true }
+                    } else if slot == osd_slot && use_layer {
+                        if tick.osd { dirty_osd = true }
+                    } else if slot == toast_slot && use_layer {
+                        if tick.notification_popups { dirty_toast = true }
+                    } else if dms.wayland.NativeWl.is_lock_slot(slot) != 0 && use_layer {
+                        if tick.lock { dirty_lock = true }
+                    } else if tick.any_animating() {
+                        dirty_main = true
+                    }
+                }
+                .LockState { locked } => {
+                    if locked {
+                        sh.confirm_session_lock()
+                        dirty_lock = true
+                    } else {
+                        sh.locked = false
+                        sh.lock_pending = false
+                        sh.lock_verifying = false
+                        sh.pam_gen = 0
+                        sh.pam_owner = .None
+                        lock_slot = -1
+                        lock_pm.resize(0, 0)
+                        if use_layer { bg.clear() }
+                        lock_hits_map = Map.new()
+                        dirty_main = true
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Clock } {
+    provide { dms.ui.FontNative, dms.wayland.NativeWl, dms.services.SysNative } {
+        run_main()
+    }
+}
+
+priv fn run_main() -> u8 needs {
+    std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Clock,
+    dms.ui.FontNative, dms.wayland.NativeWl, dms.services.SysNative
+} {
+    let args = std.os.args()
+    let cmd = parse_cli(args)
+
+    match move cmd {
+        .Help => {
+            write_stdout_line(help_text())
+            0
+        }
+        .Version => {
+            write_stdout_line("dms-blood ${SHELL_VERSION}\n")
+            0
+        }
+        .PrintNiriSnippet => {
+            write_stdout_line(niri_snippet_text())
+            0
+        }
+        .Doctor => {
+            let cfg_path = dms.core.DmsConfig.config_path()
+            let cfg = dms.core.DmsConfig.load_or_create()
+            let sock = dms.core.socket_path()
+            let niri = dms.services.niri_socket_path() ?? "(not detected)"
+            let apps = dms.services.discover_apps()
+            let rss = dms.core.current_rss_kb()
+            let cfg_status = if cfg.load_failed {
+                cfg.load_error.clone() ?? "ERROR (loaded defaults)"
+            } else {
+                "ok"
+            }
+            let report = "dms-blood doctor v${SHELL_VERSION}\n  Config:   ${cfg_path} (${cfg_status})\n  IPC sock: ${sock}\n  Niri:     ${niri}\n  Apps:     ${apps.len()}\n  RSS:      ${rss} KiB\n"
+            write_stdout_line(report)
+            0
+        }
+        .Audit { out_dir } => {
+            try {
+                let count = run_visual_audit(out_dir)?
+                write_stdout_line("dms-blood audit: wrote ${count} rendered PNG frames to ${out_dir}\n")
+                0
+            } catch {
+                std.sys.IoError { .. } => {
+                    std.sys.Stdio.eprintln("dms-blood audit failed: could not write output directory")
+                    1
+                }
+            }
+        }
+        .Ctl { request } => {
+            try {
+                let resp = send_ipc_request(request)?
+                match move resp {
+                    .Status { version, rss_kb, theme, launcher_style, locked, workspaces, notifications } => {
+                        let s = format_status(version, rss_kb, theme, launcher_style, locked, workspaces, notifications)
+                        write_stdout_line(s)
+                        0
+                    }
+                    .Ok { message } => {
+                        if message is .Some(m) {
+                            write_stdout_line("${m}\n")
+                        }
+                        0
+                    }
+                    .DmenuSelection { selected } => {
+                        if selected is .Some(sel) {
+                            write_stdout_line("${sel}\n")
+                            0
+                        } else {
+                            1
+                        }
+                    }
+                    .Error { message } => {
+                        std.sys.Stdio.eprintln("dms-blood ctl error: ${message}")
+                        1
+                    }
+                }
+            } catch {
+                std.sys.IoError { .. } => {
+                    std.sys.Stdio.eprintln("dms-blood ctl: daemon not running or socket unreachable")
+                    1
+                }
+                std.json.Bad { .. } => {
+                    std.sys.Stdio.eprintln("dms-blood ctl: malformed JSON response from daemon")
+                    1
+                }
+            }
+        }
+        .RunShell { preview, scale } => {
+            let cfg = dms.core.DmsConfig.load_or_create()
+            if cfg.load_failed {
+                let msg = cfg.load_error.clone() ?? "Invalid config.toml"
+                std.sys.Stdio.eprintln("dms-blood warning: ${msg}")
+            }
+            if scale is .Some(sc) {
+                cfg.theme.scale_override = .Some(std.f32.clamp(sc, 0.75, 3.0))
+            }
+            apply_font_config(cfg, 1)
+            let sh = DmsShell.new(move cfg, preview)
+            let now_u_init = (std.sys.Clock.wall().ns / 1_000_000_000).to_u64()
+            sh.clipboard.load_from_disk(now_u_init)
+            sh.net.load_daily_usage(now_u_init)
+            if preview {
+                sh.apps = dms.services.discover_apps()
+                sh.set_wallpapers(dms.services.discover_wallpapers(sh.cfg.theme.wallpaper_dirs))
+            }
+            sh.battery = dms.services.read_battery()
+            sh.brightness = dms.services.read_brightness()
+            if sh.cfg.theme.mode is .Dynamic && sh.cfg.theme.wallpaper_path is .Some(wp) {
+                if dms.ui.extract_wallpaper_seed(wp) is .Some(seed) {
+                    sh.set_dynamic_seed(.Some(seed))
+                }
+            }
+            if preview {
+                sync_glass_wallpaper_cache(sh.cfg)
+            }
+
+            let rss = dms.core.current_rss_kb()
+            write_stdout_line(
+                "dms-blood v${SHELL_VERSION} initialized (apps: ${sh.apps.len()}, wallpapers: ${sh.wallpapers.len()}, rss: ${rss} KiB)\n"
+            )
+
+            let sock_path = dms.core.socket_path()
+            let listener = try { bind_ipc_listener(sock_path)? } catch {
+                std.sys.IoError { .. } => {
+                    std.sys.Stdio.eprintln("dms-blood: failed to bind IPC socket at ${sock_path}")
+                    return 1
+                }
+            }
+            defer {
+                std.sys.Net.close_quiet(move listener)
+                if dms.services.can_unlink_own_socket(sock_path) {
+                    try {
+                        std.sys.Fs.remove(sock_path)?
+                    } catch {
+                        std.sys.IoError { .. } => std.sys.Stdio.eprintln("dms-blood: failed to unlink IPC socket")
+                    }
+                }
+            }
+
+            if dms.wayland.NativeWl.connect() != 0 {
+                defer dms.wayland.NativeWl.disconnect()
+                run_live_wayland_shell(mut sh, listener)
+                return 0
+            }
+
+            std.sys.Stdio.eprintln("dms-blood: no Wayland display detected — running in headless IPC daemon mode")
+            let lock_slot: i32 = -1
+            let dmenu_client: Option<std.os.Fd> = .None
+            defer {
+                match move dmenu_client {
+                    .Some(cfd) => reply_and_close_client(move cfd, .DmenuSelection { selected: .None })
+                    .None => ()
+                }
+            }
+            while !sh.quit_requested {
+                let pr = dms.services.poll_fd_ready(listener, 500, false)
+                if pr > 0 {
+                    let _ = drain_ipc_listener(listener, mut sh, mut dmenu_client)
+                }
+                let _ = execute_shell_actions(mut sh, mut lock_slot, mut dmenu_client)
+                let _ = sh.tick(1.0 / 60.0)
+            }
+            0
+        }
+        .Invalid { message } => {
+            std.sys.Stdio.eprintln("dms-blood: ${message}")
+            2
+        }
+    }
+}

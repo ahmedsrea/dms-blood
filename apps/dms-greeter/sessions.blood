@@ -1,0 +1,349 @@
+namespace dms.greeter
+
+@derive(Eq, Show)
+pub struct SessionEntry {
+    pub id: str
+    pub name: str
+    pub badge: str
+    pub cmd: Vec<str>
+    pub env: Vec<str>
+}
+
+@derive(Eq, Show, std.Json)
+pub struct LastChoice {
+    pub username: Option<str> = .None
+    pub session_id: Option<str> = .None
+}
+
+/// Pure parser for `/etc/passwd` returning loginable human users (UID 1000..60000).
+pub fn parse_passwd_users(raw: str) -> Vec<str> {
+    let users: Vec<str> = []
+    let lines = raw.lines()
+    for line in lines {
+        let parts = line.split(":")
+        if parts.len() < 7 {
+            continue
+        }
+        let name = parts[0]
+        let .Some(uid) = (try std.num.parse_u32(parts[2])).ok() else {
+            continue
+        }
+        let shell = parts[6]
+        if uid >= 1000 && uid < 60000
+            && !shell.ends_with("nologin")
+            && !shell.ends_with("/false")
+            && name != "nobody"
+            && name != "greeter"
+        {
+            users.push(name.clone())
+        }
+    }
+    users
+}
+
+/// Enumerate human login users via NSS (`getpwent`), falling back to `/etc/passwd` and never selecting `greeter`.
+pub fn discover_users() -> Vec<str> needs { std.sys.Fs, std.sys.Env, dms.services.SysNative } {
+    let nss = dms.services.list_nss_users()
+    if !nss.is_empty() {
+        return nss
+    }
+    let raw = (try std.sys.Fs.read_text("/etc/passwd")).ok() ?? ""
+    let users = parse_passwd_users(raw)
+    if users.is_empty() {
+        if std.sys.Env.var("USER") is .Some(u) {
+            let trimmed = u.trim()
+            if !trimmed.is_empty() && trimmed != "greeter" && trimmed != "nobody" && trimmed != "root" {
+                users.push(move trimmed)
+            }
+        }
+    }
+    if users.is_empty() {
+        users.push("user")
+    }
+    users
+}
+
+@derive(Eq, Show)
+pub struct SessionKindSpec {
+    pub sess_type: str
+    pub badge: str
+}
+
+/// Pure parser for Wayland/X11 session `.desktop` files using full quote/escape-aware Exec tokenization.
+pub fn parse_session_desktop(id: str, raw: str, kind: SessionKindSpec) -> Option<SessionEntry> {
+    let in_entry = false
+    let name: str = ""
+    let exec_raw: str = ""
+    let desktop_names: str = ""
+    let hidden = false
+
+    let lines = raw.lines()
+    for line in lines {
+        let t = line.trim()
+        if t.is_empty() || t.starts_with("#") {
+            continue
+        }
+        if t.starts_with("[") && t.ends_with("]") {
+            in_entry = t == "[Desktop Entry]"
+            continue
+        }
+        if !in_entry {
+            continue
+        }
+        let eq = try { t.find("=")? } catch { NotFound => continue }
+        let k = {
+            let kv: view str = t[0..eq]
+            kv.trim()
+        }
+        let v = {
+            let vv: view str = t[eq + 1..]
+            vv.trim()
+        }
+        match k {
+            "Name" => {
+                if name.is_empty() { name = move v }
+            }
+            "Exec" => exec_raw = move v
+            "DesktopNames" => desktop_names = move v
+            "TryExec" => {
+                if !v.is_empty() {
+                    // Caller checks TryExec executability when discovering live sessions; keep marker in env fallback only via return helper.
+                    ()
+                }
+            }
+            "Hidden" | "NoDisplay" => {
+                let lv = v.trim()
+                if lv == "true" || lv == "TRUE" || lv == "True" || lv == "1" { hidden = true }
+            }
+            _ => ()
+        }
+    }
+
+    if hidden || name.is_empty() || exec_raw.is_empty() {
+        return .None
+    }
+    let cmd = dms.services.tokenize_desktop_exec(exec_raw)
+    if cmd.is_empty() {
+        return .None
+    }
+    let env: Vec<str> = ["XDG_SESSION_TYPE=${kind.sess_type}"]
+    if !desktop_names.is_empty() {
+        env.push("XDG_CURRENT_DESKTOP=${desktop_names}")
+        let dn_parts = desktop_names.split(";")
+        if !dn_parts.is_empty() && !dn_parts[0].is_empty() {
+            env.push("XDG_SESSION_DESKTOP=${dn_parts[0]}")
+        }
+    }
+    .Some(SessionEntry {
+        id: id.clone()
+        name
+        badge: kind.badge.clone()
+        cmd
+        env
+    })
+}
+
+/// Discover sessions including installed `Niri (DMS-Blood)`, `Niri (DMS-RS)`, `Niri (Noctalia)`,
+/// plus all `$XDG_DATA_DIRS` Wayland and X11 `.desktop` sessions.
+pub fn discover_sessions() -> Vec<SessionEntry> needs { std.sys.Env, std.sys.Fs, dms.services.SysNative } {
+    let sessions: Vec<SessionEntry> = []
+    let niri_env: Vec<str> = [
+        "XDG_SESSION_TYPE=wayland"
+        "XDG_CURRENT_DESKTOP=niri"
+        "XDG_SESSION_DESKTOP=niri"
+    ]
+
+    let has_blood = false
+    let has_rs = false
+    let has_stock_niri = false
+
+    if dms.services.executable_exists("/usr/local/bin/dms-blood-session") {
+        has_blood = true
+        sessions.push(SessionEntry {
+            id: "niri-dms-blood"
+            name: "Niri (DMS-Blood)"
+            badge: "Blood Shell"
+            cmd: ["/usr/local/bin/dms-blood-session"]
+            env: niri_env.clone()
+        })
+    } else if dms.services.executable_exists("dms-blood-session") {
+        has_blood = true
+        sessions.push(SessionEntry {
+            id: "niri-dms-blood"
+            name: "Niri (DMS-Blood)"
+            badge: "Blood Shell"
+            cmd: ["dms-blood-session"]
+            env: niri_env.clone()
+        })
+    }
+
+    if dms.services.executable_exists("/usr/local/bin/dms-niri-session") {
+        has_rs = true
+        sessions.push(SessionEntry {
+            id: "niri-dms-rs"
+            name: "Niri (DMS-RS)"
+            badge: "Rust Shell"
+            cmd: ["/usr/local/bin/dms-niri-session"]
+            env: niri_env.clone()
+        })
+    }
+
+    if dms.services.executable_exists("/usr/bin/niri-session") {
+        has_stock_niri = true
+        let has_noctalia = dms.services.executable_exists("noctalia")
+            || dms.services.executable_exists("qs")
+            || (std.sys.Fs.exists("/etc/xdg/noctalia") ?? false)
+        sessions.push(SessionEntry {
+            id: "niri-noctalia"
+            name: if has_noctalia { "Niri (Noctalia)" } else { "Niri" }
+            badge: "Default"
+            cmd: ["/usr/bin/niri-session"]
+            env: niri_env.clone()
+        })
+    }
+
+    let wayland_dirs = dms.services.xdg_data_dirs_with_subdir("wayland-sessions")
+    let x11_dirs = dms.services.xdg_data_dirs_with_subdir("xsessions")
+
+    let seen: Set<str> = Set.new()
+    for s in sessions {
+        let _ = seen.insert(s.id.clone())
+    }
+
+    let wl_kind = SessionKindSpec { sess_type: "wayland", badge: "Wayland" }
+    for dir_path in wayland_dirs {
+        let entries = try { std.sys.Fs.list(dir_path)? } catch { std.sys.IoError { .. } => continue }
+        for entry in entries {
+            if !entry.name.ends_with(".desktop") { continue }
+            let id = {
+                let iv: view str = entry.name[0..entry.name.len() - 8]
+                iv.to_owned()
+            }
+            if (id == "niri" && has_stock_niri)
+                || (id == "dms-niri" && has_rs)
+                || (id == "dms-blood" && has_blood)
+                || seen.contains(id)
+            {
+                continue
+            }
+            let full = std.path.join(dir_path, entry.name)
+            let raw = try { std.sys.Fs.read_text(full)? } catch {
+                std.sys.IoError { .. } | std.Malformed => continue
+            }
+            // Honor TryExec= in session desktop files
+            let try_exec_ok = true
+            for line in raw.lines() {
+                let lt = line.trim()
+                if lt.starts_with("TryExec=") {
+                    let tv: view str = lt[8..]
+                    let te = tv.trim()
+                    if !te.is_empty() && !dms.services.executable_exists(te) {
+                        try_exec_ok = false
+                    }
+                    break
+                }
+            }
+            if !try_exec_ok { continue }
+            if parse_session_desktop(id, raw, wl_kind) is .Some(parsed) {
+                let _ = seen.insert(move id)
+                sessions.push(move parsed)
+            }
+        }
+    }
+
+    let x_kind = SessionKindSpec { sess_type: "x11", badge: "X11" }
+    for dir_path in x11_dirs {
+        let entries = try { std.sys.Fs.list(dir_path)? } catch { std.sys.IoError { .. } => continue }
+        for entry in entries {
+            if !entry.name.ends_with(".desktop") { continue }
+            let id = {
+                let iv: view str = entry.name[0..entry.name.len() - 8]
+                iv.to_owned()
+            }
+            if seen.contains(id) { continue }
+            let full = std.path.join(dir_path, entry.name)
+            let raw = try { std.sys.Fs.read_text(full)? } catch {
+                std.sys.IoError { .. } | std.Malformed => continue
+            }
+            // Honor TryExec= in X11 session desktop files too
+            let x_try_ok = true
+            for line in raw.lines() {
+                let lt = line.trim()
+                if lt.starts_with("TryExec=") {
+                    let tv: view str = lt[8..]
+                    let te = tv.trim()
+                    if !te.is_empty() && !dms.services.executable_exists(te) {
+                        x_try_ok = false
+                    }
+                    break
+                }
+            }
+            if !x_try_ok { continue }
+            if parse_session_desktop(id, raw, x_kind) is .Some(parsed) {
+                let _ = seen.insert(move id)
+                sessions.push(move parsed)
+            }
+        }
+    }
+
+    if sessions.is_empty() {
+        sessions.push(SessionEntry {
+            id: "niri-dms-blood"
+            name: "Niri (DMS-Blood)"
+            badge: "Blood Shell"
+            cmd: ["/usr/local/bin/dms-blood-session"]
+            env: move niri_env
+        })
+    }
+    sessions
+}
+
+pub fn read_hostname() -> str needs { std.sys.Fs } {
+    let raw = (try std.sys.Fs.read_text("/etc/hostname")).ok() ?? ""
+    let trimmed = raw.trim()
+    if trimmed.is_empty() { "archlinux" } else { trimmed }
+}
+
+priv fn state_file_path() -> str needs { std.sys.Env, dms.services.SysNative } {
+    let sys_dir = "/var/cache/dms-greeter"
+    if dms.services.is_writable_dir(sys_dir) {
+        return "/var/cache/dms-greeter/last.json"
+    }
+    std.path.join(dms.core.DmsConfig.cache_dir(), "greeter-last.json")
+}
+
+pub fn load_last_choice() -> LastChoice needs { std.sys.Env, std.sys.Fs, dms.services.SysNative } {
+    let path = state_file_path()
+    let raw = (try std.sys.Fs.read_text(path)).ok() ?? ""
+    if raw.is_empty() {
+        return LastChoice {}
+    }
+    (try std.json.decode<LastChoice>(raw)).ok() ?? LastChoice {}
+}
+
+/// Atomically persist last selected user and session, returning any error message instead of silently swallowing it.
+pub fn save_last_choice(username: str, session_id: str) -> Option<str> needs { std.sys.Env, std.sys.Fs, dms.services.SysNative } {
+    let path = state_file_path()
+    let parent_ok = if (try std.path.parent(path)).ok() is .Some(parent) && !parent.is_empty() {
+        try {
+            std.sys.Fs.make_dir_all(parent)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+    } else {
+        true
+    }
+    if !parent_ok {
+        return .Some("Failed to create cache directory for ${path}")
+    }
+    let choice = LastChoice { username: .Some(username.clone()), session_id: .Some(session_id.clone()) }
+    let encoded = std.json.encode(choice)
+    let saved = try {
+        std.sys.Fs.write_atomic(path, encoded)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if saved { .None } else { .Some("Failed to persist last choice to ${path}") }
+}

@@ -1,0 +1,486 @@
+namespace dms.services
+
+@derive(Eq, Show)
+pub struct DesktopApp {
+    pub id: str
+    pub name: str
+    pub generic_name: str = ""
+    pub exec: str
+    pub exec_argv: Vec<str> = []
+    pub icon: str = ""
+    pub categories: str = ""
+    pub keywords: str = ""
+    pub terminal: bool = false
+    pub desktop_path: str = ""
+}
+
+@derive(Copy, Eq, Show)
+pub struct AppMatch {
+    pub app_index: u64
+    pub score: i64
+}
+
+priv fn is_valid_desktop_field_code(b: u8) -> bool {
+    b == 'f' || b == 'F' || b == 'u' || b == 'U' || b == 'd' || b == 'D'
+        || b == 'n' || b == 'N' || b == 'i' || b == 'c' || b == 'k'
+        || b == 'v' || b == 'm'
+}
+
+/// Tokenize a freedesktop `.desktop` `Exec=` line handling single/double quotes, backslash escapes,
+/// expanding `%c` (app name) / `%k` (desktop path), and stripping other valid freedesktop field codes (`%%` -> `%`).
+pub fn tokenize_desktop_exec_with_context(raw: str, app_name: str, desktop_path: str) -> Vec<str> {
+    let argv: Vec<str> = []
+    let cur = std.bytes.Bytes.with_capacity(64)
+    let has_token = false
+    let in_double = false
+    let in_single = false
+    let len = raw.len()
+
+    loop (i: u64 = 0) {
+        if i >= len {
+            break
+        }
+        let b = raw.byte(i)
+        if in_single {
+            if b == '\'' {
+                in_single = false
+            } else {
+                cur.push_byte(b)
+            }
+            continue(i + 1)
+        }
+        if in_double {
+            if b == '\\' && i + 1 < len {
+                cur.push_byte(raw.byte(i + 1))
+                continue(i + 2)
+            } else if b == '"' {
+                in_double = false
+                continue(i + 1)
+            } else if b == '%' && i + 1 < len {
+                let nx = raw.byte(i + 1)
+                if nx == '%' {
+                    cur.push_byte('%')
+                    continue(i + 2)
+                } else if nx == 'c' {
+                    if !app_name.is_empty() { cur.push_str(app_name) }
+                    continue(i + 2)
+                } else if nx == 'k' {
+                    if !desktop_path.is_empty() { cur.push_str(desktop_path) }
+                    continue(i + 2)
+                } else if is_valid_desktop_field_code(nx) {
+                    continue(i + 2)
+                }
+            }
+            cur.push_byte(b)
+            continue(i + 1)
+        }
+
+        if b == ' ' || b == '\t' {
+            if has_token {
+                let tok = cur.to_str() ?? ""
+                if !tok.is_empty() {
+                    argv.push(move tok)
+                }
+                cur.clear()
+                has_token = false
+            }
+            continue(i + 1)
+        }
+        if b == '\'' {
+            in_single = true
+            has_token = true
+            continue(i + 1)
+        }
+        if b == '"' {
+            in_double = true
+            has_token = true
+            continue(i + 1)
+        }
+        if b == '\\' && i + 1 < len {
+            cur.push_byte(raw.byte(i + 1))
+            has_token = true
+            continue(i + 2)
+        }
+        if b == '%' && i + 1 < len {
+            let nx = raw.byte(i + 1)
+            if nx == '%' {
+                cur.push_byte('%')
+                has_token = true
+                continue(i + 2)
+            } else if nx == 'c' {
+                if !app_name.is_empty() {
+                    cur.push_str(app_name)
+                    has_token = true
+                }
+                continue(i + 2)
+            } else if nx == 'k' {
+                if !desktop_path.is_empty() {
+                    cur.push_str(desktop_path)
+                    has_token = true
+                }
+                continue(i + 2)
+            } else if is_valid_desktop_field_code(nx) {
+                continue(i + 2)
+            }
+        }
+        cur.push_byte(b)
+        has_token = true
+        continue(i + 1)
+    }
+
+    if has_token {
+        let tok = cur.to_str() ?? ""
+        if !tok.is_empty() {
+            argv.push(move tok)
+        }
+    }
+    argv
+}
+
+pub fn tokenize_desktop_exec(raw: str) -> Vec<str> {
+    tokenize_desktop_exec_with_context(raw, "", "")
+}
+
+priv fn is_desktop_true(v: str) -> bool {
+    let lower = ascii_lower(v.trim())
+    lower == "true" || lower == "1"
+}
+
+/// Strip valid freedesktop `.desktop` Exec field codes while expanding `%c`/`%k` and preserving literal `%` sequences.
+pub fn clean_desktop_exec_with_context(raw: str, app_name: str, desktop_path: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let len = raw.len()
+    loop (i: u64 = 0) {
+        if i >= len {
+            break
+        }
+        let b = raw.byte(i)
+        if b == '%' && i + 1 < len {
+            let nx = raw.byte(i + 1)
+            if nx == '%' {
+                out.push_byte('%')
+                continue(i + 2)
+            } else if nx == 'c' {
+                if !app_name.is_empty() { out.push_str(app_name) }
+                continue(i + 2)
+            } else if nx == 'k' {
+                if !desktop_path.is_empty() { out.push_str(desktop_path) }
+                continue(i + 2)
+            } else if is_valid_desktop_field_code(nx) {
+                continue(i + 2)
+            }
+        }
+        out.push_byte(b)
+        continue(i + 1)
+    }
+    let s = out.to_str() ?? ""
+    s.trim()
+}
+
+/// Strip ONLY valid freedesktop `.desktop` Exec field codes while preserving literal `%` sequences.
+pub fn clean_desktop_exec(raw: str) -> str {
+    clean_desktop_exec_with_context(raw, "", "")
+}
+
+/// Parse a freedesktop `.desktop` file into a launchable `DesktopApp` (pure, without TryExec I/O).
+pub fn parse_desktop_entry_with_try_exec(id: str, path: str, text: str) -> Option<(DesktopApp, Option<str>)> {
+    let in_entry = false
+    let kind: str = ""
+    let name: str = ""
+    let generic_name: str = ""
+    let exec_raw: str = ""
+    let try_exec: str = ""
+    let icon: str = ""
+    let categories: str = ""
+    let keywords: str = ""
+    let terminal = false
+    let no_display = false
+    let hidden = false
+
+    let lines = text.lines()
+    for line in lines {
+        let t = line.trim()
+        if t.is_empty() || t.starts_with("#") {
+            continue
+        }
+        if t.starts_with("[") && t.ends_with("]") {
+            in_entry = t == "[Desktop Entry]"
+            continue
+        }
+        if !in_entry {
+            continue
+        }
+        let eq = try { t.find("=")? } catch { NotFound => continue }
+        let k = {
+            let kv: view str = t[0..eq]
+            kv.trim()
+        }
+        let v = {
+            let vv: view str = t[eq + 1..]
+            vv.trim()
+        }
+        match k {
+            "Type" => kind = move v
+            "Name" => {
+                if name.is_empty() { name = move v }
+            }
+            "GenericName" => {
+                if generic_name.is_empty() { generic_name = move v }
+            }
+            "Exec" => exec_raw = move v
+            "TryExec" => try_exec = move v
+            "Icon" => icon = move v
+            "Categories" => categories = move v
+            "Keywords" => keywords = move v
+            "Terminal" => terminal = is_desktop_true(v)
+            "NoDisplay" => no_display = is_desktop_true(v)
+            "Hidden" => hidden = is_desktop_true(v)
+            _ => ()
+        }
+    }
+
+    if kind != "Application" || no_display || hidden || name.is_empty() || exec_raw.is_empty() {
+        return .None
+    }
+    // Tokenize & expand field codes ONCE so launch_desktop_app never corrupts literal `%%f`/`%%U`!
+    let exec_argv = tokenize_desktop_exec_with_context(exec_raw, name, path)
+    if exec_argv.is_empty() {
+        return .None
+    }
+    let exec = clean_desktop_exec_with_context(exec_raw, name, path)
+    let te: Option<str> = if try_exec.is_empty() { .None } else { .Some(move try_exec) }
+    .Some((
+        DesktopApp {
+            id: id.clone()
+            name
+            generic_name
+            exec
+            exec_argv
+            icon
+            categories
+            keywords
+            terminal
+            desktop_path: path.clone()
+        },
+        move te,
+    ))
+}
+
+/// Parse a freedesktop `.desktop` file into a launchable `DesktopApp`.
+pub fn parse_desktop_entry(id: str, path: str, text: str) -> Option<DesktopApp> {
+    match parse_desktop_entry_with_try_exec(id, path, text) {
+        .Some((app, _)) => .Some(move app)
+        .None => .None
+    }
+}
+
+priv fn to_lower_byte(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+}
+
+priv fn is_word_sep(b: u8) -> bool {
+    b == ' ' || b == '-' || b == '_' || b == '.' || b == '/' || b == ';'
+}
+
+/// Fast zero-allocation ASCII subsequence fuzzy scorer. Returns `-1` when `query` does not match.
+pub fn fuzzy_score(query: str, target: str) -> i64 {
+    let qlen = query.len()
+    if qlen == 0 {
+        return 0
+    }
+    let tlen = target.len()
+    if qlen > tlen {
+        return -1
+    }
+
+    let qi: u64 = 0
+    let score: i64 = 0
+    let consecutive: i64 = 0
+    let first_match: u64 = 0
+    let matched_any = false
+
+    for ti in 0..tlen {
+        if qi >= qlen {
+            break
+        }
+        let qb = to_lower_byte(query.byte(qi))
+        let tb = to_lower_byte(target.byte(ti))
+        if qb == tb {
+            if !matched_any {
+                first_match = ti
+                matched_any = true
+            }
+            score += 12
+            if ti == 0 {
+                score += 24
+            } else if is_word_sep(target.byte(ti - 1)) {
+                score += 16
+            } else if target.byte(ti) >= 'A' && target.byte(ti) <= 'Z' {
+                score += 10
+            }
+            consecutive += 1
+            score += consecutive * 6
+            qi += 1
+        } else {
+            consecutive = 0
+        }
+    }
+
+    if qi < qlen {
+        return -1
+    }
+    score -= first_match.to_i64()
+    let extra = (tlen - qlen).to_i64()
+    score - (extra / 4)
+}
+
+priv fn is_favorite(app: DesktopApp, favorites: Vec<str>) -> bool {
+    for fav in favorites {
+        if fuzzy_score(fav, app.id) >= 0 && fav.len() == app.id.len() {
+            return true
+        }
+        if fuzzy_score(fav, app.name) >= 0 && fav.len() == app.name.len() {
+            return true
+        }
+    }
+    false
+}
+
+/// Search and rank installed desktop applications for the launcher.
+pub fn search_apps(
+    apps: Vec<DesktopApp>,
+    query: str,
+    favorites: Vec<str>,
+    limit: u64,
+) -> Vec<AppMatch> {
+    let q = query.trim()
+    let matches: Vec<AppMatch> = []
+    for i in 0..apps.len() {
+        let app = apps[i]
+        let fav_bonus: i64 = if is_favorite(app, favorites) { 45 } else { 0 }
+        if q.is_empty() {
+            matches.push(AppMatch { app_index: i, score: fav_bonus })
+            continue
+        }
+        let s_name = fuzzy_score(q, app.name)
+        let s_id = fuzzy_score(q, app.id)
+        let s_gen = fuzzy_score(q, app.generic_name)
+        let s_kw = fuzzy_score(q, app.keywords)
+        let best: i64 = -1
+        if s_name >= 0 {
+            best = s_name * 2 + 40
+        }
+        if s_id >= 0 {
+            let cand = s_id + 20
+            if cand > best { best = cand }
+        }
+        if s_gen >= 0 {
+            let cand = s_gen + 8
+            if cand > best { best = cand }
+        }
+        if s_kw >= 0 {
+            let cand = s_kw
+            if cand > best { best = cand }
+        }
+        if best >= 0 {
+            matches.push(AppMatch { app_index: i, score: best + fav_bonus })
+        }
+    }
+    matches.sort_by { a, b => b.score.cmp(a.score) }
+    if matches.len() > limit {
+        matches.truncate(limit)
+    }
+    matches
+}
+
+/// Resolve XDG data dirs (respecting `$XDG_DATA_HOME` and `$XDG_DATA_DIRS`).
+pub fn xdg_data_dirs_with_subdir(subdir: str) -> Vec<str> needs { std.sys.Env } {
+    let dirs: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    if std.sys.Env.var("XDG_DATA_HOME") is .Some(xdg) && !xdg.trim().is_empty() {
+        let p = std.path.join(xdg.trim(), subdir)
+        if seen.insert(p.clone()) { dirs.push(move p) }
+    } else if std.sys.Env.var("HOME") is .Some(home) && !home.trim().is_empty() {
+        let p = std.path.join(std.path.join(home.trim(), ".local/share"), subdir)
+        if seen.insert(p.clone()) { dirs.push(move p) }
+    }
+    let data_dirs = std.sys.Env.var("XDG_DATA_DIRS") ?? "/usr/local/share:/usr/share"
+    for part in data_dirs.split(":") {
+        let trimmed = part.trim()
+        if !trimmed.is_empty() {
+            let p = std.path.join(trimmed, subdir)
+            if seen.insert(p.clone()) { dirs.push(move p) }
+        }
+    }
+    let fallback_local = std.path.join("/usr/local/share", subdir)
+    if seen.insert(fallback_local.clone()) { dirs.push(move fallback_local) }
+    let fallback_sys = std.path.join("/usr/share", subdir)
+    if seen.insert(fallback_sys.clone()) { dirs.push(move fallback_sys) }
+    let fallback_flatpak = std.path.join("/var/lib/flatpak/exports/share", subdir)
+    if seen.insert(fallback_flatpak.clone()) { dirs.push(move fallback_flatpak) }
+    if std.sys.Env.var("HOME") is .Some(home) && !home.trim().is_empty() {
+        let user_fp = std.path.join(std.path.join(home.trim(), ".local/share/flatpak/exports/share"), subdir)
+        if seen.insert(user_fp.clone()) { dirs.push(move user_fp) }
+    }
+    dirs
+}
+
+priv fn scan_desktop_dir(
+    dir: str,
+    prefix: str,
+    depth: u32,
+    mut seen: Set<str>,
+    mut apps: Vec<DesktopApp>,
+) needs { std.sys.Env, std.sys.Fs, SysNative } {
+    if depth > 4 {
+        return
+    }
+    let entries = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => return }
+    for entry in entries {
+        let full = std.path.join(dir, entry.name)
+        if entry.kind is .Dir || (!entry.name.ends_with(".desktop") && is_dir_follow_symlinks(full)) {
+            let next_pref = if prefix.is_empty() { entry.name.clone() } else { "${prefix}-${entry.name}" }
+            scan_desktop_dir(full, next_pref, depth + 1, mut seen, mut apps)
+            continue
+        }
+        if !entry.name.ends_with(".desktop") {
+            continue
+        }
+        let stem = {
+            let sv: view str = entry.name[0..entry.name.len() - 8]
+            sv.to_owned()
+        }
+        let id = if prefix.is_empty() { move stem } else { "${prefix}-${stem}" }
+        if seen.contains(id) {
+            continue
+        }
+        let raw = try { std.sys.Fs.read_text(full)? } catch {
+            std.sys.IoError { .. } | std.Malformed => continue
+        }
+        // Only mark `id` seen after reading a syntactically valid `[Desktop Entry]` section so
+        // unreadable/malformed files do not shadow valid lower-priority entries, while valid
+        // `Hidden=true` / `NoDisplay=true` overrides DO shadow them per XDG spec.
+        if !raw.contains("[Desktop Entry]") {
+            continue
+        }
+        let _ = seen.insert(id.clone())
+        if parse_desktop_entry_with_try_exec(id, full, raw) is .Some((app, try_exec)) {
+            if try_exec is .Some(te) && !executable_exists(te) {
+                continue
+            }
+            apps.push(move app)
+        }
+    }
+}
+
+/// Discover `.desktop` applications across `$XDG_DATA_HOME` and `$XDG_DATA_DIRS` (including subdirectories), honoring `TryExec`.
+pub fn discover_apps() -> Vec<DesktopApp> needs { std.sys.Env, std.sys.Fs, SysNative } {
+    let dirs = xdg_data_dirs_with_subdir("applications")
+    let seen: Set<str> = Set.new()
+    let apps: Vec<DesktopApp> = []
+    for dir in dirs {
+        scan_desktop_dir(dir, "", 0, mut seen, mut apps)
+    }
+    apps.sort_by { a, b => a.name.cmp(b.name) }
+    apps
+}

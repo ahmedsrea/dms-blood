@@ -1,0 +1,213 @@
+namespace dms.core
+
+@derive(Copy, Eq, Show)
+pub struct LocalDateTime {
+    pub year: i32
+    pub month: u8
+    pub day: u8
+    pub weekday: u8 // 0=Sun, 1=Mon, ..., 6=Sat
+    pub hour: u8
+    pub minute: u8
+    pub second: u8
+    pub subsec_ms: u16 = 0
+}
+
+/// Exact civil calendar decomposition from local Unix seconds (Howard Hinnant algorithm, zero allocs).
+pub fn civil_from_unix_secs(local_secs: i64) -> LocalDateTime {
+    let secs_per_day: i64 = 86400
+    let days = local_secs / secs_per_day
+    let rem_secs = local_secs % secs_per_day
+    if rem_secs < 0 {
+        rem_secs += secs_per_day
+        days -= 1
+    }
+    let hour = (rem_secs / 3600).to_u8()
+    let minute = ((rem_secs % 3600) / 60).to_u8()
+    let second = (rem_secs % 60).to_u8()
+
+    // 1970-01-01 was Thursday (4)
+    let wd_raw = (days + 4) % 7
+    let weekday = (if wd_raw < 0 { wd_raw + 7 } else { wd_raw }).to_u8()
+
+    let z = days + 719468
+    let era = (if z >= 0 { z } else { z - 146096 }) / 146097
+    let doe = z - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let y0 = yoe + era * 400
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let d = doy - (153 * mp + 2) / 5 + 1
+    let m = if mp < 10 { mp + 3 } else { mp - 9 }
+    let year = (y0 + (if m <= 2 { 1 } else { 0 })).to_i32()
+
+    LocalDateTime {
+        year
+        month: m.to_u8()
+        day: d.to_u8()
+        weekday
+        hour
+        minute
+        second
+        subsec_ms: 0
+    }
+}
+
+/// Read the real system local date & time via `std.sys.Clock` (respecting local TZ, DST, and subsec ms).
+pub fn current_local_time() -> LocalDateTime needs { std.sys.Clock } {
+    let ts = std.sys.Clock.wall()
+    let offset = (try std.sys.Clock.zone_offset(ts)).ok() ?? 0
+    let secs = ts.ns / 1_000_000_000
+    let rem_ns = ts.ns % 1_000_000_000
+    let sub_ms: u16 = if rem_ns >= 0 {
+        (rem_ns / 1_000_000).to_u16()
+    } else {
+        ((rem_ns + 1_000_000_000) / 1_000_000).to_u16()
+    }
+    let dt = civil_from_unix_secs(secs + offset)
+    dt.subsec_ms = sub_ms
+    dt
+}
+
+priv fn two_digit(n: u8) -> str {
+    if n < 10 { "0${n}" } else { "${n}" }
+}
+
+priv fn short_weekday(w: u8) -> str {
+    match w {
+        0 => "Sun"
+        1 => "Mon"
+        2 => "Tue"
+        3 => "Wed"
+        4 => "Thu"
+        5 => "Fri"
+        _ => "Sat"
+    }
+}
+
+priv fn long_weekday(w: u8) -> str {
+    match w {
+        0 => "Sunday"
+        1 => "Monday"
+        2 => "Tuesday"
+        3 => "Wednesday"
+        4 => "Thursday"
+        5 => "Friday"
+        _ => "Saturday"
+    }
+}
+
+priv fn short_month(m: u8) -> str {
+    match m {
+        1 => "Jan"
+        2 => "Feb"
+        3 => "Mar"
+        4 => "Apr"
+        5 => "May"
+        6 => "Jun"
+        7 => "Jul"
+        8 => "Aug"
+        9 => "Sep"
+        10 => "Oct"
+        11 => "Nov"
+        _ => "Dec"
+    }
+}
+
+priv fn long_month(m: u8) -> str {
+    match m {
+        1 => "January"
+        2 => "February"
+        3 => "March"
+        4 => "April"
+        5 => "May"
+        6 => "June"
+        7 => "July"
+        8 => "August"
+        9 => "September"
+        10 => "October"
+        11 => "November"
+        _ => "December"
+    }
+}
+
+/// Format using standard strftime tokens (`%H`, `%I`, `%M`, `%S`, `%p`, `%P`, `%a`, `%A`, `%b`, `%B`, `%d`, `%e`, `%m`, `%Y`, `%y`, `%%`).
+pub fn LocalDateTime.format_strftime(dt: LocalDateTime, fmt: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(fmt.len() + 16)
+    let len = fmt.len()
+    let pm = dt.hour >= 12
+    let h12: u8 = match dt.hour % 12 {
+        0 => 12
+        v => v
+    }
+    loop (i: u64 = 0) {
+        if i >= len {
+            break
+        }
+        let b = fmt.byte(i)
+        if b == '%' && i + 1 < len {
+            let tok = fmt.byte(i + 1)
+            match tok {
+                'H' => out.push_str(two_digit(dt.hour))
+                'I' => out.push_str(two_digit(h12))
+                'M' => out.push_str(two_digit(dt.minute))
+                'S' => out.push_str(two_digit(dt.second))
+                'p' => out.push_str(if pm { "PM" } else { "AM" })
+                'P' => out.push_str(if pm { "pm" } else { "am" })
+                'a' => out.push_str(short_weekday(dt.weekday))
+                'A' => out.push_str(long_weekday(dt.weekday))
+                'b' => out.push_str(short_month(dt.month))
+                'B' => out.push_str(long_month(dt.month))
+                'd' => out.push_str(two_digit(dt.day))
+                'e' => out.push_str(if dt.day < 10 { " ${dt.day}" } else { "${dt.day}" })
+                'm' => out.push_str(two_digit(dt.month))
+                'Y' => out.push_str("${dt.year}")
+                'y' => {
+                    let y2 = (dt.year % 100)
+                    let abs_y2: u8 = (if y2 < 0 { -y2 } else { y2 }).to_u8()
+                    out.push_str(two_digit(abs_y2))
+                }
+                '%' => out.push_byte('%')
+                _ => {
+                    out.push_byte('%')
+                    out.push_byte(tok)
+                }
+            }
+            continue(i + 2)
+        } else {
+            out.push_byte(b)
+            continue(i + 1)
+        }
+    }
+    out.to_str() ?? ""
+}
+
+pub fn LocalDateTime.format_hhmm(dt: LocalDateTime, use_12h: bool) -> str {
+    if !use_12h {
+        dt.format_strftime("%H:%M")
+    } else {
+        dt.format_strftime("%I:%M %p")
+    }
+}
+
+pub fn LocalDateTime.format_bar_clock(dt: LocalDateTime, config: BarConfig) -> str {
+    let trimmed = config.clock_format.trim()
+    if !trimmed.is_empty() {
+        return dt.format_strftime(trimmed)
+    }
+    let time_s = dt.format_hhmm(config.use_12h_clock)
+    if config.show_date {
+        "${short_weekday(dt.weekday)} ${short_month(dt.month)} ${two_digit(dt.day)}  ${time_s}"
+    } else {
+        time_s
+    }
+}
+
+pub fn LocalDateTime.format_long_date(dt: LocalDateTime) -> str {
+    dt.format_strftime("%A, %B %d")
+}
+
+/// Exact milliseconds remaining until the next minute boundary (accounting for subsecond ms).
+pub fn LocalDateTime.ms_until_next_minute(dt: LocalDateTime) -> i32 {
+    let rem_ms = (60 - dt.second.to_i32()) * 1000 - dt.subsec_ms.to_i32()
+    if rem_ms < 25 { 25 } else if rem_ms > 60_000 { 60_000 } else { rem_ms }
+}

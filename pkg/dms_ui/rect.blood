@@ -1,0 +1,55 @@
+namespace dms.ui
+
+@derive(Copy, Eq, Show)
+pub struct Point {
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+}
+
+@derive(Copy, Eq, Show)
+pub struct Rect {
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+    pub w: f32 = 0.0
+    pub h: f32 = 0.0
+}
+
+pub fn Rect.new(x: f32, y: f32, w: f32, h: f32) -> Rect {
+    Rect { x, y, w, h }
+}
+
+pub fn Rect.contains(r: Rect, px: f32, py: f32) -> bool {
+    px >= r.x && px <= r.x + r.w && py >= r.y && py <= r.y + r.h
+}
+
+pub fn Rect.inset(r: Rect, d: f32) -> Rect {
+    Rect {
+        x: r.x + d
+        y: r.y + d
+        w: std.f32.max(r.w - d * 2.0, 0.0)
+        h: std.f32.max(r.h - d * 2.0, 0.0)
+    }
+}
+
+pub fn Rect.center_x(r: Rect) -> f32 {
+    r.x + r.w * 0.5
+}
+
+pub fn Rect.center_y(r: Rect) -> f32 {
+    r.y + r.h * 0.5
+}
+
+pub fn Rect.right(r: Rect) -> f32 {
+    r.x + r.w
+}
+
+pub fn Rect.bottom(r: Rect) -> f32 {
+    r.y + r.h
+}
+
+@derive(Copy, Eq, Show)
+pub enum TextAlign {
+    Left
+    Center
+    Right
+}

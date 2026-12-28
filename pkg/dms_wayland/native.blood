@@ -1,0 +1,194 @@
+namespace dms.wayland
+
+/// Native Wayland client FFI (`xdg-shell`, `wlr-layer-shell-v1`, `ext-session-lock-v1`, `wl_shm`, `xkbcommon`).
+pub extern service NativeWl {
+    fn connect() -> i32 = "dms_wl_connect";
+    fn has_layer_shell() -> i32 = "dms_wl_has_layer_shell";
+    fn has_session_lock() -> i32 = "dms_wl_has_session_lock";
+    fn has_viewporter() -> i32 = "dms_wl_has_viewporter";
+    fn primary_output_width() -> i32 = "dms_wl_primary_output_width";
+    fn primary_output_height() -> i32 = "dms_wl_primary_output_height";
+    fn primary_output_scale() -> i32 = "dms_wl_primary_output_scale";
+    fn output_count() -> i32 = "dms_wl_output_count";
+    fn slot_scale_120(slot: i32) -> i32 = "dms_wl_slot_scale_120";
+    fn open_xdg(title: [u8], width: u32, height: u32, fullscreen: i32) -> i32 = "dms_wl_open_xdg";
+    fn open_xdg_app(title: [u8], app_id: [u8], width: u32, height: u32, fullscreen: i32) -> i32 = "dms_wl_open_xdg_app";
+    fn open_layer(
+        ns: [u8],
+        layer: u32,
+        anchor_mask: u32,
+        width: u32,
+        height: u32,
+        exclusive_zone: i32,
+        kb_interactivity: u32,
+        margin_top: i32,
+        margin_right: i32,
+        margin_bottom: i32,
+        margin_left: i32,
+    ) -> i32 = "dms_wl_open_layer";
+    fn open_layer_on_output(
+        output_index: i32,
+        ns: [u8],
+        layer: u32,
+        anchor_mask: u32,
+        width: u32,
+        height: u32,
+        exclusive_zone: i32,
+        kb_interactivity: u32,
+        margin_top: i32,
+        margin_right: i32,
+        margin_bottom: i32,
+        margin_left: i32,
+    ) -> i32 = "dms_wl_open_layer_on_output";
+    fn slot_width(slot: i32) -> i32 = "dms_wl_slot_width";
+    fn slot_height(slot: i32) -> i32 = "dms_wl_slot_height";
+    fn set_input_region(slot: i32, x: i32, y: i32, w: i32, h: i32) = "dms_wl_set_input_region";
+    fn set_buffer_scale(slot: i32, scale: i32) = "dms_wl_set_buffer_scale";
+    fn lock_session() -> i32 = "dms_wl_lock_session";
+    fn is_lock_slot(slot: i32) -> i32 = "dms_wl_is_lock_slot";
+    fn slot_is_configured(slot: i32) -> i32 = "dms_wl_slot_is_configured";
+    fn lock_slots_count() -> i32 = "dms_wl_lock_slots_count";
+    fn lock_slot_at(index: i32) -> i32 = "dms_wl_lock_slot_at";
+    fn unlock_session(slot: i32) = "dms_wl_unlock_session";
+    fn commit_pixels(
+        slot: i32,
+        pixels: [u32],
+        width: u32,
+        height: u32,
+        want_frame: i32,
+    ) -> i32 = "dms_wl_commit_pixels";
+    fn commit_pixels_scaled(
+        slot: i32,
+        pixels: [u32],
+        phys_w: u32,
+        phys_h: u32,
+        logical_w: u32,
+        logical_h: u32,
+        want_frame: i32,
+    ) -> i32 = "dms_wl_commit_pixels_scaled";
+    fn commit_pixels_damage(
+        slot: i32,
+        pixels: [u32],
+        width: u32,
+        height: u32,
+        dx: i32,
+        dy: i32,
+        dw: i32,
+        dh: i32,
+        want_frame: i32,
+    ) -> i32 = "dms_wl_commit_pixels_damage";
+    fn close_slot(slot: i32) = "dms_wl_close_slot";
+    fn trim_idle_shm(slot: i32) = "dms_wl_trim_idle_shm";
+    fn trim_all_idle_shm() = "dms_wl_trim_all_idle_shm";
+    fn poll(timeout_ms: i32) -> i32 = "dms_wl_poll";
+    fn poll_multi(timeout_ms: i32, extra_fd0: i32, extra_fd1: i32) -> i32 = "dms_wl_poll_multi";
+    fn poll_multi3(timeout_ms: i32, extra_fd0: i32, extra_fd1: i32, extra_fd2: i32) -> i32 = "dms_wl_poll_multi3";
+    fn poll_multi5(timeout_ms: i32, extra_fd0: i32, extra_fd1: i32, extra_fd2: i32, extra_fd3: i32, extra_fd4: i32) -> i32 = "dms_wl_poll_multi5";
+    fn pop_event(mut out_fields: [i32]) -> i32 = "dms_wl_pop_event";
+    fn send_ctrl_v() -> i32 = "dms_wl_send_ctrl_v";
+    fn disconnect() = "dms_wl_disconnect";
+}
+
+@derive(Copy, Eq, Show)
+pub struct KeyModifiers {
+    pub shift: bool = false
+    pub ctrl: bool = false
+    pub alt: bool = false
+    pub super_key: bool = false
+}
+
+pub fn KeyModifiers.from_mask(mask: i32) -> KeyModifiers {
+    KeyModifiers {
+        shift: (mask & 1) != 0
+        ctrl: (mask & 2) != 0
+        alt: (mask & 4) != 0
+        super_key: (mask & 8) != 0
+    }
+}
+
+@derive(Eq, Show)
+pub enum LiveEvent {
+    Configure { slot: i32, width: u32, height: u32 }
+    Close { slot: i32 }
+    PointerMotion { slot: i32, x: f32, y: f32 }
+    PointerLeave { slot: i32 }
+    PointerButton { slot: i32, x: f32, y: f32, button: u32, pressed: bool }
+    PointerScroll { slot: i32, delta: i32, axis: i32 }
+    KeyPress { slot: i32, keysym: u32, utf8: str, mods: KeyModifiers, repeat: bool }
+    FrameDone { slot: i32 }
+    LockState { locked: bool }
+    ScaleChanged { slot: i32, scale_120: u32 }
+}
+
+pub fn anchor_bits(a: Anchor) -> u32 {
+    let m: u32 = 0
+    if a.top { m |= 1 }
+    if a.bottom { m |= 2 }
+    if a.left { m |= 4 }
+    if a.right { m |= 8 }
+    m
+}
+
+pub fn layer_code(l: Layer) -> u32 {
+    match l {
+        .Background => 0
+        .Bottom => 1
+        .Top => 2
+        .Overlay => 3
+    }
+}
+
+pub fn keyboard_code(k: KeyboardInteractivity) -> u32 {
+    match k {
+        .None => 0
+        .Exclusive => 1
+        .OnDemand => 2
+    }
+}
+
+priv fn unpack_utf8(packed: u32, len: i32) -> str {
+    if len <= 0 || len > 4 {
+        return ""
+    }
+    let b = std.bytes.Bytes.with_capacity(4)
+    for i in 0..len.to_u64() {
+        let shift = (i * 8).to_u32()
+        b.push_byte(((packed >> shift) & 255).to_u8())
+    }
+    b.to_str() ?? ""
+}
+
+/// Pop the next queued Wayland event from the native ring buffer, if any.
+pub fn poll_next_event() -> Option<LiveEvent> needs { NativeWl } {
+    let f: [i32; 7] = [0; 7]
+    if NativeWl.pop_event(mut f) == 0 {
+        return .None
+    }
+    let kind = f[0]
+    let slot = f[1]
+    match kind {
+        1 => .Some(.Configure { slot, width: f[2].to_u32(), height: f[3].to_u32() })
+        2 => .Some(.Close { slot })
+        3 => .Some(.PointerMotion { slot, x: f[2].to_f32(), y: f[3].to_f32() })
+        4 => .Some(.PointerButton {
+            slot
+            x: f[2].to_f32()
+            y: f[3].to_f32()
+            button: f[5].to_u32()
+            pressed: f[4] != 0
+        })
+        5 => .Some(.PointerScroll { slot, delta: f[2], axis: f[3] })
+        6 => .Some(.KeyPress {
+            slot
+            keysym: f[5].to_u32()
+            utf8: unpack_utf8(f[6].to_u32(), f[2])
+            mods: KeyModifiers.from_mask(f[3])
+            repeat: f[4] != 0
+        })
+        7 => .Some(.FrameDone { slot })
+        8 => .Some(.PointerLeave { slot })
+        9 => .Some(.LockState { locked: f[2] != 0 })
+        10 => .Some(.ScaleChanged { slot, scale_120: f[2].to_u32() })
+        _ => .None
+    }
+}

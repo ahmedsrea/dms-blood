@@ -1,0 +1,200 @@
+namespace dms.core
+
+@budget(max_heap_allocs: 0)
+priv fn color_hot_ops() -> u32 {
+    let a = Color.rgba(208, 188, 255, 220)
+    let b = Color.rgba(20, 18, 24, 255)
+    let m = a.lerp(b, 0.35).mul_alpha(0.8)
+    let dst = b.to_premul_argb8888()
+    let src = m.to_premul_argb8888()
+    blend_premul_argb8888(dst, src)
+}
+
+test "color hex roundtrip and utf8 safety" {
+    let .Some(c) = Color.from_hex("#d0bcff") else {
+        assert false
+        return
+    }
+    assert c == Color.rgb(208, 188, 255)
+    assert c.to_hex() == "#d0bcff"
+    assert Color.from_hex("#d0bcff80") == .Some(Color.rgba(208, 188, 255, 128))
+    assert Color.from_hex("#🚀ab") == .None
+    assert Color.from_hex("ééé") == .None
+    assert Color.from_hex("12345") == .None
+}
+
+test "color hot path allocates zero heap memory" {
+    let px = color_hot_ops()
+    assert (px >> 24) == 255
+}
+
+test "seed generates distinct dark and light palettes" {
+    let dark = ThemePalette.from_seed("Test", Color.rgb(66, 165, 245), false, 0.88)
+    let light = ThemePalette.from_seed("Test", Color.rgb(66, 165, 245), true, 0.88)
+    assert !dark.is_light
+    assert light.is_light
+    assert dark.surface.r < 40
+    assert light.surface.r > 210
+    let faded = dark.mul_alpha(0.2)
+    assert faded.on_surface.a == 0
+    assert faded.surface.a > 0
+}
+
+test "stock themes resolve all 8 palettes" {
+    let names = stock_theme_names()
+    assert names.len() == 8
+    let purple = stock_palette("purple", false, 0.88)
+    assert purple.primary == Color.rgb(0xD0, 0xBC, 0xFF)
+    let blue_light = stock_palette("BLUE", true, 0.90)
+    assert blue_light.is_light
+    assert blue_light.name == "Blue"
+}
+
+test "wallpaper seed extractor picks dominant vibrant hue" {
+    let rgb: Vec<u8> = []
+    // 16 bright cyan pixels + 4 dark gray pixels
+    for _ in 0..16u64 {
+        rgb.push(0)
+        rgb.push(190)
+        rgb.push(215)
+    }
+    for _ in 0..4u64 {
+        rgb.push(10)
+        rgb.push(10)
+        rgb.push(10)
+    }
+    let seed = extract_seed_from_rgb(rgb)
+    assert seed.b > 180
+    assert seed.g > 150
+    assert seed.r < 40
+}
+
+test "config toml roundtrip preserves defaults and overrides" {
+    let cfg = DmsConfig.default_pure()
+    cfg.theme.stock_name = "cyan"
+    cfg.theme.light_mode = true
+    cfg.bar.apply_preset(.NoctaliaDock)
+    cfg.launcher.style = .Dms
+    let toml_text = cfg.to_toml()
+    let parsed = DmsConfig.from_toml(toml_text)?
+    assert parsed == cfg
+    assert parsed.bar.effective_margin() == 0
+    assert parsed.bar.effective_surface_height() == 34
+}
+
+test "config sanitize clamps nan inf and bar margin" {
+    let cfg = DmsConfig.default_pure()
+    cfg.theme.corner_radius = std.f32.NAN
+    cfg.theme.glass_opacity = std.f32.INFINITY
+    cfg.theme.scale_override = .Some(std.f32.NAN)
+    cfg.bar.height = 999
+    cfg.bar.style = .Docked
+    cfg.bar.margin = 10
+    cfg.sanitize()
+    assert cfg.theme.corner_radius == 14.0
+    assert cfg.theme.glass_opacity == 0.88
+    assert cfg.theme.scale_override == .None
+    assert cfg.bar.height == 64
+    assert cfg.bar.effective_margin() == 0
+    assert cfg.bar.effective_surface_height() == 64
+}
+
+test "ipc json roundtrip and statm rss parser" {
+    let req = IpcRequest.SetTheme { name: "purple" }
+    let encoded = std.json.encode(req)
+    let decoded: IpcRequest = std.json.decode(encoded)?
+    assert decoded == req
+
+    let resp = IpcResponse.Status {
+        version: "0.1.0"
+        rss_kb: 18432
+        theme: "Purple"
+        launcher_style: "tinycast"
+        locked: false
+        workspaces: 4
+        notifications: 1
+    }
+    let enc_resp = std.json.encode(resp)
+    let dec_resp: IpcResponse = std.json.decode(enc_resp)?
+    assert dec_resp == resp
+
+    assert parse_rss_kb_from_statm("12000 4096 1000 50 0 2000 0", 4096) == 16384
+}
+
+test "civil calendar decomposes unix timestamps accurately" {
+    // 2026-12-27 14:30:15 UTC (Sunday) = 1798381815
+    let dt = civil_from_unix_secs(1798381815)
+    assert dt.year == 2026
+    assert dt.month == 12
+    assert dt.day == 27
+    assert dt.weekday == 0
+    assert dt.hour == 14
+    assert dt.minute == 30
+    assert dt.second == 15
+    assert dt.format_hhmm(false) == "14:30"
+    assert dt.format_long_date() == "Sunday, December 27"
+    assert dt.ms_until_next_minute() == 45000
+    let dt_sub = dt
+    dt_sub.subsec_ms = 400
+    assert dt_sub.ms_until_next_minute() == 44600
+    assert dt.format_strftime("%Y-%m-%d %H:%M:%S %a") == "2026-12-27 14:30:15 Sun"
+}
+
+test "config toml presets, literal strings, base defaults, and invalid enum errors" {
+    // 1. Preset applies values, while explicit override still wins
+    let preset_toml = """
+    [bar]
+    preset = 'omarchy'
+    height = 36
+
+    [animations]
+    preset = "expressive"
+    """
+    let base = DmsConfig {
+        theme: ThemeConfig.default_with_dirs(["/home/test/Pictures/Wallpapers"])
+        launcher: LauncherConfig.default_full()
+    }
+    let parsed = DmsConfig.from_toml_with_base(preset_toml, move base)?
+    assert parsed.bar.style == .Flat
+    assert parsed.bar.workspace_style == .Cards
+    assert parsed.bar.height == 36
+    assert parsed.animations.stiffness == 400.0
+    assert parsed.animations.damping == 28.0
+    assert parsed.theme.wallpaper_dirs.len() == 1
+    assert parsed.theme.wallpaper_dirs[0] == "/home/test/Pictures/Wallpapers"
+
+    // 2. Invalid enum fails explicitly instead of silently falling back
+    let bad = try {
+        let _ = DmsConfig.from_toml("[bar]\nstyle = \"nonsense\"\n")?
+        false
+    } catch {
+        ConfigParseError { .. } => true
+    }
+    assert bad
+}
+
+test "config roundtrips liquid glass, transparent bar, and noctalia-clear preset" {
+    let cfg = DmsConfig.default_pure()
+    cfg.theme.panel_style = .LiquidGlass
+    cfg.bar.apply_preset(.NoctaliaClear)
+    assert cfg.bar.style == .Transparent
+    assert cfg.bar.opacity == 0.0
+    assert cfg.bar.bare_items
+    assert cfg.bar.clock_mono
+    assert cfg.bar.show_theme_toggle
+    assert !cfg.bar.show_labels
+    assert cfg.bar.use_12h_clock
+    assert !cfg.bar.show_date
+    assert cfg.bar.effective_margin() == 0
+
+    let raw = cfg.to_toml()
+    let parsed = DmsConfig.from_toml(raw)?
+    assert parsed == cfg
+    assert parsed.theme.panel_style == .LiquidGlass
+    assert parsed.bar.style == .Transparent
+    assert parsed.bar.preset == .NoctaliaClear
+    assert parsed.bar.opacity == 0.0
+    assert parsed.bar.bare_items
+    assert parsed.bar.clock_mono
+    assert parsed.bar.show_theme_toggle
+}

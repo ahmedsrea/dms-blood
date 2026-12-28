@@ -1,0 +1,1268 @@
+namespace dms.core
+
+@derive(Copy, Eq, Show)
+pub enum ThemeMode {
+    Dynamic
+    Stock
+    Custom
+}
+
+pub fn ThemeMode.as_str(m: ThemeMode) -> str {
+    match m {
+        .Dynamic => "dynamic"
+        .Stock => "stock"
+        .Custom => "custom"
+    }
+}
+
+pub fn ThemeMode.from_str(s: str) -> Option<ThemeMode> {
+    match s {
+        "dynamic" => .Some(.Dynamic)
+        "stock" => .Some(.Stock)
+        "custom" => .Some(.Custom)
+        _ => .None
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum AnimationPreset {
+    Snappy
+    Balanced
+    Expressive
+}
+
+pub fn AnimationPreset.as_str(p: AnimationPreset) -> str {
+    match p {
+        .Snappy => "snappy"
+        .Balanced => "balanced"
+        .Expressive => "expressive"
+    }
+}
+
+pub fn AnimationPreset.from_str(s: str) -> Option<AnimationPreset> {
+    match s {
+        "snappy" => .Some(.Snappy)
+        "balanced" => .Some(.Balanced)
+        "expressive" => .Some(.Expressive)
+        _ => .None
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum BarPosition {
+    Top
+    Bottom
+}
+
+pub fn BarPosition.as_str(p: BarPosition) -> str {
+    match p {
+        .Top => "top"
+        .Bottom => "bottom"
+    }
+}
+
+pub fn BarPosition.from_str(s: str) -> Option<BarPosition> {
+    match s {
+        "top" => .Some(.Top)
+        "bottom" => .Some(.Bottom)
+        _ => .None
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum PanelStyle {
+    Solid
+    Frosted
+    LiquidGlass
+}
+
+pub fn PanelStyle.as_str(s: PanelStyle) -> str {
+    match s {
+        .Solid => "solid"
+        .Frosted => "frosted"
+        .LiquidGlass => "liquid-glass"
+    }
+}
+
+pub fn PanelStyle.from_str(s: str) -> Option<PanelStyle> {
+    match s {
+        "solid" => .Some(.Solid)
+        "frosted" => .Some(.Frosted)
+        "liquid-glass" | "liquid_glass" | "glass" => .Some(.LiquidGlass)
+        _ => .None
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum BarStyle {
+    Pill
+    Flat
+    Floating
+    Docked
+    Transparent
+}
+
+pub fn BarStyle.as_str(s: BarStyle) -> str {
+    match s {
+        .Pill => "pill"
+        .Flat => "flat"
+        .Floating => "floating"
+        .Docked => "docked"
+        .Transparent => "transparent"
+    }
+}
+
+pub fn BarStyle.from_str(s: str) -> Option<BarStyle> {
+    match s {
+        "pill" => .Some(.Pill)
+        "flat" => .Some(.Flat)
+        "floating" => .Some(.Floating)
+        "docked" => .Some(.Docked)
+        "transparent" => .Some(.Transparent)
+        _ => .None
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum BarPreset {
+    Noctalia
+    NoctaliaDock
+    NoctaliaClear
+    Omarchy
+    Dms
+}
+
+pub fn BarPreset.as_str(p: BarPreset) -> str {
+    match p {
+        .Noctalia => "noctalia"
+        .NoctaliaDock => "noctalia-dock"
+        .NoctaliaClear => "noctalia-clear"
+        .Omarchy => "omarchy"
+        .Dms => "dms"
+    }
+}
+
+pub fn BarPreset.from_str(s: str) -> Option<BarPreset> {
+    match s {
+        "noctalia" => .Some(.Noctalia)
+        "noctalia-dock" => .Some(.NoctaliaDock)
+        "noctalia-clear" => .Some(.NoctaliaClear)
+        "omarchy" => .Some(.Omarchy)
+        "dms" => .Some(.Dms)
+        _ => .None
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum WorkspaceIndicatorStyle {
+    Pills
+    Dots
+    Lines
+    Cards
+}
+
+pub fn WorkspaceIndicatorStyle.as_str(w: WorkspaceIndicatorStyle) -> str {
+    match w {
+        .Pills => "pills"
+        .Dots => "dots"
+        .Lines => "lines"
+        .Cards => "cards"
+    }
+}
+
+pub fn WorkspaceIndicatorStyle.from_str(s: str) -> Option<WorkspaceIndicatorStyle> {
+    match s {
+        "pills" => .Some(.Pills)
+        "dots" => .Some(.Dots)
+        "lines" => .Some(.Lines)
+        "cards" => .Some(.Cards)
+        _ => .None
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum LauncherStyle {
+    Tinycast
+    Dms
+}
+
+pub fn LauncherStyle.as_str(s: LauncherStyle) -> str {
+    match s {
+        .Tinycast => "tinycast"
+        .Dms => "dms"
+    }
+}
+
+pub fn LauncherStyle.from_str(s: str) -> Option<LauncherStyle> {
+    match s {
+        "tinycast" => .Some(.Tinycast)
+        "dms" => .Some(.Dms)
+        _ => .None
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum NotificationPosition {
+    TopRight
+    TopCenter
+    BottomRight
+}
+
+pub fn NotificationPosition.as_str(p: NotificationPosition) -> str {
+    match p {
+        .TopRight => "top-right"
+        .TopCenter => "top-center"
+        .BottomRight => "bottom-right"
+    }
+}
+
+pub fn NotificationPosition.from_str(s: str) -> Option<NotificationPosition> {
+    match s {
+        "top-right" => .Some(.TopRight)
+        "top-center" => .Some(.TopCenter)
+        "bottom-right" => .Some(.BottomRight)
+        _ => .None
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum WallpaperFit {
+    Cover
+    Contain
+}
+
+pub fn WallpaperFit.as_str(f: WallpaperFit) -> str {
+    match f {
+        .Cover => "cover"
+        .Contain => "contain"
+    }
+}
+
+pub fn WallpaperFit.from_str(s: str) -> Option<WallpaperFit> {
+    match s {
+        "cover" => .Some(.Cover)
+        "contain" => .Some(.Contain)
+        _ => .None
+    }
+}
+
+@derive(Eq, Show)
+pub struct ThemeConfig {
+    pub mode: ThemeMode = .Stock
+    pub stock_name: str = "purple"
+    pub custom_seed_hex: str = "#d0bcff"
+    pub light_mode: bool = false
+    pub wallpaper_path: Option<str> = .None
+    pub render_wallpaper: bool = true
+    pub wallpaper_fit: WallpaperFit = .Cover
+    pub wallpaper_dirs: Vec<str> = []
+    pub corner_radius: f32 = 14.0
+    pub glass_opacity: f32 = 0.88
+    pub panel_style: PanelStyle = .Frosted
+    pub font_family: str = "Auto"
+    pub font_mono: str = "Auto"
+    pub font_scale: f32 = 1.0
+    pub scale_override: Option<f32> = .None
+}
+
+pub fn ThemeConfig.default_with_dirs(move dirs: Vec<str>) -> ThemeConfig {
+    ThemeConfig { wallpaper_dirs: move dirs }
+}
+
+@derive(Copy, Eq, Show)
+pub struct AnimationConfig {
+    pub enabled: bool = true
+    pub preset: AnimationPreset = .Balanced
+    pub stiffness: f32 = 560.0
+    pub damping: f32 = 44.0
+    pub mass: f32 = 1.0
+}
+
+pub fn AnimationConfig.apply_preset(mut config: AnimationConfig, preset: AnimationPreset) {
+    config.preset = preset
+    match preset {
+        .Snappy => {
+            config.stiffness = 760.0
+            config.damping = 52.0
+            config.mass = 1.0
+        }
+        .Balanced => {
+            config.stiffness = 560.0
+            config.damping = 44.0
+            config.mass = 1.0
+        }
+        .Expressive => {
+            config.stiffness = 400.0
+            config.damping = 28.0
+            config.mass = 1.0
+        }
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum WorkspaceLabelMode {
+    Numbers
+    Name
+    None
+}
+
+pub fn WorkspaceLabelMode.as_str(m: WorkspaceLabelMode) -> str {
+    match m {
+        .Numbers => "numbers"
+        .Name => "name"
+        .None => "none"
+    }
+}
+
+pub fn WorkspaceLabelMode.from_str(s: str) -> Option<WorkspaceLabelMode> {
+    match s {
+        "numbers" => .Some(.Numbers)
+        "name" => .Some(.Name)
+        "none" => .Some(.None)
+        _ => .None
+    }
+}
+
+@derive(Eq, Show)
+pub struct BarConfig {
+    pub enabled: bool = true
+    pub preset: BarPreset = .Noctalia
+    pub position: BarPosition = .Top
+    pub height: u32 = 34
+    pub style: BarStyle = .Pill
+    pub show_workspaces: bool = true
+    pub workspace_style: WorkspaceIndicatorStyle = .Pills
+    pub workspace_label_mode: WorkspaceLabelMode = .Numbers
+    pub workspace_hide_empty: bool = false
+    pub workspace_show_icons: bool = false
+    pub workspace_show_count: bool = false
+    pub workspace_scroll: bool = true
+    pub workspace_active_width: u32 = 42
+    pub workspace_spacing: u32 = 5
+    pub margin: u32 = 5
+    pub opacity: f32 = 0.94
+    pub show_launcher: bool = true
+    pub show_focused_window: bool = false
+    pub show_wallpaper: bool = true
+    pub show_clipboard: bool = true
+    pub show_tray: bool = true
+    pub show_notifications: bool = true
+    pub show_media: bool = true
+    pub show_keyboard_layout: bool = true
+    pub show_network: bool = true
+    pub show_bluetooth: bool = true
+    pub show_volume: bool = true
+    pub show_brightness: bool = true
+    pub show_battery: bool = true
+    pub show_control_center: bool = true
+    pub show_power: bool = true
+    pub show_labels: bool = true
+    pub bare_items: bool = false
+    pub clock_mono: bool = false
+    pub show_theme_toggle: bool = false
+    pub use_12h_clock: bool = false
+    pub show_date: bool = true
+    pub clock_format: str = "%a %b %d  %H:%M"
+}
+
+pub fn BarConfig.effective_margin(config: BarConfig) -> u32 {
+    match config.style {
+        .Flat | .Docked | .Transparent => 0
+        .Floating | .Pill => config.margin
+    }
+}
+
+pub fn BarConfig.effective_surface_height(config: BarConfig) -> u32 {
+    config.height + config.effective_margin()
+}
+
+pub fn BarConfig.sync_clock_format(mut config: BarConfig) {
+    config.clock_format = if config.show_date && !config.use_12h_clock {
+        "%a %b %d  %H:%M"
+    } else if config.show_date && config.use_12h_clock {
+        "%a %b %d  %I:%M %p"
+    } else if !config.show_date && !config.use_12h_clock {
+        "%H:%M"
+    } else {
+        "%I:%M %p"
+    }
+}
+
+pub fn BarConfig.apply_preset(mut config: BarConfig, preset: BarPreset) {
+    config.preset = preset
+    match preset {
+        .Noctalia => {
+            config.height = 34
+            config.margin = 5
+            config.style = .Pill
+            config.opacity = 0.94
+            config.bare_items = false
+            config.clock_mono = false
+            config.show_theme_toggle = false
+            config.workspace_style = .Pills
+            config.show_focused_window = false
+            config.show_wallpaper = true
+            config.show_clipboard = true
+            config.show_media = true
+            config.show_keyboard_layout = true
+            config.show_date = true
+            config.sync_clock_format()
+        }
+        .NoctaliaDock => {
+            config.height = 34
+            config.margin = 0
+            config.style = .Docked
+            config.opacity = 0.94
+            config.bare_items = false
+            config.clock_mono = false
+            config.show_theme_toggle = false
+            config.workspace_style = .Pills
+            config.show_focused_window = false
+            config.show_wallpaper = true
+            config.show_clipboard = true
+            config.show_media = true
+            config.show_keyboard_layout = true
+            config.show_date = true
+            config.sync_clock_format()
+        }
+        .NoctaliaClear => {
+            config.style = .Transparent
+            config.opacity = 0.0
+            config.height = 34
+            config.margin = 0
+            config.bare_items = true
+            config.show_labels = false
+            config.show_theme_toggle = true
+            config.clock_mono = true
+            config.use_12h_clock = true
+            config.show_date = false
+            config.workspace_style = .Pills
+            config.show_launcher = true
+            config.show_wallpaper = true
+            config.show_focused_window = false
+            config.show_media = false
+            config.show_notifications = true
+            config.show_keyboard_layout = true
+            config.show_clipboard = true
+            config.show_network = true
+            config.show_bluetooth = false
+            config.show_volume = true
+            config.show_brightness = true
+            config.show_battery = true
+            config.show_control_center = true
+            config.show_power = true
+            config.sync_clock_format()
+        }
+        .Omarchy => {
+            config.height = 28
+            config.margin = 0
+            config.style = .Flat
+            config.opacity = 0.94
+            config.bare_items = false
+            config.clock_mono = false
+            config.show_theme_toggle = false
+            config.workspace_style = .Cards
+            config.show_focused_window = false
+            config.show_wallpaper = true
+            config.show_clipboard = true
+            config.show_media = false
+            config.show_keyboard_layout = true
+            config.show_date = true
+            config.clock_format = if config.use_12h_clock { "%a %I:%M %p" } else { "%a %H:%M" }
+        }
+        .Dms => {
+            config.height = 38
+            config.margin = 6
+            config.style = .Floating
+            config.opacity = 0.94
+            config.bare_items = false
+            config.clock_mono = false
+            config.show_theme_toggle = false
+            config.workspace_style = .Pills
+            config.show_focused_window = true
+            config.show_wallpaper = true
+            config.show_clipboard = true
+            config.show_media = true
+            config.show_keyboard_layout = true
+            config.show_date = true
+            config.sync_clock_format()
+        }
+    }
+}
+
+@derive(Eq, Show)
+pub struct LauncherConfig {
+    pub style: LauncherStyle = .Tinycast
+    pub compact_mode: bool = false
+    pub max_results: u64 = 200
+    pub width_px: u32 = 560
+    pub top_offset: i32 = 140
+    pub favorites: Vec<str> = []
+    pub show_calculator: bool = true
+    pub show_commands: bool = true
+    pub show_clipboard: bool = true
+    pub show_emoji: bool = true
+    pub show_icons: bool = true
+    pub show_kind_labels: bool = true
+    pub show_mode_tabs: bool = true
+}
+
+pub fn LauncherConfig.default_full() -> LauncherConfig {
+    LauncherConfig {
+        favorites: ["ghostty", "kitty", "alacritty", "firefox", "code"]
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct NotificationConfig {
+    pub enabled: bool = true
+    pub position: NotificationPosition = .TopRight
+    pub timeout_ms: u64 = 5000
+    pub max_visible: u64 = 4
+    pub dnd: bool = false
+}
+
+@derive(Copy, Eq, Show)
+pub struct OsdConfig {
+    pub enabled: bool = true
+    pub timeout_ms: u64 = 1800
+}
+
+@derive(Eq, Show)
+pub struct LockConfig {
+    pub enabled: bool = true
+    pub clock_format: str = "%H:%M"
+    pub date_format: str = "%A, %B %d"
+    pub show_media: bool = true
+}
+
+@derive(Copy, Eq, Show)
+pub struct NiriConfig {
+    pub scroll_workspaces_wrap: bool = false
+    pub middle_click_overview: bool = true
+}
+
+@derive(Eq, Show)
+pub struct DmsConfig {
+    pub theme: ThemeConfig
+    pub animations: AnimationConfig = AnimationConfig {}
+    pub bar: BarConfig = BarConfig {}
+    pub launcher: LauncherConfig
+    pub notifications: NotificationConfig = NotificationConfig {}
+    pub osd: OsdConfig = OsdConfig {}
+    pub lock: LockConfig = LockConfig {}
+    pub niri: NiriConfig = NiriConfig {}
+    pub load_failed: bool = false
+    pub load_error: Option<str> = .None
+}
+
+pub fn default_wallpaper_dirs(home: Option<str>) -> Vec<str> {
+    let dirs: Vec<str> = []
+    if home is .Some(h) {
+        if !h.is_empty() {
+            dirs.push(std.path.join(h, "Pictures/Wallpapers"))
+            dirs.push(std.path.join(h, "Pictures/wallpapers"))
+            dirs.push(std.path.join(h, "Pictures"))
+        }
+    }
+    dirs.push("/usr/share/backgrounds")
+    dirs.push("/usr/share/wallpapers")
+    dirs
+}
+
+pub fn DmsConfig.default_pure() -> DmsConfig {
+    DmsConfig {
+        theme: ThemeConfig.default_with_dirs(default_wallpaper_dirs(.None))
+        launcher: LauncherConfig.default_full()
+    }
+}
+
+pub fn DmsConfig.default_for_env() -> DmsConfig needs { std.sys.Env } {
+    let home = std.sys.Env.var("HOME")
+    DmsConfig {
+        theme: ThemeConfig.default_with_dirs(default_wallpaper_dirs(home))
+        launcher: LauncherConfig.default_full()
+    }
+}
+
+pub fn DmsConfig.config_path() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("XDG_CONFIG_HOME") is .Some(xdg) && !xdg.is_empty() {
+        return std.path.join(xdg, "dms-blood/config.toml")
+    }
+    if std.sys.Env.var("HOME") is .Some(home) && !home.is_empty() {
+        return std.path.join(home, ".config/dms-blood/config.toml")
+    }
+    "dms-blood-config.toml"
+}
+
+pub fn DmsConfig.cache_dir() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("XDG_CACHE_HOME") is .Some(xdg) && !xdg.is_empty() {
+        return std.path.join(xdg, "dms-blood")
+    }
+    if std.sys.Env.var("HOME") is .Some(home) && !home.is_empty() {
+        return std.path.join(home, ".cache/dms-blood")
+    }
+    "/tmp/dms-blood"
+}
+
+priv fn clamp_finite(val: f32, lo: f32, hi: f32, fallback: f32) -> f32 {
+    if std.f32.is_finite(val) {
+        std.f32.clamp(val, lo, hi)
+    } else {
+        fallback
+    }
+}
+
+priv fn clamp_u32(val: u32, lo: u32, hi: u32) -> u32 {
+    if val < lo { lo } else if val > hi { hi } else { val }
+}
+
+priv fn clamp_i32(val: i32, lo: i32, hi: i32) -> i32 {
+    if val < lo { lo } else if val > hi { hi } else { val }
+}
+
+priv fn clamp_u64(val: u64, lo: u64, hi: u64) -> u64 {
+    if val < lo { lo } else if val > hi { hi } else { val }
+}
+
+/// Validate and clamp every setting so corrupt/NaN/Inf TOML values never break rendering or springs.
+pub fn DmsConfig.sanitize(mut config: DmsConfig) {
+    config.theme.corner_radius = clamp_finite(config.theme.corner_radius, 0.0, 28.0, 14.0)
+    config.theme.glass_opacity = clamp_finite(config.theme.glass_opacity, 0.45, 1.0, 0.88)
+    config.theme.font_scale = clamp_finite(config.theme.font_scale, 0.75, 2.0, 1.0)
+    config.theme.scale_override = match config.theme.scale_override {
+        .Some(s) => {
+            if std.f32.is_finite(s) {
+                .Some(std.f32.clamp(s, 0.75, 3.0))
+            } else {
+                .None
+            }
+        }
+        .None => .None
+    }
+    if !config.theme.custom_seed_hex.is_empty() && Color.from_hex(config.theme.custom_seed_hex) is .None {
+        config.theme.custom_seed_hex = "#d0bcff"
+    }
+    if config.theme.wallpaper_dirs.is_empty() {
+        config.theme.wallpaper_dirs = default_wallpaper_dirs(.None)
+    }
+
+    config.animations.stiffness = clamp_finite(config.animations.stiffness, 100.0, 2000.0, 560.0)
+    config.animations.damping = clamp_finite(config.animations.damping, 5.0, 200.0, 44.0)
+    config.animations.mass = clamp_finite(config.animations.mass, 0.2, 5.0, 1.0)
+
+    config.bar.height = clamp_u32(config.bar.height, 24, 64)
+    config.bar.margin = clamp_u32(config.bar.margin, 0, 24)
+    config.bar.opacity = clamp_finite(config.bar.opacity, 0.0, 1.0, 0.94)
+
+    config.launcher.max_results = clamp_u64(config.launcher.max_results, 1, 500)
+    config.launcher.width_px = clamp_u32(config.launcher.width_px, 560, 960)
+    config.launcher.top_offset = clamp_i32(config.launcher.top_offset, 24, 360)
+
+    config.notifications.timeout_ms = clamp_u64(config.notifications.timeout_ms, 500, 60_000)
+    config.notifications.max_visible = clamp_u64(config.notifications.max_visible, 1, 10)
+
+    config.osd.timeout_ms = clamp_u64(config.osd.timeout_ms, 400, 10_000)
+}
+
+priv fn push_toml_str(mut out: std.bytes.Bytes, s: str) {
+    toml.write_toml_basic_str(mut out, s)
+}
+
+priv fn push_toml_str_list(mut out: std.bytes.Bytes, xs: Vec<str>) {
+    out.push_byte('[')
+    for i in 0..xs.len() {
+        if i > 0 {
+            out.push_str(", ")
+        }
+        push_toml_str(mut out, xs[i])
+    }
+    out.push_byte(']')
+}
+
+priv fn push_kv_str(mut out: std.bytes.Bytes, k: str, v: str) {
+    out.push_str(k)
+    out.push_str(" = ")
+    push_toml_str(mut out, v)
+    out.push_byte('\n')
+}
+
+priv fn push_kv_bool(mut out: std.bytes.Bytes, k: str, v: bool) {
+    out.push_str(k)
+    out.push_str(if v { " = true\n" } else { " = false\n" })
+}
+
+priv fn push_kv_u64(mut out: std.bytes.Bytes, k: str, v: u64) {
+    out.push_str(k)
+    out.push_str(" = ")
+    out.push_u64(v)
+    out.push_byte('\n')
+}
+
+priv fn push_kv_i64(mut out: std.bytes.Bytes, k: str, v: i64) {
+    out.push_str(k)
+    out.push_str(" = ")
+    out.push_i64(v)
+    out.push_byte('\n')
+}
+
+/// Format an `f32` as a strictly valid TOML float literal (finite decimal with fractional part).
+priv fn push_kv_f32(mut out: std.bytes.Bytes, k: str, v: f32) {
+    out.push_str(k)
+    out.push_str(" = ")
+    let safe = if std.f32.is_finite(v) { v } else { 0.0 }
+    let s = "${safe}"
+    out.push_str(s)
+    if !s.contains(".") && !s.contains("e") && !s.contains("E") {
+        out.push_str(".0")
+    }
+    out.push_byte('\n')
+}
+
+/// Serialize DmsConfig into clean human-editable TOML.
+pub fn DmsConfig.to_toml(config: DmsConfig) -> str {
+    let out = std.bytes.Bytes.with_capacity(2048)
+
+    out.push_str("[theme]\n")
+    push_kv_str(mut out, "mode", config.theme.mode.as_str())
+    push_kv_str(mut out, "stock_name", config.theme.stock_name)
+    push_kv_str(mut out, "custom_seed_hex", config.theme.custom_seed_hex)
+    push_kv_bool(mut out, "light_mode", config.theme.light_mode)
+    if config.theme.wallpaper_path is .Some(wp) {
+        push_kv_str(mut out, "wallpaper_path", wp)
+    }
+    push_kv_bool(mut out, "render_wallpaper", config.theme.render_wallpaper)
+    push_kv_str(mut out, "wallpaper_fit", config.theme.wallpaper_fit.as_str())
+    out.push_str("wallpaper_dirs = ")
+    push_toml_str_list(mut out, config.theme.wallpaper_dirs)
+    out.push_byte('\n')
+    push_kv_f32(mut out, "corner_radius", config.theme.corner_radius)
+    push_kv_f32(mut out, "glass_opacity", config.theme.glass_opacity)
+    push_kv_str(mut out, "panel_style", config.theme.panel_style.as_str())
+    push_kv_str(mut out, "font_family", config.theme.font_family)
+    push_kv_str(mut out, "font_mono", config.theme.font_mono)
+    push_kv_f32(mut out, "font_scale", config.theme.font_scale)
+    if config.theme.scale_override is .Some(sc) {
+        push_kv_f32(mut out, "scale_override", sc)
+    }
+
+    out.push_str("\n[animations]\n")
+    push_kv_bool(mut out, "enabled", config.animations.enabled)
+    push_kv_str(mut out, "preset", config.animations.preset.as_str())
+    push_kv_f32(mut out, "stiffness", config.animations.stiffness)
+    push_kv_f32(mut out, "damping", config.animations.damping)
+    push_kv_f32(mut out, "mass", config.animations.mass)
+
+    out.push_str("\n[bar]\n")
+    push_kv_bool(mut out, "enabled", config.bar.enabled)
+    push_kv_str(mut out, "preset", config.bar.preset.as_str())
+    push_kv_str(mut out, "position", config.bar.position.as_str())
+    push_kv_u64(mut out, "height", config.bar.height.to_u64())
+    push_kv_str(mut out, "style", config.bar.style.as_str())
+    push_kv_bool(mut out, "show_workspaces", config.bar.show_workspaces)
+    push_kv_str(mut out, "workspace_style", config.bar.workspace_style.as_str())
+    push_kv_str(mut out, "workspace_label_mode", config.bar.workspace_label_mode.as_str())
+    push_kv_bool(mut out, "workspace_hide_empty", config.bar.workspace_hide_empty)
+    push_kv_bool(mut out, "workspace_show_icons", config.bar.workspace_show_icons)
+    push_kv_bool(mut out, "workspace_show_count", config.bar.workspace_show_count)
+    push_kv_bool(mut out, "workspace_scroll", config.bar.workspace_scroll)
+    push_kv_u64(mut out, "workspace_active_width", config.bar.workspace_active_width.to_u64())
+    push_kv_u64(mut out, "workspace_spacing", config.bar.workspace_spacing.to_u64())
+    push_kv_u64(mut out, "margin", config.bar.margin.to_u64())
+    push_kv_f32(mut out, "opacity", config.bar.opacity)
+    push_kv_bool(mut out, "show_launcher", config.bar.show_launcher)
+    push_kv_bool(mut out, "show_focused_window", config.bar.show_focused_window)
+    push_kv_bool(mut out, "show_wallpaper", config.bar.show_wallpaper)
+    push_kv_bool(mut out, "show_clipboard", config.bar.show_clipboard)
+    push_kv_bool(mut out, "show_tray", config.bar.show_tray)
+    push_kv_bool(mut out, "show_notifications", config.bar.show_notifications)
+    push_kv_bool(mut out, "show_media", config.bar.show_media)
+    push_kv_bool(mut out, "show_keyboard_layout", config.bar.show_keyboard_layout)
+    push_kv_bool(mut out, "show_network", config.bar.show_network)
+    push_kv_bool(mut out, "show_bluetooth", config.bar.show_bluetooth)
+    push_kv_bool(mut out, "show_volume", config.bar.show_volume)
+    push_kv_bool(mut out, "show_brightness", config.bar.show_brightness)
+    push_kv_bool(mut out, "show_battery", config.bar.show_battery)
+    push_kv_bool(mut out, "show_control_center", config.bar.show_control_center)
+    push_kv_bool(mut out, "show_power", config.bar.show_power)
+    push_kv_bool(mut out, "show_labels", config.bar.show_labels)
+    push_kv_bool(mut out, "bare_items", config.bar.bare_items)
+    push_kv_bool(mut out, "clock_mono", config.bar.clock_mono)
+    push_kv_bool(mut out, "show_theme_toggle", config.bar.show_theme_toggle)
+    push_kv_bool(mut out, "use_12h_clock", config.bar.use_12h_clock)
+    push_kv_bool(mut out, "show_date", config.bar.show_date)
+    push_kv_str(mut out, "clock_format", config.bar.clock_format)
+
+    out.push_str("\n[launcher]\n")
+    push_kv_str(mut out, "style", config.launcher.style.as_str())
+    push_kv_bool(mut out, "compact_mode", config.launcher.compact_mode)
+    push_kv_u64(mut out, "max_results", config.launcher.max_results)
+    push_kv_u64(mut out, "width_px", config.launcher.width_px.to_u64())
+    push_kv_i64(mut out, "top_offset", config.launcher.top_offset.to_i64())
+    out.push_str("favorites = ")
+    push_toml_str_list(mut out, config.launcher.favorites)
+    out.push_byte('\n')
+    push_kv_bool(mut out, "show_calculator", config.launcher.show_calculator)
+    push_kv_bool(mut out, "show_commands", config.launcher.show_commands)
+    push_kv_bool(mut out, "show_clipboard", config.launcher.show_clipboard)
+    push_kv_bool(mut out, "show_emoji", config.launcher.show_emoji)
+    push_kv_bool(mut out, "show_icons", config.launcher.show_icons)
+    push_kv_bool(mut out, "show_kind_labels", config.launcher.show_kind_labels)
+    push_kv_bool(mut out, "show_mode_tabs", config.launcher.show_mode_tabs)
+
+    out.push_str("\n[notifications]\n")
+    push_kv_bool(mut out, "enabled", config.notifications.enabled)
+    push_kv_str(mut out, "position", config.notifications.position.as_str())
+    push_kv_u64(mut out, "timeout_ms", config.notifications.timeout_ms)
+    push_kv_u64(mut out, "max_visible", config.notifications.max_visible)
+    push_kv_bool(mut out, "dnd", config.notifications.dnd)
+
+    out.push_str("\n[osd]\n")
+    push_kv_bool(mut out, "enabled", config.osd.enabled)
+    push_kv_u64(mut out, "timeout_ms", config.osd.timeout_ms)
+
+    out.push_str("\n[lock]\n")
+    push_kv_bool(mut out, "enabled", config.lock.enabled)
+    push_kv_str(mut out, "clock_format", config.lock.clock_format)
+    push_kv_str(mut out, "date_format", config.lock.date_format)
+    push_kv_bool(mut out, "show_media", config.lock.show_media)
+
+    out.push_str("\n[niri]\n")
+    push_kv_bool(mut out, "scroll_workspaces_wrap", config.niri.scroll_workspaces_wrap)
+    push_kv_bool(mut out, "middle_click_overview", config.niri.middle_click_overview)
+
+    out.to_str() ?? ""
+}
+
+@derive(Eq, Show)
+pub struct ConfigParseError {
+    pub line: u64
+    pub message: str
+}
+
+priv fn expect_str(val: toml.Value, key: str) -> str fails { ConfigParseError } {
+    match val {
+        .Str { v } => v.clone()
+        _ => fail ConfigParseError { line: 0, message: "${key}: expected string" }
+    }
+}
+
+priv fn expect_bool(val: toml.Value, key: str) -> bool fails { ConfigParseError } {
+    match val {
+        .Bool { v } => v
+        _ => fail ConfigParseError { line: 0, message: "${key}: expected boolean" }
+    }
+}
+
+priv fn expect_f32(val: toml.Value, key: str) -> f32 fails { ConfigParseError } {
+    match val {
+        .Float { v } => v.to_f32()
+        .Int { v } => v.to_f32()
+        _ => fail ConfigParseError { line: 0, message: "${key}: expected number" }
+    }
+}
+
+priv fn expect_u32(val: toml.Value, key: str) -> u32 fails { ConfigParseError } {
+    match val {
+        .Int { v } => {
+            if v < 0 || v > 4_294_967_295 {
+                fail ConfigParseError { line: 0, message: "${key}: u32 out of range" }
+            }
+            v.to_u32()
+        }
+        _ => fail ConfigParseError { line: 0, message: "${key}: expected integer" }
+    }
+}
+
+priv fn expect_u64(val: toml.Value, key: str) -> u64 fails { ConfigParseError } {
+    match val {
+        .Int { v } => {
+            if v < 0 {
+                fail ConfigParseError { line: 0, message: "${key}: u64 cannot be negative" }
+            }
+            v.to_u64()
+        }
+        _ => fail ConfigParseError { line: 0, message: "${key}: expected integer" }
+    }
+}
+
+priv fn expect_i32(val: toml.Value, key: str) -> i32 fails { ConfigParseError } {
+    match val {
+        .Int { v } => {
+            if v < -2_147_483_648 || v > 2_147_483_647 {
+                fail ConfigParseError { line: 0, message: "${key}: i32 out of range" }
+            }
+            v.to_i32()
+        }
+        _ => fail ConfigParseError { line: 0, message: "${key}: expected integer" }
+    }
+}
+
+priv fn expect_str_list(val: toml.Value, key: str) -> Vec<str> fails { ConfigParseError } {
+    match val {
+        .Array { items } => {
+            let out: Vec<str> = Vec.with_capacity<str>(items.len())
+            for item in items {
+                out.push(expect_str(item, key)?)
+            }
+            out
+        }
+        _ => fail ConfigParseError { line: 0, message: "${key}: expected string array" }
+    }
+}
+
+/// Parse a `DmsConfig` from TOML text using Blood's official `toml` package, merging onto `base`
+/// (applying `preset` defaults before explicit per-field overrides) and sanitizing.
+pub fn DmsConfig.from_toml_with_base(text: str, move base: DmsConfig) -> DmsConfig fails { ConfigParseError } {
+    let doc = try { toml.parse(text)? } catch {
+        toml.Error { .. } => fail ConfigParseError { line: 0, message: "invalid TOML syntax" }
+    }
+    let cfg = move base
+
+    if doc.get_table("theme") is .Some(t) {
+        if t.get("mode") is .Some(v) {
+            let s = expect_str(v, "theme.mode")?
+            let .Some(m) = ThemeMode.from_str(s) else {
+                fail ConfigParseError { line: 0, message: "theme.mode: unknown value '${s}'" }
+            }
+            cfg.theme.mode = m
+        }
+        if t.get("stock_name") is .Some(v) { cfg.theme.stock_name = expect_str(v, "theme.stock_name")? }
+        if t.get("custom_seed_hex") is .Some(v) { cfg.theme.custom_seed_hex = expect_str(v, "theme.custom_seed_hex")? }
+        if t.get("light_mode") is .Some(v) { cfg.theme.light_mode = expect_bool(v, "theme.light_mode")? }
+        if t.get("wallpaper_path") is .Some(v) {
+            let wp = expect_str(v, "theme.wallpaper_path")?
+            cfg.theme.wallpaper_path = if wp.is_empty() { .None } else { .Some(move wp) }
+        }
+        if t.get("render_wallpaper") is .Some(v) { cfg.theme.render_wallpaper = expect_bool(v, "theme.render_wallpaper")? }
+        if t.get("wallpaper_fit") is .Some(v) {
+            let s = expect_str(v, "theme.wallpaper_fit")?
+            let .Some(wf) = WallpaperFit.from_str(s) else {
+                fail ConfigParseError { line: 0, message: "theme.wallpaper_fit: unknown value '${s}'" }
+            }
+            cfg.theme.wallpaper_fit = wf
+        }
+        if t.get("wallpaper_dirs") is .Some(v) { cfg.theme.wallpaper_dirs = expect_str_list(v, "theme.wallpaper_dirs")? }
+        if t.get("corner_radius") is .Some(v) { cfg.theme.corner_radius = expect_f32(v, "theme.corner_radius")? }
+        if t.get("glass_opacity") is .Some(v) { cfg.theme.glass_opacity = expect_f32(v, "theme.glass_opacity")? }
+        if t.get("panel_style") is .Some(v) {
+            let s = expect_str(v, "theme.panel_style")?
+            let .Some(ps) = PanelStyle.from_str(s) else {
+                fail ConfigParseError { line: 0, message: "theme.panel_style: unknown value '${s}'" }
+            }
+            cfg.theme.panel_style = ps
+        }
+        if t.get("font_family") is .Some(v) { cfg.theme.font_family = expect_str(v, "theme.font_family")? }
+        if t.get("font_mono") is .Some(v) { cfg.theme.font_mono = expect_str(v, "theme.font_mono")? }
+        if t.get("font_scale") is .Some(v) { cfg.theme.font_scale = expect_f32(v, "theme.font_scale")? }
+        if t.get("scale_override") is .Some(v) { cfg.theme.scale_override = .Some(expect_f32(v, "theme.scale_override")?) }
+    }
+
+    if doc.get_table("animations") is .Some(a) {
+        if a.get("preset") is .Some(v) {
+            let s = expect_str(v, "animations.preset")?
+            let .Some(p) = AnimationPreset.from_str(s) else {
+                fail ConfigParseError { line: 0, message: "animations.preset: unknown value '${s}'" }
+            }
+            cfg.animations.apply_preset(p)
+        }
+        if a.get("enabled") is .Some(v) { cfg.animations.enabled = expect_bool(v, "animations.enabled")? }
+        if a.get("stiffness") is .Some(v) { cfg.animations.stiffness = expect_f32(v, "animations.stiffness")? }
+        if a.get("damping") is .Some(v) { cfg.animations.damping = expect_f32(v, "animations.damping")? }
+        if a.get("mass") is .Some(v) { cfg.animations.mass = expect_f32(v, "animations.mass")? }
+    }
+
+    if doc.get_table("bar") is .Some(b) {
+        if b.get("preset") is .Some(v) {
+            let s = expect_str(v, "bar.preset")?
+            let .Some(p) = BarPreset.from_str(s) else {
+                fail ConfigParseError { line: 0, message: "bar.preset: unknown value '${s}'" }
+            }
+            cfg.bar.apply_preset(p)
+        }
+        if b.get("enabled") is .Some(v) { cfg.bar.enabled = expect_bool(v, "bar.enabled")? }
+        if b.get("position") is .Some(v) {
+            let s = expect_str(v, "bar.position")?
+            let .Some(p) = BarPosition.from_str(s) else {
+                fail ConfigParseError { line: 0, message: "bar.position: unknown value '${s}'" }
+            }
+            cfg.bar.position = p
+        }
+        if b.get("height") is .Some(v) { cfg.bar.height = expect_u32(v, "bar.height")? }
+        if b.get("style") is .Some(v) {
+            let s = expect_str(v, "bar.style")?
+            let .Some(st) = BarStyle.from_str(s) else {
+                fail ConfigParseError { line: 0, message: "bar.style: unknown value '${s}'" }
+            }
+            cfg.bar.style = st
+        }
+        if b.get("show_workspaces") is .Some(v) { cfg.bar.show_workspaces = expect_bool(v, "bar.show_workspaces")? }
+        if b.get("workspace_style") is .Some(v) {
+            let s = expect_str(v, "bar.workspace_style")?
+            let .Some(ws) = WorkspaceIndicatorStyle.from_str(s) else {
+                fail ConfigParseError { line: 0, message: "bar.workspace_style: unknown value '${s}'" }
+            }
+            cfg.bar.workspace_style = ws
+        }
+        if b.get("workspace_label_mode") is .Some(v) {
+            let s = expect_str(v, "bar.workspace_label_mode")?
+            let .Some(lm) = WorkspaceLabelMode.from_str(s) else {
+                fail ConfigParseError { line: 0, message: "bar.workspace_label_mode: unknown value '${s}'" }
+            }
+            cfg.bar.workspace_label_mode = lm
+        }
+        if b.get("workspace_hide_empty") is .Some(v) { cfg.bar.workspace_hide_empty = expect_bool(v, "bar.workspace_hide_empty")? }
+        if b.get("workspace_show_icons") is .Some(v) { cfg.bar.workspace_show_icons = expect_bool(v, "bar.workspace_show_icons")? }
+        if b.get("workspace_show_count") is .Some(v) { cfg.bar.workspace_show_count = expect_bool(v, "bar.workspace_show_count")? }
+        if b.get("workspace_scroll") is .Some(v) { cfg.bar.workspace_scroll = expect_bool(v, "bar.workspace_scroll")? }
+        if b.get("workspace_active_width") is .Some(v) {
+            let aw = expect_u32(v, "bar.workspace_active_width")?
+            cfg.bar.workspace_active_width = if aw < 24u32 { 24u32 } else if aw > 64u32 { 64u32 } else { aw }
+        }
+        if b.get("workspace_spacing") is .Some(v) {
+            let sp = expect_u32(v, "bar.workspace_spacing")?
+            cfg.bar.workspace_spacing = if sp < 2u32 { 2u32 } else if sp > 12u32 { 12u32 } else { sp }
+        }
+        if b.get("margin") is .Some(v) { cfg.bar.margin = expect_u32(v, "bar.margin")? }
+        if b.get("opacity") is .Some(v) { cfg.bar.opacity = expect_f32(v, "bar.opacity")? }
+        if b.get("show_launcher") is .Some(v) { cfg.bar.show_launcher = expect_bool(v, "bar.show_launcher")? }
+        if b.get("show_focused_window") is .Some(v) { cfg.bar.show_focused_window = expect_bool(v, "bar.show_focused_window")? }
+        if b.get("show_wallpaper") is .Some(v) { cfg.bar.show_wallpaper = expect_bool(v, "bar.show_wallpaper")? }
+        if b.get("show_clipboard") is .Some(v) { cfg.bar.show_clipboard = expect_bool(v, "bar.show_clipboard")? }
+        if b.get("show_tray") is .Some(v) { cfg.bar.show_tray = expect_bool(v, "bar.show_tray")? }
+        if b.get("show_notifications") is .Some(v) { cfg.bar.show_notifications = expect_bool(v, "bar.show_notifications")? }
+        if b.get("show_media") is .Some(v) { cfg.bar.show_media = expect_bool(v, "bar.show_media")? }
+        if b.get("show_keyboard_layout") is .Some(v) { cfg.bar.show_keyboard_layout = expect_bool(v, "bar.show_keyboard_layout")? }
+        if b.get("show_network") is .Some(v) { cfg.bar.show_network = expect_bool(v, "bar.show_network")? }
+        if b.get("show_bluetooth") is .Some(v) { cfg.bar.show_bluetooth = expect_bool(v, "bar.show_bluetooth")? }
+        if b.get("show_volume") is .Some(v) { cfg.bar.show_volume = expect_bool(v, "bar.show_volume")? }
+        if b.get("show_brightness") is .Some(v) { cfg.bar.show_brightness = expect_bool(v, "bar.show_brightness")? }
+        if b.get("show_battery") is .Some(v) { cfg.bar.show_battery = expect_bool(v, "bar.show_battery")? }
+        if b.get("show_control_center") is .Some(v) { cfg.bar.show_control_center = expect_bool(v, "bar.show_control_center")? }
+        if b.get("show_power") is .Some(v) { cfg.bar.show_power = expect_bool(v, "bar.show_power")? }
+        if b.get("show_labels") is .Some(v) { cfg.bar.show_labels = expect_bool(v, "bar.show_labels")? }
+        if b.get("bare_items") is .Some(v) { cfg.bar.bare_items = expect_bool(v, "bar.bare_items")? }
+        if b.get("clock_mono") is .Some(v) { cfg.bar.clock_mono = expect_bool(v, "bar.clock_mono")? }
+        if b.get("show_theme_toggle") is .Some(v) { cfg.bar.show_theme_toggle = expect_bool(v, "bar.show_theme_toggle")? }
+        let clock_flags_changed = false
+        if b.get("use_12h_clock") is .Some(v) {
+            cfg.bar.use_12h_clock = expect_bool(v, "bar.use_12h_clock")?
+            clock_flags_changed = true
+        }
+        if b.get("show_date") is .Some(v) {
+            cfg.bar.show_date = expect_bool(v, "bar.show_date")?
+            clock_flags_changed = true
+        }
+        if b.get("clock_format") is .Some(v) {
+            cfg.bar.clock_format = expect_str(v, "bar.clock_format")?
+        } else if clock_flags_changed {
+            cfg.bar.sync_clock_format()
+        }
+    }
+
+    if doc.get_table("launcher") is .Some(l) {
+        if l.get("style") is .Some(v) {
+            let s = expect_str(v, "launcher.style")?
+            let .Some(ls) = LauncherStyle.from_str(s) else {
+                fail ConfigParseError { line: 0, message: "launcher.style: unknown value '${s}'" }
+            }
+            cfg.launcher.style = ls
+        }
+        if l.get("compact_mode") is .Some(v) { cfg.launcher.compact_mode = expect_bool(v, "launcher.compact_mode")? }
+        if l.get("max_results") is .Some(v) { cfg.launcher.max_results = expect_u64(v, "launcher.max_results")? }
+        if l.get("width_px") is .Some(v) { cfg.launcher.width_px = expect_u32(v, "launcher.width_px")? }
+        if l.get("top_offset") is .Some(v) { cfg.launcher.top_offset = expect_i32(v, "launcher.top_offset")? }
+        if l.get("favorites") is .Some(v) { cfg.launcher.favorites = expect_str_list(v, "launcher.favorites")? }
+        if l.get("show_calculator") is .Some(v) { cfg.launcher.show_calculator = expect_bool(v, "launcher.show_calculator")? }
+        if l.get("show_commands") is .Some(v) { cfg.launcher.show_commands = expect_bool(v, "launcher.show_commands")? }
+        if l.get("show_clipboard") is .Some(v) { cfg.launcher.show_clipboard = expect_bool(v, "launcher.show_clipboard")? }
+        if l.get("show_emoji") is .Some(v) { cfg.launcher.show_emoji = expect_bool(v, "launcher.show_emoji")? }
+        if l.get("show_icons") is .Some(v) { cfg.launcher.show_icons = expect_bool(v, "launcher.show_icons")? }
+        if l.get("show_kind_labels") is .Some(v) { cfg.launcher.show_kind_labels = expect_bool(v, "launcher.show_kind_labels")? }
+        if l.get("show_mode_tabs") is .Some(v) { cfg.launcher.show_mode_tabs = expect_bool(v, "launcher.show_mode_tabs")? }
+    }
+
+    if doc.get_table("notifications") is .Some(n) {
+        if n.get("enabled") is .Some(v) { cfg.notifications.enabled = expect_bool(v, "notifications.enabled")? }
+        if n.get("position") is .Some(v) {
+            let s = expect_str(v, "notifications.position")?
+            let .Some(np) = NotificationPosition.from_str(s) else {
+                fail ConfigParseError { line: 0, message: "notifications.position: unknown value '${s}'" }
+            }
+            cfg.notifications.position = np
+        }
+        if n.get("timeout_ms") is .Some(v) { cfg.notifications.timeout_ms = expect_u64(v, "notifications.timeout_ms")? }
+        if n.get("max_visible") is .Some(v) { cfg.notifications.max_visible = expect_u64(v, "notifications.max_visible")? }
+        if n.get("dnd") is .Some(v) { cfg.notifications.dnd = expect_bool(v, "notifications.dnd")? }
+    }
+
+    if doc.get_table("osd") is .Some(o) {
+        if o.get("enabled") is .Some(v) { cfg.osd.enabled = expect_bool(v, "osd.enabled")? }
+        if o.get("timeout_ms") is .Some(v) { cfg.osd.timeout_ms = expect_u64(v, "osd.timeout_ms")? }
+    }
+
+    if doc.get_table("lock") is .Some(lk) {
+        if lk.get("enabled") is .Some(v) { cfg.lock.enabled = expect_bool(v, "lock.enabled")? }
+        if lk.get("clock_format") is .Some(v) { cfg.lock.clock_format = expect_str(v, "lock.clock_format")? }
+        if lk.get("date_format") is .Some(v) { cfg.lock.date_format = expect_str(v, "lock.date_format")? }
+        if lk.get("show_media") is .Some(v) { cfg.lock.show_media = expect_bool(v, "lock.show_media")? }
+    }
+
+    if doc.get_table("niri") is .Some(ni) {
+        if ni.get("scroll_workspaces_wrap") is .Some(v) { cfg.niri.scroll_workspaces_wrap = expect_bool(v, "niri.scroll_workspaces_wrap")? }
+        if ni.get("middle_click_overview") is .Some(v) { cfg.niri.middle_click_overview = expect_bool(v, "niri.middle_click_overview")? }
+    }
+
+    cfg.sanitize()
+    cfg
+}
+
+/// Parse a `DmsConfig` from TOML text, merging onto pure defaults and sanitizing.
+pub fn DmsConfig.from_toml(text: str) -> DmsConfig fails { ConfigParseError } {
+    DmsConfig.from_toml_with_base(text, DmsConfig.default_pure())?
+}
+
+/// Load config from disk without clobbering malformed files; preserves `$HOME` wallpaper dirs and records `load_error`.
+pub fn DmsConfig.load_or_create() -> DmsConfig needs { std.sys.Env, std.sys.Fs } {
+    let path = DmsConfig.config_path()
+    if std.sys.Fs.exists(path) ?? false {
+        let base = DmsConfig.default_for_env()
+        let loaded = try {
+            let raw = std.sys.Fs.read_text(path)?
+            DmsConfig.from_toml_with_base(raw, move base)?
+        } catch {
+            std.sys.IoError { .. } => {
+                let fallback = DmsConfig.default_for_env()
+                fallback.load_failed = true
+                fallback.load_error = .Some("Failed to read ${path}")
+                fallback
+            }
+            std.Malformed => {
+                let fallback = DmsConfig.default_for_env()
+                fallback.load_failed = true
+                fallback.load_error = .Some("Invalid UTF-8 in ${path}")
+                fallback
+            }
+            ConfigParseError { message, .. } => {
+                let fallback = DmsConfig.default_for_env()
+                fallback.load_failed = true
+                fallback.load_error = .Some("Config error in ${path}: ${message}")
+                fallback
+            }
+        }
+        return loaded
+    }
+    let cfg = DmsConfig.default_for_env()
+    cfg.sanitize()
+    let saved = try {
+        cfg.save()?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !saved {
+        cfg.load_failed = true
+        cfg.load_error = .Some("Could not write default config to ${path}")
+    }
+    cfg
+}
+
+/// Atomically persist config to disk, backing up a broken file before overwriting.
+pub fn DmsConfig.save(mut config: DmsConfig) needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    config.sanitize()
+    let path = DmsConfig.config_path()
+    if (try std.path.parent(path)).ok() is .Some(parent) && !parent.is_empty() {
+        std.sys.Fs.make_dir_all(parent)?
+    }
+    if config.load_failed && (std.sys.Fs.exists(path) ?? false) {
+        let backup = "${path}.invalid.bak"
+        let _ = std.sys.Fs.copy_file(path, backup)?
+        config.load_failed = false
+        config.load_error = .None
+    }
+    let raw = config.to_toml()
+    std.sys.Fs.write_atomic(path, raw)?
+}
+
+/// Synced wallpaper & theme state shared between dms-blood and greeter (`greeter-sync.json`).
+@derive(Eq, Show, std.Json)
+pub struct GreeterSyncState {
+    pub wallpaper_path: Option<str> = .None
+    pub theme_mode: str = "stock"
+    pub stock_name: str = "purple"
+    pub custom_seed_hex: str = "#d0bcff"
+    pub light_mode: bool = false
+    pub panel_style: str = "frosted"
+    pub scale_override: Option<f32> = .None
+}
+
+pub fn GreeterSyncState.from_config(config: DmsConfig) -> GreeterSyncState {
+    GreeterSyncState {
+        wallpaper_path: config.theme.wallpaper_path.clone()
+        theme_mode: config.theme.mode.as_str()
+        stock_name: config.theme.stock_name.clone()
+        custom_seed_hex: config.theme.custom_seed_hex.clone()
+        light_mode: config.theme.light_mode
+        panel_style: config.theme.panel_style.as_str()
+        scale_override: config.theme.scale_override
+    }
+}
+
+pub fn GreeterSyncState.sync_path() -> str needs { std.sys.Env } {
+    std.path.join(DmsConfig.cache_dir(), "greeter-sync.json")
+}
+
+pub fn GreeterSyncState.save(state: GreeterSyncState) needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let encoded = std.json.encode(state)
+    let path = GreeterSyncState.sync_path()
+    if (try std.path.parent(path)).ok() is .Some(parent) && !parent.is_empty() {
+        std.sys.Fs.make_dir_all(parent)?
+    }
+    std.sys.Fs.write_atomic(path, encoded)?
+    // Also mirror into shared `/var/cache/dms-greeter/greeter-sync.json` when accessible by the user!
+    if std.sys.Fs.exists("/var/cache/dms-greeter") ?? false {
+        let _ = (try std.sys.Fs.write_atomic("/var/cache/dms-greeter/greeter-sync.json", encoded)).ok()
+    }
+}
+
+priv fn load_sync_toml(path: str) -> Option<GreeterSyncState> needs { std.sys.Fs } {
+    let raw = (try std.sys.Fs.read_text(path)).ok()?
+    let doc = (try toml.parse(raw)).ok()?
+    let state = GreeterSyncState {}
+    if doc.get("wallpaper_path") is .Some(val) {
+        if val is .Str { v } && !v.is_empty() { state.wallpaper_path = .Some(v.clone()) }
+    }
+    if doc.get("theme_mode") is .Some(val) {
+        if val is .Str { v } { state.theme_mode = v.clone() }
+    }
+    if doc.get("stock_name") is .Some(val) {
+        if val is .Str { v } { state.stock_name = v.clone() }
+    }
+    if doc.get("custom_seed_hex") is .Some(val) {
+        if val is .Str { v } { state.custom_seed_hex = v.clone() }
+    }
+    if doc.get("light_mode") is .Some(val) {
+        if val is .Bool { v } { state.light_mode = v }
+    }
+    if doc.get("panel_style") is .Some(val) {
+        if val is .Str { v } { state.panel_style = v.clone() }
+    }
+    if doc.get("scale_override") is .Some(val) {
+        if val is .Float { v } { state.scale_override = .Some(v.to_f32()) }
+    }
+    .Some(move state)
+}
+
+/// Load synced wallpaper/theme state, checking shared `/var/cache/dms-greeter` first (works for `greeter` user with `HOME=/`).
+pub fn GreeterSyncState.load() -> Option<GreeterSyncState> needs { std.sys.Env, std.sys.Fs } {
+    if (try std.sys.Fs.read_text("/var/cache/dms-greeter/greeter-sync.json")).ok() is .Some(raw) {
+        if (try std.json.decode<GreeterSyncState>(raw)).ok() is .Some(st) {
+            return .Some(move st)
+        }
+    }
+    if load_sync_toml("/var/cache/dms-greeter/sync.toml") is .Some(st) {
+        return .Some(move st)
+    }
+    let raw = (try std.sys.Fs.read_text(GreeterSyncState.sync_path())).ok()?
+    (try std.json.decode<GreeterSyncState>(raw)).ok()
+}
