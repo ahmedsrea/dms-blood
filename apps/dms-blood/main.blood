@@ -861,6 +861,9 @@ priv fn run_live_wayland_shell(
     let pop_pm = dms.ui.Pixmap.new(0, 0)
     let pop_cache_pm = dms.ui.Pixmap.new(0, 0)
     let pop_cache_valid = false
+    let settings_floated_win_id: u64 = 0
+    let last_settings_win_id: u64 = 0
+    let thumbs_warm = false
     let osd_pm = dms.ui.Pixmap.new(0, 0)
     let toast_pm = dms.ui.Pixmap.new(0, 0)
     let tip_pm = dms.ui.Pixmap.new(0, 0)
@@ -1022,7 +1025,7 @@ priv fn run_live_wayland_shell(
             }
             if !sh.locked { dirty_pop = true }
         }
-        if !sh.popout_spring.is_active() && (sh.active_popout is .WallpaperPicker || sh.active_popout is .Settings || sh.active_popout is .Clipboard || sh.active_popout is .Launcher) {
+        if sh.active_popout is .WallpaperPicker || sh.active_popout is .Settings || sh.active_popout is .Clipboard || sh.active_popout is .Launcher {
             let th_seq = dms.ui.thumb_ready_seq()
             if th_seq != last_thumb_seq {
                 last_thumb_seq = th_seq
@@ -1225,9 +1228,11 @@ priv fn run_live_wayland_shell(
                 }
             }
             if sh.active_popout != pop_kind || pop_tray_moved || pop_tray_resized {
-                if (pop_kind is .WallpaperPicker || pop_kind is .Settings) && !(sh.active_popout is .WallpaperPicker || sh.active_popout is .Settings) {
-                    dms.ui.clear_wallpaper_thumbs()
-                    dms.ui.trim_heap_memory()
+                if (pop_kind is .Settings) && !(sh.active_popout is .Settings) {
+                    if settings_floated_win_id != 0 {
+                        last_settings_win_id = settings_floated_win_id
+                    }
+                    settings_floated_win_id = 0
                 }
                 if pop_slot >= 0 {
                     dms.wayland.NativeWl.close_slot(pop_slot)
@@ -1249,6 +1254,9 @@ priv fn run_live_wayland_shell(
                 pop_kind = sh.active_popout
                 pop_tray_anchor_x = if pop_kind is .TrayMenu { sh.tray_menu_anchor_x } else { -1.0 }
                 if pop_kind != .None && !sh.locked {
+                    if pop_kind is .WallpaperPicker || pop_kind is .Settings {
+                        thumbs_warm = true
+                    }
                     if pop_kind is .PowerMenu || pop_kind is .BatteryPanel {
                         sh.uptime_text = dms.services.read_uptime_short()
                         sh.battery = dms.services.read_battery()
@@ -1753,6 +1761,7 @@ priv fn run_live_wayland_shell(
         let anim_now = tick.any_animating() || wp_trans_active
         let has_alloc = main_pm.width > 0 || pop_pm.width > 0 || pop_cache_pm.width > 0 || osd_pm.width > 0
             || toast_pm.width > 0 || tip_pm.width > 0 || (!sh.locked && lock_pm.width > 0)
+            || (thumbs_warm && !(sh.active_popout is .WallpaperPicker || sh.active_popout is .Settings))
         if !anim_now && has_alloc && now_ns >= last_active_ns + 30_000_000_000u64 {
             main_pm.resize(0, 0)
             pop_pm.resize(0, 0)
@@ -1762,6 +1771,10 @@ priv fn run_live_wayland_shell(
             toast_pm.resize(0, 0)
             tip_pm.resize(0, 0)
             if !sh.locked { lock_pm.resize(0, 0) }
+            if !(sh.active_popout is .WallpaperPicker || sh.active_popout is .Settings) {
+                dms.ui.clear_wallpaper_thumbs()
+                thumbs_warm = false
+            }
             dms.wayland.NativeWl.trim_all_idle_shm()
             dms.ui.trim_heap_memory()
             has_alloc = false
@@ -1776,7 +1789,7 @@ priv fn run_live_wayland_shell(
             if sh.pam_gen > 0 {
                 if 12 < timeout { timeout = 12 }
             } else if (sh.active_popout is .WallpaperPicker || sh.active_popout is .Settings || sh.active_popout is .Clipboard || sh.active_popout is .Launcher) && dms.ui.thumbs_pending() {
-                if 25 < timeout { timeout = 25 }
+                if 12 < timeout { timeout = 12 }
             }
             if !pending_ipc.is_empty() || pending_paste_ns > 0 {
                 if 20 < timeout { timeout = 20 }
@@ -1903,6 +1916,20 @@ priv fn run_live_wayland_shell(
                 let (changed, open) = ns.drain_events(mut sh.niri)
                 if changed {
                     sh.niri_windows_rev += 1
+                    if sh.active_popout is .Settings && settings_floated_win_id == 0 {
+                        let newest_id: u64 = 0
+                        for win in sh.niri.windows.values() {
+                            if win.app_id == "dms-blood-settings" && win.id != last_settings_win_id && win.id > newest_id {
+                                newest_id = win.id
+                            }
+                        }
+                        if newest_id != 0 {
+                            settings_floated_win_id = newest_id
+                            send_niri_logged(dms.services.action_move_window_to_floating(newest_id))
+                            send_niri_logged(dms.services.action_set_window_width(newest_id, 860u32))
+                            send_niri_logged(dms.services.action_set_window_height(newest_id, 588u32))
+                        }
+                    }
                     if !sh.locked {
                         dirty_main = true
                         if sh.active_popout is .WindowSwitcher { dirty_pop = true }
@@ -1951,12 +1978,17 @@ priv fn run_live_wayland_shell(
                             main_h = height
                             dirty_main = true
                         } else if slot == pop_slot {
+                            let size_changed = width != pop_w || height != pop_h
                             pop_w = width
                             pop_h = height
                             if !(pop_kind is .Settings) && width > pop_pad * 2 && height > pop_pad * 2 {
                                 dms.wayland.NativeWl.set_input_region(pop_slot, pop_pad.to_i32(), pop_pad.to_i32(), (width - pop_pad * 2).to_i32(), (height - pop_pad * 2).to_i32())
                             }
-                            dirty_pop = true
+                            if size_changed || !pop_cache_valid {
+                                dirty_pop = true
+                            } else {
+                                dirty_pop_anim = true
+                            }
                         } else if slot == osd_slot {
                             osd_w = width
                             osd_h = height

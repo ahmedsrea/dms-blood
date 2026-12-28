@@ -2608,7 +2608,6 @@ priv fn draw_dux_sidebar_item(
     if active {
         let ar = rect.inset(3.0)
         pm.fill_rounded_rect_native(ar, 13.0, pal.primary_container)
-        pm.stroke_rounded_rect_native(ar, 13.0, 1.0, pal.primary.mul_alpha(0.40))
         pm.fill_rounded_rect_native(dms.ui.Rect.new(ar.x + 3.0, ar.y + 10.0, 3.0, ar.h - 20.0), 1.5, pal.primary)
     } else if hov {
         pm.fill_rounded_rect_native(rect.inset(3.0), 13.0, pal.glass_row_hover)
@@ -2638,23 +2637,39 @@ pub fn render_settings(
 ) needs { dms.ui.FontNative } {
     let (pal, t) = animated_palette(sh, sh.popout_spring.value)
     if t <= 0.01 { return }
-    let r = dms.ui.Rect.new(rect.x, rect.y + (1.0 - t) * 8.0, rect.w, rect.h)
-
-    // Window shell backdrop (Frosted & LiquidGlass use live Niri GPU blur)
-    if !(sh.cfg.theme.panel_style is .Solid) {
-        draw_panel_auto(mut pm, sh, r, 24.0, pal, t)
+    let r = if sh.preview_mode {
+        dms.ui.Rect.new(rect.x, rect.y + (1.0 - t) * 8.0, rect.w, rect.h)
     } else {
-        if sh.preview_mode {
-            let sa: f32 = (if pal.is_light { 0.16 } else { 0.44 }) * t
-            pm.draw_soft_shadow_native(r, 24.0, 24.0, 8.0, sa)
-        }
-        let win_bg = if pal.is_light { pal.surface_container_low.with_alpha(t) } else { pal.surface_container_lowest.with_alpha(t) }
-        pm.fill_rounded_rect_native(r, 24.0, win_bg)
-        pm.stroke_rounded_rect_native(r, 24.0, 1.0, pal.outline_variant.mul_alpha(0.55 * t))
+        rect
     }
 
-    let card_bg = panel_card_bg(sh, pal, t)
-    let sep_col = pal.outline_variant.mul_alpha(0.32 * t)
+    // Pure neutral Light/Dark architectural window surface (never accent-tinted or wallpaper-colored!)
+    // In live xdg-shell mode, fill edge-to-edge so Niri owns the single outer window border (zero double border).
+    let win_bg = if pal.is_light {
+        dms.core.Color.rgb(244, 245, 248).with_alpha(t)
+    } else {
+        dms.core.Color.rgb(22, 23, 27).with_alpha(t)
+    }
+    if sh.preview_mode {
+        let sa: f32 = (if pal.is_light { 0.16 } else { 0.44 }) * t
+        pm.draw_soft_shadow_native(r, 22.0, 24.0, 8.0, sa)
+        pm.fill_rounded_rect_native(r, 22.0, win_bg)
+        let pv_rim = if pal.is_light { dms.core.Color.rgba(15, 20, 30, 30).mul_alpha(t) } else { dms.core.Color.rgba(255, 255, 255, 32).mul_alpha(t) }
+        pm.stroke_rounded_rect_native(r, 22.0, 1.0, pv_rim)
+    } else {
+        pm.fill_rect_native(r, win_bg)
+    }
+
+    let card_bg = if pal.is_light {
+        dms.core.Color.rgb(255, 255, 255).with_alpha(t)
+    } else {
+        dms.core.Color.rgb(33, 35, 41).with_alpha(t)
+    }
+    let sep_col = if pal.is_light {
+        dms.core.Color.rgba(15, 20, 30, 26).mul_alpha(t)
+    } else {
+        dms.core.Color.rgba(255, 255, 255, 26).mul_alpha(t)
+    }
 
     // ── Left Navigation Sidebar (responsive 176..228px) ──
     let sx = r.x + 16.0

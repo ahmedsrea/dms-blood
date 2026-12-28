@@ -131,6 +131,18 @@ pub fn action_switch_layout_next() -> str {
     "{\"Action\":{\"SwitchLayout\":{\"layout\":\"Next\"}}}"
 }
 
+pub fn action_move_window_to_floating(id: u64) -> str {
+    "{\"Action\":{\"MoveWindowToFloating\":{\"id\":${id}}}}"
+}
+
+pub fn action_set_window_width(id: u64, width: u32) -> str {
+    "{\"Action\":{\"SetWindowWidth\":{\"id\":${id},\"change\":{\"SetFixed\":${width}}}}}"
+}
+
+pub fn action_set_window_height(id: u64, height: u32) -> str {
+    "{\"Action\":{\"SetWindowHeight\":{\"id\":${id},\"change\":{\"SetFixed\":${height}}}}}"
+}
+
 /// Send a single fire-and-forget Niri IPC action line over `$NIRI_SOCKET` with monotonic connect & write deadlines.
 pub fn send_niri_action(action_json: str) needs { std.sys.Env, std.sys.Net, SysNative } fails { std.sys.IoError } {
     let .Some(sock) = niri_socket_path() else {
