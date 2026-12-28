@@ -1359,17 +1359,21 @@ int32_t dms_wl_send_ctrl_v(void) {
     }
 
     uint32_t evdev_v = 47u; /* Fallback: QWERTY KEY_V */
+    uint32_t v_group = 0u;
     xkb_keycode_t min_kc = xkb_keymap_min_keycode(km);
     xkb_keycode_t max_kc = xkb_keymap_max_keycode(km);
+    xkb_layout_index_t total_layouts = xkb_keymap_num_layouts(km);
     int found_v = 0;
-    for (xkb_keycode_t kc = min_kc; kc <= max_kc && !found_v; kc++) {
-        xkb_layout_index_t nlayouts = xkb_keymap_num_layouts_for_key(km, kc);
-        for (xkb_layout_index_t l = 0; l < nlayouts && !found_v; l++) {
+    /* Search layout-major so layout 0 is preferred, and record the matching group for modifiers(). */
+    for (xkb_layout_index_t l = 0; l < total_layouts && !found_v; l++) {
+        for (xkb_keycode_t kc = min_kc; kc <= max_kc && !found_v; kc++) {
+            if (l >= xkb_keymap_num_layouts_for_key(km, kc)) continue;
             const xkb_keysym_t *syms = NULL;
             int nsyms = xkb_keymap_key_get_syms_by_level(km, kc, l, 0, &syms);
             for (int si = 0; si < nsyms; si++) {
                 if (syms[si] == XKB_KEY_v && kc >= 8u) {
                     evdev_v = (uint32_t)(kc - 8u);
+                    v_group = (uint32_t)l;
                     found_v = 1;
                     break;
                 }
@@ -1420,7 +1424,7 @@ int32_t dms_wl_send_ctrl_v(void) {
     struct timespec ts_now;
     clock_gettime(CLOCK_MONOTONIC, &ts_now);
     uint32_t ts = (uint32_t)((uint64_t)ts_now.tv_sec * 1000u + (uint64_t)ts_now.tv_nsec / 1000000u);
-    zwp_virtual_keyboard_v1_modifiers(vk, ctrl_mask, 0u, 0u, 0u);
+    zwp_virtual_keyboard_v1_modifiers(vk, ctrl_mask, 0u, 0u, v_group);
     zwp_virtual_keyboard_v1_key(vk, ts, evdev_v, WL_KEYBOARD_KEY_STATE_PRESSED);
     zwp_virtual_keyboard_v1_key(vk, ts + 10u, evdev_v, WL_KEYBOARD_KEY_STATE_RELEASED);
     zwp_virtual_keyboard_v1_modifiers(vk, 0u, 0u, 0u, 0u);

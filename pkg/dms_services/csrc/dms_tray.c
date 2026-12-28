@@ -6,6 +6,7 @@
 #include <stdio.h>
 #include <unistd.h>
 #include <fcntl.h>
+#include <errno.h>
 #include <pthread.h>
 #include <sys/stat.h>
 #include <sys/eventfd.h>
@@ -1473,37 +1474,83 @@ void dms_tray_menu_click(int32_t app_index, int32_t item_id) {
 
 /* Native zero-subprocess, non-blocking backlight control via systemd-logind D-Bus! */
 static GDBusConnection *g_sys_bus = NULL;
-static int g_brightness_dbus_failed = 0;
+static gint64 g_brightness_dbus_retry_after_us = 0;
 static pthread_mutex_t g_sys_bus_mu = PTHREAD_MUTEX_INITIALIZER;
+
+#define BRIGHTNESS_DBUS_BACKOFF_US (30LL * G_USEC_PER_SEC)
 
 typedef struct {
     char dev[128];
     uint32_t raw_val;
 } BrightnessReq;
 
+static void brightness_run_fallback(const char *dev, uint32_t raw_val) {
+    if (!dev || !dev[0] || strchr(dev, '/') != NULL || strstr(dev, "..") != NULL) return;
+    /* 1. Direct sysfs write if the user has video-group write permissions. */
+    char sysfs_path[256];
+    int pn = snprintf(sysfs_path, sizeof(sysfs_path), "/sys/class/backlight/%s/brightness", dev);
+    if (pn > 0 && (size_t)pn < sizeof(sysfs_path)) {
+        int fd = open(sysfs_path, O_WRONLY | O_CLOEXEC);
+        if (fd >= 0) {
+            char val_buf[32];
+            int vn = snprintf(val_buf, sizeof(val_buf), "%u", raw_val);
+            int wrote = 0;
+            if (vn > 0 && (size_t)vn < sizeof(val_buf)) {
+                ssize_t w;
+                do {
+                    w = write(fd, val_buf, (size_t)vn);
+                } while (w < 0 && errno == EINTR);
+                wrote = (w == (ssize_t)vn);
+            }
+            close(fd);
+            if (wrote) return;
+        }
+    }
+    /* 2. Detached brightnessctl fallback so even the first failed D-Bus call takes effect. */
+    char val_str[32];
+    snprintf(val_str, sizeof(val_str), "%u", raw_val);
+    gchar *argv[] = { (gchar *)"brightnessctl", (gchar *)"-d", (gchar *)dev, (gchar *)"set", (gchar *)val_str, NULL };
+    g_spawn_async(NULL, argv, NULL, G_SPAWN_SEARCH_PATH | G_SPAWN_STDOUT_TO_DEV_NULL | G_SPAWN_STDERR_TO_DEV_NULL, NULL, NULL, NULL, NULL);
+}
+
 static void on_set_brightness_done(GObject *src, GAsyncResult *res, gpointer user_data) {
-    (void)user_data;
+    BrightnessReq *br = (BrightnessReq *)user_data;
     GError *err = NULL;
     GVariant *ret = g_dbus_connection_call_finish(G_DBUS_CONNECTION(src), res, &err);
     if (err) {
         pthread_mutex_lock(&g_sys_bus_mu);
-        g_brightness_dbus_failed = 1;
+        g_brightness_dbus_retry_after_us = g_get_monotonic_time() + BRIGHTNESS_DBUS_BACKOFF_US;
         pthread_mutex_unlock(&g_sys_bus_mu);
         g_error_free(err);
-    } else if (ret) {
-        g_variant_unref(ret);
+        if (br) brightness_run_fallback(br->dev, br->raw_val);
+    } else {
+        pthread_mutex_lock(&g_sys_bus_mu);
+        g_brightness_dbus_retry_after_us = 0;
+        pthread_mutex_unlock(&g_sys_bus_mu);
     }
+    if (ret) g_variant_unref(ret);
+    free(br);
 }
 
 static gboolean set_brightness_on_loop(gpointer data) {
     BrightnessReq *br = (BrightnessReq *)data;
     if (!br) return G_SOURCE_REMOVE;
     pthread_mutex_lock(&g_sys_bus_mu);
+    if (g_sys_bus && g_dbus_connection_is_closed(g_sys_bus)) {
+        g_object_unref(g_sys_bus);
+        g_sys_bus = NULL;
+    }
     GDBusConnection *bus = g_sys_bus ? G_DBUS_CONNECTION(g_object_ref(g_sys_bus)) : NULL;
-    int need_connect = (!bus && !g_brightness_dbus_failed);
+    int backoff_active = (g_brightness_dbus_retry_after_us > 0
+                          && g_get_monotonic_time() < g_brightness_dbus_retry_after_us);
+    if (backoff_active && bus) {
+        g_object_unref(bus);
+        bus = NULL;
+    }
+    int need_connect = (!bus && !backoff_active);
     pthread_mutex_unlock(&g_sys_bus_mu);
 
-    /* Never hold g_sys_bus_mu across synchronous D-Bus connect: UI callers read the failure flag under it. */
+    /* Never hold g_sys_bus_mu across synchronous D-Bus connect: UI callers read the backoff under it. */
     if (need_connect) {
         GError *berr = NULL;
         GDBusConnection *newbus = g_bus_get_sync(G_BUS_TYPE_SYSTEM, NULL, &berr);
@@ -1517,15 +1564,20 @@ static gboolean set_brightness_on_loop(gpointer data) {
                 bus = G_DBUS_CONNECTION(g_object_ref(g_sys_bus));
                 g_object_unref(newbus);
             }
+            g_brightness_dbus_retry_after_us = 0;
             pthread_mutex_unlock(&g_sys_bus_mu);
         } else {
             pthread_mutex_lock(&g_sys_bus_mu);
-            g_brightness_dbus_failed = 1;
+            g_brightness_dbus_retry_after_us = g_get_monotonic_time() + BRIGHTNESS_DBUS_BACKOFF_US;
             pthread_mutex_unlock(&g_sys_bus_mu);
         }
     }
 
     if (bus) {
+        BrightnessReq *cb_req = (BrightnessReq *)calloc(1, sizeof(BrightnessReq));
+        if (cb_req) {
+            memcpy(cb_req, br, sizeof(BrightnessReq));
+        }
         g_dbus_connection_call(
             bus,
             "org.freedesktop.login1",
@@ -1538,9 +1590,11 @@ static gboolean set_brightness_on_loop(gpointer data) {
             500,
             NULL,
             on_set_brightness_done,
-            NULL
+            cb_req
         );
         g_object_unref(bus);
+    } else {
+        brightness_run_fallback(br->dev, br->raw_val);
     }
     return G_SOURCE_REMOVE;
 }
@@ -1549,9 +1603,9 @@ int32_t dms_sys_set_brightness(const uint8_t *dev_bytes, size_t dev_len, uint32_
     if (!dev_bytes || dev_len == 0 || dev_len >= 128) return 0;
 
     pthread_mutex_lock(&g_sys_bus_mu);
-    int failed = g_brightness_dbus_failed;
+    gint64 retry_after = g_brightness_dbus_retry_after_us;
     pthread_mutex_unlock(&g_sys_bus_mu);
-    if (failed) return 0;
+    if (retry_after > 0 && g_get_monotonic_time() < retry_after) return 0;
 
     pthread_mutex_lock(&g_tray.mu);
     GMainContext *ctx = g_tray.ctx ? g_main_context_ref(g_tray.ctx) : NULL;
