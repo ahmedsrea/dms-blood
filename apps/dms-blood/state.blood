@@ -182,6 +182,7 @@ pub struct DmsShell {
     pub calendar_month_offset: i32 = 0
     pub hovered: Option<str> = .None
     pub dragging_slider: Option<str> = .None
+    pub pending_confirm: Option<str> = .None
     pub locked: bool = false
     pub lock_pending: bool = false
     pub lock_unlocking: bool = false
@@ -483,6 +484,7 @@ pub fn DmsShell.close_popout(mut sh: DmsShell) {
         sh.emit(.DmenuFinished { selected: .None })
     }
     sh.dragging_slider = .None
+    sh.pending_confirm = .None
     sh.list_scroll = 0
     sh.popout_spring.params = dms.anim.SPRING_POPOUT_CLOSE
     // Immediately unmount on close so compositor backdrop blur (Frosted / Liquid Glass)
@@ -519,6 +521,7 @@ pub fn DmsShell.open_popout(mut sh: DmsShell, target: ActivePopout) {
     sh.launcher_scroll = 0
     sh.list_scroll = 0
     sh.dragging_slider = .None
+    sh.pending_confirm = .None
     sh.popout_spring.params = dms.anim.SpringParams.from_config(sh.cfg.animations)
     sh.popout_spring.snap(0.0)
     sh.popout_spring.set_target(1.0, sh.cfg.animations.enabled)
@@ -1353,6 +1356,68 @@ priv fn submit_polkit_password(mut sh: DmsShell) -> bool {
     true
 }
 
+/// Height of one Clipboard popout row (screenshot cards are taller than text cards).
+pub fn clipboard_item_height(text: str) -> f32 {
+    if text.starts_with("[IMG]") && text.len() > 5 { 66.0 } else { 46.0 }
+}
+
+/// Largest starting index that still fills the Clipboard popout's 340px row budget (440px height) without blank space.
+pub fn clipboard_max_scroll(sh: DmsShell) -> u64 {
+    let total = sh.clipboard.items.len()
+    if total == 0 {
+        return 0
+    }
+    let budget: f32 = 340.0
+    let full: f32 = 0.0
+    for i in 0..total {
+        if i > 0 { full += 6.0 }
+        full += clipboard_item_height(sh.clipboard.items[i].text)
+    }
+    if full <= budget {
+        return 0
+    }
+    let suffix: f32 = 0.0
+    let start: u64 = total
+    let idx: u64 = total
+    for _step in 0..total {
+        idx -= 1
+        let h = clipboard_item_height(sh.clipboard.items[idx].text)
+        let add = if start == total { h } else { h + 6.0 }
+        if suffix + add > budget {
+            break
+        }
+        suffix += add
+        start = idx
+    }
+    if start >= total { total - 1 } else { start }
+}
+
+/// Clamp keyboard selection and scroll the Clipboard popout window so the selected row is always visible.
+priv fn clipboard_ensure_selection_visible(mut sh: DmsShell) {
+    let total = sh.clipboard.items.len()
+    if total == 0 {
+        sh.launcher_selected = 0
+        sh.list_scroll = 0
+        return
+    }
+    if sh.launcher_selected >= total {
+        sh.launcher_selected = total - 1
+    }
+    let budget: f32 = 340.0
+    let start = sh.launcher_selected
+    let load = clipboard_item_height(sh.clipboard.items[start].text)
+    while start > 0 {
+        let ph = clipboard_item_height(sh.clipboard.items[start - 1].text)
+        if load + ph + 6.0 > budget {
+            break
+        }
+        start -= 1
+        load += ph + 6.0
+    }
+    let max_s = clipboard_max_scroll(sh)
+    sh.list_scroll = if start > max_s { max_s } else { start }
+}
+
 /// Handle a Wayland keyboard event across Lock Screen, Polkit, Launcher, Window Switcher, and Popouts.
 pub fn DmsShell.handle_key(
     mut sh: DmsShell,
@@ -1363,6 +1428,14 @@ pub fn DmsShell.handle_key(
     // 1. Lock Screen takes exclusive keyboard focus!
     if sh.locked {
         if sh.lock_verifying || sh.lock_unlocking {
+            return false
+        }
+        if (mods.ctrl && (keysym == 0x75 || keysym == 0x55 || keysym == 0xff08)) {
+            if !sh.lock_password.is_empty() {
+                sh.lock_password = ""
+                sh.lock_error = .None
+                return true
+            }
             return false
         }
         if keysym == 0xff08 {
@@ -1401,6 +1474,15 @@ pub fn DmsShell.handle_key(
         if sh.polkit is .Some(pk) {
             if pk.verifying { return false }
             let next_pk = pk.clone()
+            if (mods.ctrl && (keysym == 0x75 || keysym == 0x55 || keysym == 0xff08)) {
+                if !next_pk.password.is_empty() {
+                    next_pk.password = ""
+                    next_pk.error = .None
+                    sh.polkit = .Some(move next_pk)
+                    return true
+                }
+                return false
+            }
             if keysym == 0xff08 {
                 if !next_pk.password.is_empty() {
                     let n = next_pk.password.floor_char_boundary(next_pk.password.len() - 1)
@@ -1431,6 +1513,13 @@ pub fn DmsShell.handle_key(
             sh.wifi_pw_target = .None
             sh.wifi_pw_input = ""
             return true
+        }
+        if (mods.ctrl && (keysym == 0x75 || keysym == 0x55 || keysym == 0xff08)) {
+            if !sh.wifi_pw_input.is_empty() {
+                sh.wifi_pw_input = ""
+                return true
+            }
+            return false
         }
         if keysym == 0xff08 {
             if !sh.wifi_pw_input.is_empty() {
@@ -1474,8 +1563,12 @@ pub fn DmsShell.handle_key(
         }
     }
 
-    // 3. Escape closes active popout (or quits preview when no popout is open)
+    // 3. Escape disarms pending confirmation first, then closes active popout
     if keysym == 0xff1b {
+        if sh.pending_confirm is .Some(_) {
+            sh.pending_confirm = .None
+            return true
+        }
         if sh.active_popout != .None {
             sh.close_popout()
         } else if sh.preview_mode {
@@ -1563,6 +1656,91 @@ pub fn DmsShell.handle_key(
             }
         } else if keysym == 0xff0d || keysym == 0xff8d {
             return sh.activate_selected()
+        }
+    }
+
+    // 6. Clipboard Popout keyboard navigation (Up/Down/j/k + Enter to auto-paste)
+    if sh.active_popout is .Clipboard {
+        let total = sh.clipboard.items.len()
+        if keysym == 0xff52 || keysym == 0x6b {
+            clipboard_ensure_selection_visible(mut sh)
+            if total > 0 && sh.launcher_selected > 0 {
+                sh.launcher_selected -= 1
+                clipboard_ensure_selection_visible(mut sh)
+                sh.pending_confirm = .None
+                return true
+            }
+            return false
+        }
+        if keysym == 0xff54 || keysym == 0x6a {
+            clipboard_ensure_selection_visible(mut sh)
+            if total > 0 && sh.launcher_selected + 1 < total {
+                sh.launcher_selected += 1
+                clipboard_ensure_selection_visible(mut sh)
+                sh.pending_confirm = .None
+                return true
+            }
+            return false
+        }
+        if keysym == 0xff0d || keysym == 0xff8d {
+            clipboard_ensure_selection_visible(mut sh)
+            if total > 0 && sh.launcher_selected < total {
+                let txt = sh.clipboard.items[sh.launcher_selected].text.clone()
+                sh.emit(.CopyClipboard { text: move txt })
+                sh.close_popout()
+                return true
+            }
+            return false
+        }
+    }
+
+    // 7. Power Menu keyboard navigation (Left/Right/h/l + Enter with confirmation on destructive actions)
+    if sh.active_popout is .PowerMenu {
+        if keysym == 0xff51 || keysym == 0x68 {
+            let cur = sh.launcher_selected % 5
+            sh.launcher_selected = if cur == 0 { 4 } else { cur - 1 }
+            sh.pending_confirm = .None
+            return true
+        }
+        if keysym == 0xff53 || keysym == 0x6c {
+            let cur = sh.launcher_selected % 5
+            sh.launcher_selected = (cur + 1) % 5
+            sh.pending_confirm = .None
+            return true
+        }
+        if keysym == 0xff0d || keysym == 0xff8d {
+            let sel = sh.launcher_selected % 5
+            return match sel {
+                0 => { sh.lock_now(); true }
+                1 => {
+                    if sh.pending_confirm is .Some(c) && c == "power:logout" {
+                        sh.close_popout()
+                        sh.emit(.Power { action: .Logout })
+                    } else {
+                        sh.pending_confirm = .Some("power:logout")
+                    }
+                    true
+                }
+                2 => { sh.close_popout(); sh.emit(.Power { action: .Suspend }); true }
+                3 => {
+                    if sh.pending_confirm is .Some(c) && c == "power:reboot" {
+                        sh.close_popout()
+                        sh.emit(.Power { action: .Reboot })
+                    } else {
+                        sh.pending_confirm = .Some("power:reboot")
+                    }
+                    true
+                }
+                _ => {
+                    if sh.pending_confirm is .Some(c) && c == "power:shutdown" {
+                        sh.close_popout()
+                        sh.emit(.Power { action: .PowerOff })
+                    } else {
+                        sh.pending_confirm = .Some("power:shutdown")
+                    }
+                    true
+                }
+            }
         }
     }
 
@@ -1759,10 +1937,16 @@ pub fn DmsShell.handle_scroll(mut sh: DmsShell, delta: i32) -> bool {
         return false
     }
     if sh.active_popout is .Clipboard {
-        if sh.clipboard.items.len() > 7 {
-            let max_s = sh.clipboard.items.len() - 7
-            if delta > 0 && sh.list_scroll < max_s { sh.list_scroll += 1; return true }
-            if delta < 0 && sh.list_scroll > 0 { sh.list_scroll -= 1; return true }
+        let total = sh.clipboard.items.len()
+        clipboard_ensure_selection_visible(mut sh)
+        if delta > 0 && total > 0 && sh.launcher_selected + 1 < total {
+            sh.launcher_selected += 1
+            clipboard_ensure_selection_visible(mut sh)
+            return true
+        } else if delta < 0 && sh.launcher_selected > 0 {
+            sh.launcher_selected -= 1
+            clipboard_ensure_selection_visible(mut sh)
+            return true
         }
         return false
     }
@@ -2265,13 +2449,64 @@ pub fn DmsShell.handle_click(mut sh: DmsShell, hits: dms.ui.HitMap, x: f32, y: f
         }
         "cc:media_next" => { sh.emit(.MediaControl { action: "next" }); true }
         "power:lock" => { sh.lock_now(); true }
-        "power:logout" => { sh.close_popout(); sh.emit(.Power { action: .Logout }); true }
+        "power:logout" => {
+            if sh.active_popout is .PowerMenu {
+                if sh.pending_confirm is .Some(c) && c == "power:logout" {
+                    sh.close_popout()
+                    sh.emit(.Power { action: .Logout })
+                } else {
+                    sh.launcher_selected = 1
+                    sh.pending_confirm = .Some("power:logout")
+                }
+            } else {
+                sh.close_popout()
+                sh.emit(.Power { action: .Logout })
+            }
+            true
+        }
         "power:suspend" => { sh.close_popout(); sh.emit(.Power { action: .Suspend }); true }
         "power:hibernate" => { sh.close_popout(); sh.emit(.Power { action: .Hibernate }); true }
-        "power:reboot" => { sh.close_popout(); sh.emit(.Power { action: .Reboot }); true }
-        "power:reboot_bios" => { sh.close_popout(); sh.emit(.Power { action: .RebootBios }); true }
-        "power:shutdown" => { sh.close_popout(); sh.emit(.Power { action: .PowerOff }); true }
+        "power:reboot" => {
+            if sh.active_popout is .PowerMenu {
+                if sh.pending_confirm is .Some(c) && c == "power:reboot" {
+                    sh.close_popout()
+                    sh.emit(.Power { action: .Reboot })
+                } else {
+                    sh.launcher_selected = 3
+                    sh.pending_confirm = .Some("power:reboot")
+                }
+            } else {
+                sh.close_popout()
+                sh.emit(.Power { action: .Reboot })
+            }
+            true
+        }
+        "power:reboot_bios" => {
+            if sh.pending_confirm is .Some(c) && c == "power:reboot_bios" {
+                sh.close_popout()
+                sh.emit(.Power { action: .RebootBios })
+            } else {
+                sh.pending_confirm = .Some("power:reboot_bios")
+            }
+            true
+        }
+        "power:shutdown" => {
+            if sh.active_popout is .PowerMenu {
+                if sh.pending_confirm is .Some(c) && c == "power:shutdown" {
+                    sh.close_popout()
+                    sh.emit(.Power { action: .PowerOff })
+                } else {
+                    sh.launcher_selected = 4
+                    sh.pending_confirm = .Some("power:shutdown")
+                }
+            } else {
+                sh.close_popout()
+                sh.emit(.Power { action: .PowerOff })
+            }
+            true
+        }
         "power:profile" => {
+            sh.pending_confirm = .None
             sh.power_profile = match sh.power_profile {
                 "Balanced" => "Power Saver"
                 "Power Saver" => "Performance"
@@ -2284,7 +2519,22 @@ pub fn DmsShell.handle_click(mut sh: DmsShell, hits: dms.ui.HitMap, x: f32, y: f
         "power:settings" => { sh.open_popout(.Settings); true }
         "power:close" => { sh.close_popout(); true }
         "notif:clear" => { sh.notifications.clear_all(); sh.list_scroll = 0; true }
-        "clip:clear" => { sh.clipboard.clear(); sh.list_scroll = 0; sh.emit(.PersistClipboard); true }
+        "clip:clear" => {
+            if sh.clipboard.items.is_empty() {
+                sh.pending_confirm = .None
+                return true
+            }
+            if sh.pending_confirm is .Some(c) && c == "clip:clear" {
+                sh.pending_confirm = .None
+                sh.clipboard.clear()
+                sh.list_scroll = 0
+                sh.launcher_selected = 0
+                sh.emit(.PersistClipboard)
+            } else {
+                sh.pending_confirm = .Some("clip:clear")
+            }
+            true
+        }
         "cal:prev" => { sh.calendar_month_offset -= 1; true }
         "cal:next" => { sh.calendar_month_offset += 1; true }
         "cal:today" => { sh.calendar_month_offset = 0; true }

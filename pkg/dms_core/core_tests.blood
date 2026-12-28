@@ -45,6 +45,9 @@ test "stock themes resolve all 8 palettes" {
     assert names.len() == 8
     let purple = stock_palette("purple", false, 0.88)
     assert purple.primary == Color.rgb(0xD0, 0xBC, 0xFF)
+    let blue = stock_palette("blue", false, 0.88)
+    assert blue.primary == Color.rgb(0x90, 0xCA, 0xF9)
+    assert blue.on_primary == Color.rgb(0x00, 0x2F, 0x5C)
     let blue_light = stock_palette("BLUE", true, 0.90)
     assert blue_light.is_light
     assert blue_light.name == "Blue"

@@ -402,3 +402,220 @@ test "tray context menu keyboard navigation auto-scrolls selection into view" {
         assert sh.list_scroll == 7
     }
 }
+
+test "password fields clear on ctrl+u, ctrl+shift+u, and ctrl+backspace" {
+    let sh = DmsShell.new(dms.core.DmsConfig.default_pure(), true)
+    let mods = dms.wayland.KeyModifiers {}
+    let ctrl = dms.wayland.KeyModifiers { ctrl: true }
+    sh.lock_now()
+    assert sh.locked
+    assert sh.handle_key(0x61, "a", mods)
+    assert sh.handle_key(0x62, "b", mods)
+    assert sh.lock_password == "ab"
+    assert sh.handle_key(0x75, "", ctrl)
+    assert sh.lock_password.is_empty()
+    assert sh.handle_key(0x61, "a", mods)
+    assert sh.handle_key(0xff08, "", ctrl)
+    assert sh.lock_password.is_empty()
+
+    let sh2 = DmsShell.new(dms.core.DmsConfig.default_pure(), true)
+    sh2.open_popout(.NetworkPanel)
+    sh2.wifi_pw_target = .Some("TestNet")
+    sh2.wifi_pw_input = "secret"
+    assert sh2.handle_key(0x75, "", ctrl)
+    assert sh2.wifi_pw_input.is_empty()
+    sh2.wifi_pw_input = "secret"
+    assert sh2.handle_key(0x55, "", ctrl)
+    assert sh2.wifi_pw_input.is_empty()
+    sh2.wifi_pw_input = "secret"
+    assert sh2.handle_key(0xff08, "", ctrl)
+    assert sh2.wifi_pw_input.is_empty()
+    assert !sh2.handle_key(0x75, "", ctrl)
+
+    let sh3 = DmsShell.new(dms.core.DmsConfig.default_pure(), true)
+    sh3.open_popout(.PolkitDialog)
+    sh3.polkit = .Some(PolkitPromptState {
+        action_message: "Demo"
+        username: "ahmed"
+        password: "secret"
+        error: .Some("bad")
+    })
+    assert sh3.handle_key(0x75, "", ctrl)
+    let cleared = if sh3.polkit is .Some(pk) {
+        pk.password.is_empty() && pk.error is .None
+    } else {
+        false
+    }
+    assert cleared
+}
+
+test "power menu keyboard and click confirmation stays scoped to the popout" {
+    let sh = DmsShell.new(dms.core.DmsConfig.default_pure(), true)
+    let mods = dms.wayland.KeyModifiers {}
+    sh.open_popout(.PowerMenu)
+    assert sh.handle_key(0xff53, "", mods)
+    assert sh.launcher_selected == 1
+    assert sh.handle_key(0xff0d, "", mods)
+    assert sh.pending_confirm is .Some("power:logout")
+    assert sh.take_actions().is_empty()
+    // Escape disarms without closing the Power Menu.
+    assert sh.handle_key(0xff1b, "", mods)
+    assert sh.pending_confirm is .None
+    assert sh.active_popout == .PowerMenu
+    // Right moves to Suspend (which executes immediately) and clears stale confirmation.
+    assert sh.handle_key(0xff53, "", mods)
+    assert sh.launcher_selected == 2
+    assert sh.handle_key(0xff0d, "", mods)
+    assert sh.active_popout == .None
+    let sacts = sh.take_actions()
+    let suspended = for a in sacts {
+        if a is .Power { action: .Suspend } { break true }
+    } else {
+        false
+    }
+    assert suspended
+
+    // Reboot requires a second Enter, then emits Power Reboot and closes.
+    sh.open_popout(.PowerMenu)
+    for _ in 0..3u64 {
+        assert sh.handle_key(0xff53, "", mods)
+    }
+    assert sh.launcher_selected == 3
+    assert sh.handle_key(0xff0d, "", mods)
+    assert sh.pending_confirm is .Some("power:reboot")
+    assert sh.take_actions().is_empty()
+    assert sh.handle_key(0xff0d, "", mods)
+    assert sh.active_popout == .None
+    let racts = sh.take_actions()
+    let rebooted = for a in racts {
+        if a is .Power { action: .Reboot } { break true }
+    } else {
+        false
+    }
+    assert rebooted
+
+    // Launcher quick-logout stays immediate; it must not silently arm an invisible confirm.
+    let sh2 = DmsShell.new(dms.core.DmsConfig.default_pure(), true)
+    sh2.open_popout(.Launcher)
+    let lhits = dms.ui.HitMap.new()
+    lhits.push("power:logout", dms.ui.Rect.new(0.0, 0.0, 40.0, 40.0))
+    assert sh2.handle_click(lhits, 10.0, 10.0)
+    assert sh2.active_popout == .None
+    assert sh2.pending_confirm is .None
+    let lacts = sh2.take_actions()
+    let logged_out = for a in lacts {
+        if a is .Power { action: .Logout } { break true }
+    } else {
+        false
+    }
+    assert logged_out
+
+    // Power Menu click arms, selects the clicked card, then executes on the second click.
+    let sh3 = DmsShell.new(dms.core.DmsConfig.default_pure(), true)
+    sh3.open_popout(.PowerMenu)
+    let phits = dms.ui.HitMap.new()
+    phits.push("power:shutdown", dms.ui.Rect.new(0.0, 0.0, 40.0, 40.0))
+    assert sh3.handle_click(phits, 10.0, 10.0)
+    assert sh3.pending_confirm is .Some("power:shutdown")
+    assert sh3.launcher_selected == 4
+    assert sh3.take_actions().is_empty()
+    assert sh3.handle_click(phits, 10.0, 10.0)
+    assert sh3.active_popout == .None
+    let pacts = sh3.take_actions()
+    let powered_off = for a in pacts {
+        if a is .Power { action: .PowerOff } { break true }
+    } else {
+        false
+    }
+    assert powered_off
+
+    // Cycling the power profile clears any armed confirmation.
+    let sh4 = DmsShell.new(dms.core.DmsConfig.default_pure(), true)
+    sh4.open_popout(.PowerMenu)
+    let h4 = dms.ui.HitMap.new()
+    h4.push("power:logout", dms.ui.Rect.new(0.0, 0.0, 40.0, 40.0))
+    assert sh4.handle_click(h4, 10.0, 10.0)
+    assert sh4.pending_confirm is .Some("power:logout")
+    let hprof = dms.ui.HitMap.new()
+    hprof.push("power:profile", dms.ui.Rect.new(0.0, 0.0, 40.0, 40.0))
+    assert sh4.handle_click(hprof, 10.0, 10.0)
+    assert sh4.pending_confirm is .None
+}
+
+test "clipboard popout keyboard and wheel navigation scrolls variable-height rows" {
+    provide { dms.ui.FontNative } {
+        let sh = DmsShell.new(dms.core.DmsConfig.default_pure(), true)
+        for i in 0..8u64 {
+            sh.clipboard.push("[IMG]/tmp/shot-${i}.png", 1000)
+        }
+        assert sh.clipboard.items.len() == 8
+        sh.open_popout(.Clipboard)
+        let mods = dms.wayland.KeyModifiers {}
+        // Only 4 image cards fit in the 340px row budget; wheel moves selection and keeps it visible.
+        assert clipboard_max_scroll(sh) == 4
+        assert sh.handle_scroll(1)
+        assert sh.launcher_selected == 1
+        assert sh.handle_scroll(-1)
+        assert sh.launcher_selected == 0
+        for _ in 0..4u64 {
+            assert sh.handle_key(0xff54, "", mods)
+        }
+        assert sh.launcher_selected == 4
+        assert sh.list_scroll == 1
+        sh.popout_spring.snap(1.0)
+        let pm = dms.ui.Pixmap.new(560, 440)
+        let hits = dms.ui.HitMap.new()
+        render_clipboard_popout(mut pm, mut hits, sh, dms.ui.Rect.new(0.0, 0.0, 560.0, 440.0))
+        assert hits.find_rect("clip:copy:4") is .Some(_)
+        assert hits.find_rect("clip:copy:0") is .None
+        // j/k move and sync the window; Enter pastes the visible selected item and closes.
+        assert sh.handle_key(0x6b, "", mods)
+        assert sh.launcher_selected == 3
+        assert sh.list_scroll == 0
+        assert sh.handle_key(0x6a, "", mods)
+        assert sh.launcher_selected == 4
+        assert sh.list_scroll == 1
+        let expected = sh.clipboard.items[4].text.clone()
+        assert sh.handle_key(0xff0d, "", mods)
+        assert sh.active_popout == .None
+        let acts = sh.take_actions()
+        let copied = for a in acts {
+            if a is .CopyClipboard { text: t } { break t == expected }
+        } else {
+            false
+        }
+        assert copied
+    }
+}
+
+test "clipboard clear requires a second click and escape disarms it" {
+    let sh = DmsShell.new(dms.core.DmsConfig.default_pure(), true)
+    sh.clipboard.push("hello clip", 1)
+    sh.clipboard.push("second clip", 2)
+    sh.open_popout(.Clipboard)
+    let hits = dms.ui.HitMap.new()
+    hits.push("clip:clear", dms.ui.Rect.new(0.0, 0.0, 100.0, 30.0))
+    assert sh.handle_click(hits, 10.0, 10.0)
+    assert sh.pending_confirm is .Some("clip:clear")
+    assert sh.clipboard.items.len() == 2
+    assert sh.take_actions().is_empty()
+    assert sh.handle_key(0xff1b, "", dms.wayland.KeyModifiers {})
+    assert sh.pending_confirm is .None
+    assert sh.active_popout == .Clipboard
+    assert sh.handle_click(hits, 10.0, 10.0)
+    assert sh.handle_click(hits, 10.0, 10.0)
+    assert sh.clipboard.items.is_empty()
+    assert sh.launcher_selected == 0
+    assert sh.list_scroll == 0
+    assert sh.pending_confirm is .None
+    let acts = sh.take_actions()
+    let persisted = for a in acts {
+        if a is .PersistClipboard { break true }
+    } else {
+        false
+    }
+    assert persisted
+    assert sh.handle_click(hits, 10.0, 10.0)
+    assert sh.pending_confirm is .None
+    assert sh.take_actions().is_empty()
+}

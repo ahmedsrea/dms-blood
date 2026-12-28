@@ -23,7 +23,7 @@ priv fn stock_spec_at(idx: u64) -> StockSpec {
     match idx {
         1 => StockSpec {
             id: "blue", name: "Blue"
-            primary: Color.rgb(0x42, 0xa5, 0xf5), on_primary: Color.rgb(0, 0, 0)
+            primary: Color.rgb(0x90, 0xca, 0xf9), on_primary: Color.rgb(0x00, 0x2f, 0x5c)
             primary_container: Color.rgb(0x0d, 0x47, 0xa1), secondary: Color.rgb(0x8a, 0xb4, 0xf8)
             surface: Color.rgb(0x10, 0x14, 0x18), on_surface: Color.rgb(0xe0, 0xe2, 0xe8)
             surface_variant: Color.rgb(0x42, 0x47, 0x4e), on_surface_variant: Color.rgb(0xc2, 0xc7, 0xcf)
@@ -34,7 +34,7 @@ priv fn stock_spec_at(idx: u64) -> StockSpec {
         }
         2 => StockSpec {
             id: "green", name: "Green"
-            primary: Color.rgb(0x4c, 0xaf, 0x50), on_primary: Color.rgb(0, 0, 0)
+            primary: Color.rgb(0x81, 0xc9, 0x95), on_primary: Color.rgb(0x07, 0x37, 0x18)
             primary_container: Color.rgb(0x1b, 0x5e, 0x20), secondary: Color.rgb(0x81, 0xc9, 0x95)
             surface: Color.rgb(0x10, 0x14, 0x0f), on_surface: Color.rgb(0xe0, 0xe4, 0xdb)
             surface_variant: Color.rgb(0x42, 0x49, 0x40), on_surface_variant: Color.rgb(0xc2, 0xc9, 0xbd)
@@ -45,7 +45,7 @@ priv fn stock_spec_at(idx: u64) -> StockSpec {
         }
         3 => StockSpec {
             id: "orange", name: "Orange"
-            primary: Color.rgb(0xff, 0x6d, 0x00), on_primary: Color.rgb(0, 0, 0)
+            primary: Color.rgb(0xff, 0xb7, 0x7c), on_primary: Color.rgb(0x4b, 0x25, 0x00)
             primary_container: Color.rgb(0x3e, 0x27, 0x23), secondary: Color.rgb(0xff, 0xb7, 0x4d)
             surface: Color.rgb(0x1a, 0x12, 0x0e), on_surface: Color.rgb(0xf0, 0xdf, 0xd8)
             surface_variant: Color.rgb(0x52, 0x44, 0x3d), on_surface_variant: Color.rgb(0xd7, 0xc2, 0xb9)
@@ -56,7 +56,7 @@ priv fn stock_spec_at(idx: u64) -> StockSpec {
         }
         4 => StockSpec {
             id: "red", name: "Red"
-            primary: Color.rgb(0xf4, 0x43, 0x36), on_primary: Color.rgb(0, 0, 0)
+            primary: Color.rgb(0xff, 0xb4, 0xab), on_primary: Color.rgb(0x5f, 0x14, 0x12)
             primary_container: Color.rgb(0x4a, 0x0e, 0x0e), secondary: Color.rgb(0xf2, 0x8b, 0x82)
             surface: Color.rgb(0x1a, 0x11, 0x10), on_surface: Color.rgb(0xf1, 0xde, 0xdc)
             surface_variant: Color.rgb(0x53, 0x43, 0x41), on_surface_variant: Color.rgb(0xd8, 0xc2, 0xbe)
@@ -67,7 +67,7 @@ priv fn stock_spec_at(idx: u64) -> StockSpec {
         }
         5 => StockSpec {
             id: "cyan", name: "Cyan"
-            primary: Color.rgb(0x00, 0xbc, 0xd4), on_primary: Color.rgb(0, 0, 0)
+            primary: Color.rgb(0x70, 0xd8, 0xe8), on_primary: Color.rgb(0x00, 0x36, 0x3d)
             primary_container: Color.rgb(0x00, 0x4d, 0x5c), secondary: Color.rgb(0x4d, 0xd0, 0xe1)
             surface: Color.rgb(0x0e, 0x14, 0x16), on_surface: Color.rgb(0xde, 0xe3, 0xe5)
             surface_variant: Color.rgb(0x3f, 0x48, 0x4a), on_surface_variant: Color.rgb(0xbf, 0xc8, 0xca)
@@ -78,7 +78,7 @@ priv fn stock_spec_at(idx: u64) -> StockSpec {
         }
         6 => StockSpec {
             id: "pink", name: "Pink"
-            primary: Color.rgb(0xe9, 0x1e, 0x63), on_primary: Color.rgb(0, 0, 0)
+            primary: Color.rgb(0xff, 0xb1, 0xc8), on_primary: Color.rgb(0x5e, 0x11, 0x33)
             primary_container: Color.rgb(0x4a, 0x0e, 0x2f), secondary: Color.rgb(0xf8, 0xbb, 0xd9)
             surface: Color.rgb(0x19, 0x11, 0x12), on_surface: Color.rgb(0xf0, 0xde, 0xe0)
             surface_variant: Color.rgb(0x52, 0x43, 0x45), on_surface_variant: Color.rgb(0xd6, 0xc2, 0xc3)
@@ -89,7 +89,7 @@ priv fn stock_spec_at(idx: u64) -> StockSpec {
         }
         7 => StockSpec {
             id: "amber", name: "Amber"
-            primary: Color.rgb(0xff, 0xc1, 0x07), on_primary: Color.rgb(0, 0, 0)
+            primary: Color.rgb(0xff, 0xd5, 0x6b), on_primary: Color.rgb(0x3f, 0x2e, 0x00)
             primary_container: Color.rgb(0x4a, 0x3c, 0x00), secondary: Color.rgb(0xff, 0xe0, 0x82)
             surface: Color.rgb(0x18, 0x15, 0x0d), on_surface: Color.rgb(0xed, 0xe4, 0xd3)
             surface_variant: Color.rgb(0x4e, 0x47, 0x36), on_surface_variant: Color.rgb(0xd1, 0xc7, 0xb2)
