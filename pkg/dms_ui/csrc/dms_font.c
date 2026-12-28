@@ -8,6 +8,7 @@
 #include <fcntl.h>
 #include <errno.h>
 #include <math.h>
+#include <limits.h>
 #include <malloc.h>
 #include <setjmp.h>
 #include <pthread.h>
@@ -55,6 +56,7 @@ typedef struct {
     FT_Face fallbacks[MAX_FALLBACKS];
     int num_fallbacks;
     int fallbacks_loaded;
+    int cjk_fallback_loaded;
     int shared_var_face;
     int shared_mono_var_face;
     int last_var_bold;
@@ -124,22 +126,35 @@ static int apply_variable_weight(FT_Face face, long weight) {
     return applied;
 }
 
-static void load_fallbacks_lazy(void) {
-    if (g_ctx.fallbacks_loaded || !g_ctx.lib) return;
-    g_ctx.fallbacks_loaded = 1;
-    static const char *const FB_CANDIDATES[] = {
-        "/usr/share/fonts/TTF/DejaVuSans.ttf",
-        "/usr/share/fonts/noto/NotoSansSymbols2-Regular.ttf",
-        "/usr/share/fonts/noto/NotoSansSymbols-Regular.ttf",
-        "/usr/share/fonts/noto/NotoSansArabic-Regular.ttf",
-        "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
-        "/usr/share/fonts/gnu-free/FreeSans.otf",
-        NULL
-    };
-    for (int i = 0; FB_CANDIDATES[i] != NULL && g_ctx.num_fallbacks < MAX_FALLBACKS; i++) {
-        if (access(FB_CANDIDATES[i], R_OK) == 0) {
+
+static void load_fallbacks_lazy(uint32_t cp) {
+    if (!g_ctx.lib) return;
+    if (!g_ctx.fallbacks_loaded) {
+        g_ctx.fallbacks_loaded = 1;
+        static const char *const FB_CANDIDATES[] = {
+            "/usr/share/fonts/TTF/DejaVuSans.ttf",
+            "/usr/share/fonts/noto/NotoSansSymbols2-Regular.ttf",
+            "/usr/share/fonts/noto/NotoSansSymbols-Regular.ttf",
+            "/usr/share/fonts/noto/NotoSansArabic-Regular.ttf",
+            "/usr/share/fonts/gnu-free/FreeSans.otf",
+            NULL
+        };
+        for (int i = 0; FB_CANDIDATES[i] != NULL && g_ctx.num_fallbacks < MAX_FALLBACKS - 1; i++) {
+            if (access(FB_CANDIDATES[i], R_OK) == 0) {
+                FT_Face fb = NULL;
+                if (FT_New_Face(g_ctx.lib, FB_CANDIDATES[i], 0, &fb) == 0 && fb) {
+                    g_ctx.fallbacks[g_ctx.num_fallbacks++] = fb;
+                }
+            }
+        }
+    }
+    /* Defer heavy NotoSansCJK-Regular.ttc (~20MB TTC) until a CJK codepoint is actually requested. */
+    if (!g_ctx.cjk_fallback_loaded && cp >= 0x2E80u && g_ctx.num_fallbacks < MAX_FALLBACKS) {
+        g_ctx.cjk_fallback_loaded = 1;
+        const char *cjk = "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc";
+        if (access(cjk, R_OK) == 0) {
             FT_Face fb = NULL;
-            if (FT_New_Face(g_ctx.lib, FB_CANDIDATES[i], 0, &fb) == 0 && fb) {
+            if (FT_New_Face(g_ctx.lib, cjk, 0, &fb) == 0 && fb) {
                 g_ctx.fallbacks[g_ctx.num_fallbacks++] = fb;
             }
         }
@@ -550,7 +565,7 @@ static const CachedGlyph *get_glyph(FT_Face face, uint32_t cp, uint16_t sz, int3
     FT_Face use_face = face;
     FT_UInt idx = FT_Get_Char_Index(face, cp);
     if (idx == 0 && cp >= 0x80u) {
-        load_fallbacks_lazy();
+        load_fallbacks_lazy(cp);
         for (int f = 0; f < g_ctx.num_fallbacks; f++) {
             FT_UInt fidx = FT_Get_Char_Index(g_ctx.fallbacks[f], cp);
             if (fidx != 0) {
@@ -1473,7 +1488,9 @@ static inline uint32_t sample_thumb_bilinear(float u, float v, uint32_t tint_r, 
 }
 
 static void box_blur_h(const uint32_t *src, uint32_t *dst, int w, int h, int rad) {
-    int win = rad * 2 + 1;
+    if (!src || !dst || w <= 0 || h <= 0 || rad <= 0) return;
+    uint32_t win = (uint32_t)(rad * 2 + 1);
+    uint32_t inv_win = ((1u << 20) + win - 1u) / win;
     for (int y = 0; y < h; y++) {
         const uint32_t *srow = src + (size_t)y * (size_t)w;
         uint32_t *drow = dst + (size_t)y * (size_t)w;
@@ -1488,7 +1505,7 @@ static void box_blur_h(const uint32_t *src, uint32_t *dst, int w, int h, int rad
             sr += (p >> 16) & 255u; sg += (p >> 8) & 255u; sb += p & 255u;
         }
         for (int x = 0; x < w; x++) {
-            drow[x] = 0xFF000000u | ((sr / (uint32_t)win) << 16) | ((sg / (uint32_t)win) << 8) | (sb / (uint32_t)win);
+            drow[x] = 0xFF000000u | (((sr * inv_win) >> 20) << 16) | (((sg * inv_win) >> 20) << 8) | ((sb * inv_win) >> 20);
             int lx = x - rad;
             int rx = x + rad + 1;
             uint32_t pl = (lx < 0) ? edge_l : srow[lx];
@@ -1501,7 +1518,9 @@ static void box_blur_h(const uint32_t *src, uint32_t *dst, int w, int h, int rad
 }
 
 static void box_blur_v(const uint32_t *src, uint32_t *dst, int w, int h, int rad) {
-    int win = rad * 2 + 1;
+    if (!src || !dst || w <= 0 || h <= 0 || rad <= 0) return;
+    uint32_t win = (uint32_t)(rad * 2 + 1);
+    uint32_t inv_win = ((1u << 20) + win - 1u) / win;
     for (int x = 0; x < w; x++) {
         uint32_t sr = 0, sg = 0, sb = 0;
         uint32_t edge_t = src[x];
@@ -1515,7 +1534,7 @@ static void box_blur_v(const uint32_t *src, uint32_t *dst, int w, int h, int rad
             sr += (p >> 16) & 255u; sg += (p >> 8) & 255u; sb += p & 255u;
         }
         for (int y = 0; y < h; y++) {
-            dst[(size_t)y * (size_t)w + x] = 0xFF000000u | ((sr / (uint32_t)win) << 16) | ((sg / (uint32_t)win) << 8) | (sb / (uint32_t)win);
+            dst[(size_t)y * (size_t)w + x] = 0xFF000000u | (((sr * inv_win) >> 20) << 16) | (((sg * inv_win) >> 20) << 8) | ((sb * inv_win) >> 20);
             int ty = y - rad;
             int by = y + rad + 1;
             uint32_t pt = (ty < 0) ? edge_t : src[(size_t)ty * (size_t)w + x];
@@ -1565,9 +1584,12 @@ int32_t dms_ui_render_liquid_glass(
     float out_w, float out_h,
     uint32_t tint_rgba, uint32_t accent_rgba,
     int32_t is_light, float alpha_scale,
-    int32_t sample_existing_pm
+    int32_t sample_existing_pm,
+    float glass_opacity, float tint_strength,
+    float rim_opacity, int32_t blur_level
 ) {
-    if (!pixels || width == 0 || height == 0 || rw <= 4.0f || rh <= 4.0f) return 0;
+    if (!pixels || width == 0 || height == 0 || width > (uint32_t)INT_MAX || height > (uint32_t)INT_MAX) return 0;
+    if (!isfinite(rx) || !isfinite(ry) || !isfinite(rw) || !isfinite(rh) || rw <= 4.0f || rh <= 4.0f) return 0;
     if ((size_t)width * (size_t)height > pixels_len) return 0;
     if (alpha_scale <= 0.01f) return 1;
     if (alpha_scale > 1.0f) alpha_scale = 1.0f;
@@ -1580,6 +1602,7 @@ int32_t dms_ui_render_liquid_glass(
     if (r > hy) r = hy;
 
     /* Integer ROI covering the glass panel + small shadow margin. */
+    if (fabsf(rx) > 1e7f || fabsf(ry) > 1e7f || rw > 1e7f || rh > 1e7f) return 0;
     int x0 = (int)floorf(rx) - 1; if (x0 < 0) x0 = 0;
     int y0 = (int)floorf(ry) - 1; if (y0 < 0) y0 = 0;
     int x1 = (int)ceilf(rx + rw) + 1; if (x1 > (int)width) x1 = (int)width;
@@ -1601,13 +1624,22 @@ int32_t dms_ui_render_liquid_glass(
      * - Curved top glossy dome sheen + subtle internal caustics
      * - Thick 20px 3D glass bevel with bright top-left Fresnel specular arc, secondary bottom-right caustic,
      *   prismatic R/G/B chromatic dispersion fringe, and 2px inner glass-thickness depth shadow! */
+    float gop = isfinite(glass_opacity) ? glass_opacity : 0.88f;
+    if (gop < 0.45f) gop = 0.45f; else if (gop > 1.0f) gop = 1.0f;
+    float ts = isfinite(tint_strength) ? tint_strength : 0.0f;
+    if (ts < 0.0f) ts = 0.0f; else if (ts > 1.0f) ts = 1.0f;
+    float rop = isfinite(rim_opacity) ? rim_opacity : 0.55f;
+    if (rop < 0.0f) rop = 0.0f; else if (rop > 1.0f) rop = 1.0f;
+    float rim_scale = rop / 0.55f;
+
     if (!sample_existing_pm) {
-        /* Balanced high-readability optical Liquid Glass:
-         * - Glassy translucent frame (0.56 light / 0.62 dark) over Niri live GPU blur so colors shine through
-         * - Crisp high-contrast inner cards sit on top so text is 100% legible over ANY bright or dark window! */
-        float base_a = (is_light ? 0.56f : 0.62f) * alpha_scale;
+        /* Architectural optical Liquid Glass over compositor blur:
+         * Honors user's glass_opacity, tint_strength (0=pure neutral), and rim_opacity! */
+        float base_a = (gop * (is_light ? 0.70f : 0.74f));
+        if (base_a < 0.26f) base_a = 0.26f; else if (base_a > 0.94f) base_a = 0.94f;
+        base_a *= alpha_scale;
         float sheen_r = 255.0f;
-        float sheen_g = is_light ? 255.0f : 252.0f;
+        float sheen_g = 255.0f;
         float sheen_b = 255.0f;
         float bevel_w = 14.0f;
         int mid_x0 = (int)ceilf(rx + r + bevel_w);
@@ -1625,22 +1657,25 @@ int32_t dms_ui_render_liquid_glass(
             float vnorm = (fy_c - ry) / rh;
             if (vnorm < 0.0f) vnorm = 0.0f; else if (vnorm > 1.0f) vnorm = 1.0f;
 
-            /* Glossy blown-glass top dome reflection (peaks near top, smooth organic falloff) */
-            float dome = vnorm < 0.36f ? (1.0f - vnorm / 0.36f) : 0.0f;
-            float dome_k = dome * dome * (is_light ? 0.34f : 0.16f);
-            /* Subtle bottom bounce caustic */
+            /* Subtle top dome light catch (neutral white) */
+            float dome = vnorm < 0.34f ? (1.0f - vnorm / 0.34f) : 0.0f;
+            float dome_k = dome * dome * (is_light ? 0.22f : 0.11f) * (0.4f + 0.6f * rop);
+            /* Bottom bounce caustic: pure white in Neutral mode, accent-tinted only when ts > 0 */
             float bot_bounce = vnorm > 0.78f ? ((vnorm - 0.78f) / 0.22f) : 0.0f;
-            float bounce_k = bot_bounce * bot_bounce * (is_light ? 0.14f : 0.08f);
+            float bounce_k = bot_bounce * bot_bounce * (is_light ? 0.10f : 0.06f);
+            float br_c = 255.0f * (1.0f - ts) + (float)ar * ts;
+            float bg_c = 255.0f * (1.0f - ts) + (float)ag * ts;
+            float bb_c = 255.0f * (1.0f - ts) + (float)ab * ts;
 
-            float base_r = (float)tr * (1.0f - dome_k) + sheen_r * dome_k + (float)ar * bounce_k * 0.25f;
-            float base_g = (float)tg * (1.0f - dome_k) + sheen_g * dome_k + (float)ag * bounce_k * 0.25f;
-            float base_b = (float)tb * (1.0f - dome_k) + sheen_b * dome_k + (float)ab * bounce_k * 0.35f;
+            float base_r = (float)tr * (1.0f - dome_k) + sheen_r * dome_k + br_c * bounce_k * (0.06f + 0.20f * ts);
+            float base_g = (float)tg * (1.0f - dome_k) + sheen_g * dome_k + bg_c * bounce_k * (0.06f + 0.20f * ts);
+            float base_b = (float)tb * (1.0f - dome_k) + sheen_b * dome_k + bb_c * bounce_k * (0.06f + 0.20f * ts);
             if (base_r > 255.0f) base_r = 255.0f;
             if (base_g > 255.0f) base_g = 255.0f;
             if (base_b > 255.0f) base_b = 255.0f;
 
-            float row_a = base_a + dome_k * (is_light ? 0.22f : 0.12f);
-            if (row_a > 0.85f) row_a = 0.85f;
+            float row_a = base_a + dome_k * (is_light ? 0.16f : 0.09f);
+            if (row_a > 0.96f) row_a = 0.96f;
             uint32_t ba = (uint32_t)(row_a * 255.0f + 0.5f);
             uint32_t solid_px = (ba << 24)
                 | (((uint32_t)base_r * ba + 127u) / 255u << 16)
@@ -1687,19 +1722,19 @@ int32_t dms_ui_render_liquid_glass(
                         ? (1.0f - fabsf(edge_dist - 3.5f) / 1.5f) * (is_light ? 0.14f : 0.22f)
                         : 0.0f;
 
-                    float rim = top_arc + bot_arc + thin_rim;
-                    if (rim > 0.98f) rim = 0.98f;
+                    float rim = (top_arc + bot_arc + thin_rim) * rim_scale;
+                    if (rim > 0.95f) rim = 0.95f;
 
-                    /* Prismatic chromatic dispersion along the curved bevel (cool cyan vs warm violet shift) */
-                    float prism = fresnel * (is_light ? 26.0f : 34.0f);
-                    float pr_add = (ndl > 0.0f ? 0.45f : 1.0f) * prism;
-                    float pg_add = 0.65f * prism;
-                    float pb_add = (ndl > 0.0f ? 1.0f : 0.55f) * prism;
+                    /* Neutral crisp specular bevel by default; chromatic dispersion scales cleanly with tint_strength */
+                    float prism = fresnel * (is_light ? 20.0f : 26.0f) * ts * rop;
+                    float pr_add = (ndl > 0.0f ? 0.55f : 1.0f) * prism;
+                    float pg_add = 0.72f * prism;
+                    float pb_add = (ndl > 0.0f ? 1.0f : 0.60f) * prism;
 
-                    sr = sr * (1.0f - groove) + (sheen_r - sr) * rim + pr_add * 0.45f;
-                    sg = sg * (1.0f - groove) + (sheen_g - sg) * rim + pg_add * 0.45f;
-                    sb = sb * (1.0f - groove) + (sheen_b - sb) * rim + pb_add * 0.55f;
-                    pa += (1.0f - pa) * (rim * 0.85f + groove * 0.35f);
+                    sr = sr * (1.0f - groove * rim_scale * 0.65f) + (sheen_r - sr) * rim + pr_add * 0.40f;
+                    sg = sg * (1.0f - groove * rim_scale * 0.65f) + (sheen_g - sg) * rim + pg_add * 0.40f;
+                    sb = sb * (1.0f - groove * rim_scale * 0.65f) + (sheen_b - sb) * rim + pb_add * 0.40f;
+                    pa += (1.0f - pa) * (rim * 0.85f + groove * rim_scale * 0.35f);
                     if (sr > 255.0f) sr = 255.0f;
                     if (sg > 255.0f) sg = 255.0f;
                     if (sb > 255.0f) sb = 255.0f;
@@ -1755,8 +1790,8 @@ int32_t dms_ui_render_liquid_glass(
     }
     float avg_lum = (float)(lum_sum / ((double)bcells * 255.0));
 
-    /* 2. Fast O(1) 2-pass separable box blur on half-res ROI (radius 4 half-res ≈ 8px full-res smooth Gaussian!). */
-    int rad = 4;
+    /* 2. Fast O(1) 2-pass separable box blur on half-res ROI scaled by user's blur_level (0=Soft, 1=Standard, 2=Strong). */
+    int rad = (blur_level <= 0) ? 2 : (blur_level >= 2 ? 6 : 4);
     if (bw > rad * 2 + 2 && bh > rad * 2 + 2) {
         box_blur_h(g_glass_roi_a, g_glass_roi_b, bw, bh, rad);
         box_blur_v(g_glass_roi_b, g_glass_roi_a, bw, bh, rad);
@@ -1767,13 +1802,12 @@ int32_t dms_ui_render_liquid_glass(
     /* 3. Adaptive readability scrim: guarantees crisp WCAG AA+ contrast for foreground text regardless of wallpaper! */
     float veil_alpha;
     if (is_light) {
-        /* Dark backdrop behind light-mode text -> raise pearl veil so dark ink pops effortlessly. */
-        veil_alpha = 0.62f + (1.0f - avg_lum) * 0.20f;
+        veil_alpha = (gop * 0.72f) + (1.0f - avg_lum) * 0.16f;
     } else {
-        /* Bright backdrop behind dark-mode text -> raise smoked obsidian veil so white ink stays razor-sharp. */
-        veil_alpha = 0.58f + avg_lum * 0.22f;
+        veil_alpha = (gop * 0.68f) + avg_lum * 0.18f;
     }
-    if (veil_alpha > 0.84f) veil_alpha = 0.84f;
+    if (veil_alpha < 0.34f) veil_alpha = 0.34f;
+    if (veil_alpha > 0.90f) veil_alpha = 0.90f;
 
     float bevel_w = 18.0f;
     float refract_px = 14.0f;
@@ -1825,7 +1859,7 @@ int32_t dms_ui_render_liquid_glass(
                 float top_arc = ndl > 0.0f ? ndl * fresnel * (is_light ? 0.82f : 0.42f) : 0.0f;
                 float bot_arc = ndl < 0.0f ? (-ndl) * fresnel * (is_light ? 0.35f : 0.16f) : 0.0f;
                 float thin_rim = edge_dist < 1.5f ? (1.0f - edge_dist / 1.5f) * (is_light ? 0.58f : 0.28f) : 0.0f;
-                rim_spec = top_arc + bot_arc + thin_rim;
+                rim_spec = (top_arc + bot_arc + thin_rim) * rim_scale;
                 if (rim_spec > 0.90f) rim_spec = 0.90f;
             } else {
                 uint32_t p_rgb = sample_roi_rgb(g_glass_roi_a, bw, bh, bx, by);
@@ -1842,7 +1876,7 @@ int32_t dms_ui_render_liquid_glass(
 
             /* Subtle top-to-bottom internal sheen gradient + adaptive readability tint */
             float vnorm = (dy_c + hy) / rh;
-            float inner_grad = (1.0f - vnorm) * (is_light ? 0.10f : 0.06f);
+            float inner_grad = (1.0f - vnorm) * (is_light ? 0.10f : 0.06f) * ts;
             sr = sr * (1.0f - veil_alpha) + (float)tr * veil_alpha + (float)ar * inner_grad * 0.25f;
             sg = sg * (1.0f - veil_alpha) + (float)tg * veil_alpha + (float)ag * inner_grad * 0.25f;
             sb = sb * (1.0f - veil_alpha) + (float)tb * veil_alpha + (float)ab * inner_grad * 0.25f;
@@ -1861,6 +1895,171 @@ int32_t dms_ui_render_liquid_glass(
                 sr += (sheen_r - sr) * rim_spec;
                 sg += (sheen_g - sg) * rim_spec;
                 sb += (sheen_b - sb) * rim_spec;
+            }
+
+            if (sr < 0.0f) sr = 0.0f; else if (sr > 255.0f) sr = 255.0f;
+            if (sg < 0.0f) sg = 0.0f; else if (sg > 255.0f) sg = 255.0f;
+            if (sb < 0.0f) sb = 0.0f; else if (sb > 255.0f) sb = 255.0f;
+
+            uint32_t out_a = (uint32_t)(cov * alpha_scale * 255.0f + 0.5f);
+            if (out_a == 0) continue;
+            row_out[px] = blend_pixel(row_out[px], (uint32_t)sr, (uint32_t)sg, (uint32_t)sb, out_a);
+        }
+    }
+    return 1;
+}
+
+/* ── True Frosted Acrylic Glass renderer (3-pass half-res separable Gaussian blur + frosted veil + crisp rim) ── */
+int32_t dms_ui_render_frosted_glass(
+    uint32_t *pixels, size_t pixels_len,
+    uint32_t width, uint32_t height,
+    float rx, float ry, float rw, float rh,
+    float radius,
+    uint32_t tint_rgba, uint32_t border_rgba,
+    int32_t is_light, float alpha_scale,
+    float rim_opacity, int32_t blur_level
+) {
+    if (!pixels || width == 0 || height == 0 || width > (uint32_t)INT_MAX || height > (uint32_t)INT_MAX) return 0;
+    if (!isfinite(rx) || !isfinite(ry) || !isfinite(rw) || !isfinite(rh) || rw <= 4.0f || rh <= 4.0f) return 0;
+    if ((size_t)width * (size_t)height > pixels_len) return 0;
+    if (alpha_scale <= 0.01f) return 1;
+    if (alpha_scale > 1.0f) alpha_scale = 1.0f;
+
+    float hx = rw * 0.5f, hy = rh * 0.5f;
+    float cx = rx + hx, cy = ry + hy;
+    float r = radius;
+    if (r < 0.0f) r = 0.0f;
+    if (r > hx) r = hx;
+    if (r > hy) r = hy;
+
+    /* Expand sampling ROI by 16px around the panel so blur edges sample real surrounding backdrop without clamping artifacts. */
+    int pad = 16;
+    if (fabsf(rx) > 1e7f || fabsf(ry) > 1e7f || rw > 1e7f || rh > 1e7f) return 0;
+    int px0 = (int)floorf(rx) - 1; if (px0 < 0) px0 = 0;
+    int py0 = (int)floorf(ry) - 1; if (py0 < 0) py0 = 0;
+    int px1 = (int)ceilf(rx + rw) + 1; if (px1 > (int)width) px1 = (int)width;
+    int py1 = (int)ceilf(ry + rh) + 1; if (py1 > (int)height) py1 = (int)height;
+    if (px1 - px0 < 4 || py1 - py0 < 4) return 0;
+
+    int sx0 = px0 - pad; if (sx0 < 0) sx0 = 0;
+    int sy0 = py0 - pad; if (sy0 < 0) sy0 = 0;
+    int sx1 = px1 + pad; if (sx1 > (int)width) sx1 = (int)width;
+    int sy1 = py1 + pad; if (sy1 > (int)height) sy1 = (int)height;
+    int sroi_w = sx1 - sx0;
+    int sroi_h = sy1 - sy0;
+
+    int bw = (sroi_w + 1) / 2; if (bw < 2) bw = 2;
+    int bh = (sroi_h + 1) / 2; if (bh < 2) bh = 2;
+    size_t bcells = (size_t)bw * (size_t)bh;
+    if (bcells > g_glass_roi_cap) {
+        uint32_t *na = (uint32_t *)realloc(g_glass_roi_a, bcells * sizeof(uint32_t));
+        uint32_t *nb = (uint32_t *)realloc(g_glass_roi_b, bcells * sizeof(uint32_t));
+        if (!na || !nb) {
+            if (na) g_glass_roi_a = na;
+            if (nb) g_glass_roi_b = nb;
+            return 0;
+        }
+        g_glass_roi_a = na;
+        g_glass_roi_b = nb;
+        g_glass_roi_cap = bcells;
+    }
+
+    /* 1. Downscale existing backdrop ROI by 2x (4-tap box downsample for smooth antialiasing). */
+    for (int by = 0; by < bh; by++) {
+        int y_a = sy0 + by * 2; if (y_a >= (int)height) y_a = (int)height - 1;
+        int y_b = y_a + 1; if (y_b >= (int)height) y_b = (int)height - 1;
+        const uint32_t *r0 = pixels + (size_t)y_a * (size_t)width;
+        const uint32_t *r1 = pixels + (size_t)y_b * (size_t)width;
+        uint32_t *dst = g_glass_roi_a + (size_t)by * (size_t)bw;
+        for (int bx = 0; bx < bw; bx++) {
+            int x_a = sx0 + bx * 2; if (x_a >= (int)width) x_a = (int)width - 1;
+            int x_b = x_a + 1; if (x_b >= (int)width) x_b = (int)width - 1;
+            uint32_t p00 = r0[x_a], p10 = r0[x_b], p01 = r1[x_a], p11 = r1[x_b];
+            uint32_t cr = (((p00 >> 16) & 255u) + ((p10 >> 16) & 255u) + ((p01 >> 16) & 255u) + ((p11 >> 16) & 255u) + 2u) >> 2;
+            uint32_t cg = (((p00 >> 8) & 255u) + ((p10 >> 8) & 255u) + ((p01 >> 8) & 255u) + ((p11 >> 8) & 255u) + 2u) >> 2;
+            uint32_t cb = ((p00 & 255u) + (p10 & 255u) + (p01 & 255u) + (p11 & 255u) + 2u) >> 2;
+            dst[bx] = 0xFF000000u | (cr << 16) | (cg << 8) | cb;
+        }
+    }
+
+    /* 2. 3-pass separable box blur on half-res ROI -> silky ~18-22px full-res Gaussian frost! */
+    int max_rad = (bw < bh ? bw : bh) / 2 - 1;
+    if (max_rad >= 1) {
+        int b1 = (blur_level <= 0) ? 3 : (blur_level >= 2 ? 9 : 6);
+        int b2 = (blur_level <= 0) ? 3 : (blur_level >= 2 ? 8 : 5);
+        int b3 = (blur_level <= 0) ? 2 : (blur_level >= 2 ? 7 : 4);
+        int r1 = max_rad < b1 ? max_rad : b1;
+        int r2 = max_rad < b2 ? max_rad : b2;
+        int r3 = max_rad < b3 ? max_rad : b3;
+        box_blur_h(g_glass_roi_a, g_glass_roi_b, bw, bh, r1);
+        box_blur_v(g_glass_roi_b, g_glass_roi_a, bw, bh, r1);
+        box_blur_h(g_glass_roi_a, g_glass_roi_b, bw, bh, r2);
+        box_blur_v(g_glass_roi_b, g_glass_roi_a, bw, bh, r2);
+        box_blur_h(g_glass_roi_a, g_glass_roi_b, bw, bh, r3);
+        box_blur_v(g_glass_roi_b, g_glass_roi_a, bw, bh, r3);
+    }
+
+    float tr = (float)((tint_rgba >> 24) & 255u);
+    float tg = (float)((tint_rgba >> 16) & 255u);
+    float tb = (float)((tint_rgba >> 8) & 255u);
+    float ta = (float)(tint_rgba & 255u) / 255.0f;
+
+    float br_r = (float)((border_rgba >> 24) & 255u);
+    float br_g = (float)((border_rgba >> 16) & 255u);
+    float br_b = (float)((border_rgba >> 8) & 255u);
+    float br_a = (float)(border_rgba & 255u) / 255.0f;
+
+    /* Map user's glass_opacity (tint alpha) into a true frosted veil where blurred wallpaper always shines through. */
+    float veil = ta * (is_light ? 0.78f : 0.74f);
+    if (veil < 0.36f) veil = 0.36f;
+    if (veil > 0.84f) veil = 0.84f;
+
+    /* 3. Composite blurred backdrop + vibrancy lift + frosted tint + subtle top-edge light catch + crisp 1.2px rim. */
+    for (int py = py0; py < py1; py++) {
+        uint32_t *row_out = pixels + (size_t)py * (size_t)width;
+        float fy_c = (float)py + 0.5f;
+        float vnorm = (fy_c - ry) / rh;
+        if (vnorm < 0.0f) vnorm = 0.0f; else if (vnorm > 1.0f) vnorm = 1.0f;
+        float top_sheen = (1.0f - vnorm) * (1.0f - vnorm) * (is_light ? 0.08f : 0.045f);
+        float by = (float)(py - sy0) * 0.5f;
+
+        for (int px = px0; px < px1; px++) {
+            float fx_c = (float)px + 0.5f;
+            float d = sd_rbox(fx_c, fy_c, cx, cy, hx, hy, r);
+            if (d > 0.85f) continue;
+            float cov = 0.5f - d;
+            if (cov <= 0.0f) continue;
+            if (cov > 1.0f) cov = 1.0f;
+
+            float bx = (float)(px - sx0) * 0.5f;
+            uint32_t p_rgb = sample_roi_rgb(g_glass_roi_a, bw, bh, bx, by);
+            float sr = (float)((p_rgb >> 16) & 255u);
+            float sg = (float)((p_rgb >> 8) & 255u);
+            float sb = (float)(p_rgb & 255u);
+
+            /* Subtle saturation boost so blurred wallpaper colors stay lively behind the frost */
+            float lum = 0.2126f * sr + 0.7152f * sg + 0.0722f * sb;
+            sr = lum + (sr - lum) * 1.14f;
+            sg = lum + (sg - lum) * 1.14f;
+            sb = lum + (sb - lum) * 1.14f;
+
+            /* Frosted matte tint + soft top ambient catch */
+            sr = sr * (1.0f - veil) + tr * veil + (255.0f - sr) * top_sheen;
+            sg = sg * (1.0f - veil) + tg * veil + (255.0f - sg) * top_sheen;
+            sb = sb * (1.0f - veil) + tb * veil + (255.0f - sb) * top_sheen;
+
+            /* Crisp 1.25px frosted rim border */
+            float edge_dist = -d;
+            if (edge_dist >= 0.0f && edge_dist < 1.35f) {
+                float f_rop = isfinite(rim_opacity) ? rim_opacity : 0.55f;
+                if (f_rop < 0.0f) f_rop = 0.0f; else if (f_rop > 1.0f) f_rop = 1.0f;
+                float rim_k = (1.0f - edge_dist / 1.35f) * br_a * (f_rop / 0.55f);
+                float top_boost = (1.0f - vnorm) * (is_light ? 0.22f : 0.16f) * (f_rop / 0.55f);
+                float rk = rim_k + top_boost * (1.0f - edge_dist / 1.35f);
+                if (rk > 0.92f) rk = 0.92f;
+                sr = sr * (1.0f - rk) + br_r * rk;
+                sg = sg * (1.0f - rk) + br_g * rk;
+                sb = sb * (1.0f - rk) + br_b * rk;
             }
 
             if (sr < 0.0f) sr = 0.0f; else if (sr > 255.0f) sr = 255.0f;
@@ -1981,7 +2180,6 @@ static void *wp_thumb_worker(void *arg) {
             }
             if (found >= 0) break;
             pthread_mutex_unlock(&g_wp_mu);
-            malloc_trim(0);
             pthread_mutex_lock(&g_wp_mu);
             for (int i = 0; i < WP_THUMB_CAP; i++) {
                 if (g_wp_thumbs[i].valid && g_wp_thumbs[i].loading && !g_wp_thumbs[i].claimed) {

@@ -57,7 +57,27 @@ pub extern service FontNative {
         is_light: i32,
         alpha_scale: f32,
         sample_existing_pm: i32,
+        glass_opacity: f32,
+        tint_strength: f32,
+        rim_opacity: f32,
+        blur_level: i32,
     ) -> i32 = "dms_ui_render_liquid_glass";
+    fn render_frosted_glass(
+        mut pixels: [u32],
+        width: u32,
+        height: u32,
+        rx: f32,
+        ry: f32,
+        rw: f32,
+        rh: f32,
+        radius: f32,
+        tint_rgba: u32,
+        border_rgba: u32,
+        is_light: i32,
+        alpha_scale: f32,
+        rim_opacity: f32,
+        blur_level: i32,
+    ) -> i32 = "dms_ui_render_frosted_glass";
     fn save_png(
         path: [u8],
         pixels: [u32],

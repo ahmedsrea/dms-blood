@@ -18,6 +18,9 @@
 #include <sys/types.h>
 #include <sys/socket.h>
 #include <sys/un.h>
+#include <ifaddrs.h>
+#include <arpa/inet.h>
+#include <net/if.h>
 #include <time.h>
 #include <spawn.h>
 #include <sys/wait.h>
@@ -1002,6 +1005,8 @@ typedef struct {
     int pending_wifi_scan;
     int pending_clipboard;
     char out_clipboard[1024];
+    char out_net_ipv4[64];
+    char out_net_ping[64];
 } ProbeWorker;
 
 static ProbeWorker g_probe = { .mu = PTHREAD_MUTEX_INITIALIZER, .evfd = -1 };
@@ -1250,6 +1255,80 @@ int32_t dms_sys_copy_image_file(const uint8_t *path_bytes, size_t path_len) {
     return 1;
 }
 
+static void read_active_ipv4(char *out, size_t cap) {
+    if (!out || cap == 0) return;
+    out[0] = '\0';
+    struct ifaddrs *ifaddr = NULL;
+    if (getifaddrs(&ifaddr) != 0 || !ifaddr) return;
+    char fallback[64] = {0};
+    for (struct ifaddrs *ifa = ifaddr; ifa != NULL; ifa = ifa->ifa_next) {
+        if (!ifa->ifa_addr || ifa->ifa_addr->sa_family != AF_INET) continue;
+        if ((ifa->ifa_flags & (IFF_UP | IFF_RUNNING)) != (IFF_UP | IFF_RUNNING) || (ifa->ifa_flags & IFF_LOOPBACK)) continue;
+        const char *name = ifa->ifa_name ? ifa->ifa_name : "";
+        if (!name[0] || strncmp(name, "docker", 6) == 0 || strncmp(name, "veth", 4) == 0 || strncmp(name, "br-", 3) == 0) {
+            continue;
+        }
+        char buf[INET_ADDRSTRLEN] = {0};
+        struct sockaddr_in *sin = (struct sockaddr_in *)ifa->ifa_addr;
+        if (!inet_ntop(AF_INET, &sin->sin_addr, buf, sizeof(buf))) continue;
+        if (strncmp(name, "wl", 2) == 0 || strncmp(name, "en", 2) == 0 || strncmp(name, "eth", 3) == 0) {
+            snprintf(out, cap, "%s", buf);
+            break;
+        }
+        if (!fallback[0]) snprintf(fallback, sizeof(fallback), "%s", buf);
+    }
+    if (!out[0] && fallback[0]) snprintf(out, cap, "%s", fallback);
+    freeifaddrs(ifaddr);
+}
+
+static int parse_c_decimal_rounded(const char *p) {
+    if (!p) return -1;
+    while (*p == ' ' || *p == '\t') p++;
+    if (*p < '0' || *p > '9') return -1;
+    int whole = 0;
+    while (*p >= '0' && *p <= '9') {
+        if (whole < 1000000) whole = whole * 10 + (*p - '0');
+        p++;
+    }
+    if (*p == '.' && p[1] >= '5' && p[1] <= '9') whole += 1;
+    return whole;
+}
+
+static void probe_ping_stats(char *out, size_t cap) {
+    if (!out || cap == 0) return;
+    out[0] = '\0';
+    char pbuf[1024] = {0};
+    static const char *const a_ping[] = { "ping", "-n", "-c", "1", "-W", "1", "1.1.1.1", NULL };
+    (void)run_cmd_capture_sync(a_ping, pbuf, sizeof(pbuf), 1250);
+    if (!pbuf[0]) return;
+    int loss = -1;
+    int avg_ms = -1;
+    const char *pl = strstr(pbuf, "% packet loss");
+    if (pl) {
+        const char *p = pl;
+        while (p > pbuf && (p[-1] == '.' || (p[-1] >= '0' && p[-1] <= '9'))) p--;
+        loss = parse_c_decimal_rounded(p);
+    }
+    const char *rtt = strstr(pbuf, "rtt min/avg/max");
+    if (!rtt) rtt = strstr(pbuf, "round-trip min/avg/max");
+    if (rtt) {
+        const char *eq = strchr(rtt, '=');
+        if (eq) {
+            const char *s1 = strchr(eq + 1, '/');
+            if (s1) {
+                avg_ms = parse_c_decimal_rounded(s1 + 1);
+            }
+        }
+    }
+    if (avg_ms >= 0 && loss >= 0) {
+        snprintf(out, cap, "%d:%d", avg_ms, loss);
+    } else if (loss >= 0) {
+        snprintf(out, cap, ":%d", loss);
+    } else if (avg_ms >= 0) {
+        snprintf(out, cap, "%d:", avg_ms);
+    }
+}
+
 static void *probe_worker_main(void *arg) {
     (void)arg;
     /* Run background status probes at lower priority so UI & app launching stay instant under 100% CPU load! */
@@ -1267,6 +1346,7 @@ static void *probe_worker_main(void *arg) {
 
         char sink[256] = {0}, src[256] = {0}, mstat[64] = {0}, mtitle[256] = {0};
         char wradio[64] = {0}, nm_act[512] = {0}, clip[1024] = {0};
+        char net_ipv4[64] = {0}, net_ping[64] = {0};
         char *nm_wifi = NULL;
 
         static const char *const a_sink[] = { "wpctl", "get-volume", "@DEFAULT_AUDIO_SINK@", NULL };
@@ -1283,6 +1363,7 @@ static void *probe_worker_main(void *arg) {
         }
         run_cmd_capture_sync(a_wrad, wradio, sizeof(wradio), 500);
         run_cmd_capture_sync(a_nact, nm_act, sizeof(nm_act), 600);
+        read_active_ipv4(net_ipv4, sizeof(net_ipv4));
         if (want_clip) {
             capture_clipboard_entry(clip, sizeof(clip));
         }
@@ -1294,6 +1375,7 @@ static void *probe_worker_main(void *arg) {
                 };
                 run_cmd_capture_sync(a_wifi, nm_wifi, PROBE_OUT_CAP, 3500);
             }
+            if (net_ipv4[0] != '\0') probe_ping_stats(net_ping, sizeof(net_ping));
         }
 
         int rerun = 0;
@@ -1304,6 +1386,7 @@ static void *probe_worker_main(void *arg) {
         memcpy(g_probe.out_media_title, mtitle, sizeof(g_probe.out_media_title));
         memcpy(g_probe.out_wifi_radio, wradio, sizeof(g_probe.out_wifi_radio));
         memcpy(g_probe.out_nm_active, nm_act, sizeof(g_probe.out_nm_active));
+        memcpy(g_probe.out_net_ipv4, net_ipv4, sizeof(g_probe.out_net_ipv4));
         if (want_clip) memcpy(g_probe.out_clipboard, clip, sizeof(g_probe.out_clipboard));
         if (want_scan) {
             if (nm_wifi) {
@@ -1312,6 +1395,7 @@ static void *probe_worker_main(void *arg) {
             } else {
                 g_probe.out_nm_wifi[0] = '\0';
             }
+            memcpy(g_probe.out_net_ping, net_ping, sizeof(g_probe.out_net_ping));
             g_probe.out_wifi_scanned = 1;
         }
         if (g_probe.pending_rerun) {
@@ -1588,6 +1672,8 @@ int32_t dms_sys_probe_field_len(int32_t field) {
         case 5: src = g_probe.out_nm_active; break;
         case 6: src = g_probe.out_nm_wifi; break;
         case 7: src = g_probe.out_clipboard; break;
+        case 8: src = g_probe.out_net_ipv4; break;
+        case 9: src = g_probe.out_net_ping; break;
         default: break;
     }
     int32_t n = src ? (int32_t)strlen(src) : 0;
@@ -1609,6 +1695,8 @@ int32_t dms_sys_probe_read(int32_t field, uint8_t *out, size_t cap) {
         case 5: src = g_probe.out_nm_active; break;
         case 6: src = g_probe.out_nm_wifi; break;
         case 7: src = g_probe.out_clipboard; break;
+        case 8: src = g_probe.out_net_ipv4; break;
+        case 9: src = g_probe.out_net_ping; break;
         default: break;
     }
     int32_t n = 0;

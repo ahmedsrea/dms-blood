@@ -562,13 +562,27 @@ pub fn render_greeter_cached(
 
     ensure_greeter_backdrop(mut bg, mut pm, pal, app.cfg.theme)
 
-    // 1. Top status strip: Hostname pill + Battery + Power action icons
+    // 1. Top status strip: Hostname pill + Battery + Power action icons (all follow system panel_style!)
     let top_y = 14.0f32
     let label = if app.preview { "${app.hostname} · Greeter Preview" } else { app.hostname.clone() }
     let pill_w = std.f32.max(dms.ui.measure_text_ft(label, 12.0, true) + 32.0, 180.0)
     let left_pill = dms.ui.Rect.new(18.0, top_y, pill_w, 32.0)
-    dms.ui.draw_glass_panel(mut pm, left_pill, 16.0, pal)
-    pm.draw_text_ft(label, left_pill.inset(6.0), 12.0, true, pal.on_surface.mul_alpha(0.92), .Center)
+    let lp_opts = dms.ui.PanelSurfaceOptions {
+        style: app.cfg.theme.panel_style
+        screen_x: left_pill.x
+        screen_y: left_pill.y
+        out_w: w
+        out_h: h
+        alpha: t
+        sample_existing: true
+        opacity: app.cfg.theme.glass_opacity
+        tint_mode: app.cfg.theme.glass_tint
+        blur: app.cfg.theme.glass_blur
+        rim_opacity: app.cfg.theme.glass_rim_opacity
+        shadow: app.cfg.theme.panel_shadow
+    }
+    dms.ui.draw_panel_surface(mut pm, left_pill, 16.0, pal, lp_opts)
+    pm.draw_text_ft(label, left_pill.inset(6.0), 12.0, true, pal.on_surface.mul_alpha(0.94 * t), .Center)
 
     let rx = w - 18.0
     let pwr_ids: [str; 3] = ["greeter:poweroff", "greeter:reboot", "greeter:suspend"]
@@ -577,13 +591,26 @@ pub fn render_greeter_cached(
         let r = dms.ui.Rect.new(rx, top_y, 32.0, 32.0)
         let is_danger = i == 0
         let hov = is_hovered(app.hovered, pwr_ids[i])
-        let btn_bg = if hov {
-            if is_danger { pal.error.with_alpha(0.28) } else { pal.primary_container }
-        } else {
-            pal.glass_surface
+        let p_opts = dms.ui.PanelSurfaceOptions {
+            style: app.cfg.theme.panel_style
+            screen_x: r.x
+            screen_y: r.y
+            out_w: w
+            out_h: h
+            alpha: t
+            sample_existing: true
+            opacity: app.cfg.theme.glass_opacity
+            tint_mode: app.cfg.theme.glass_tint
+            blur: app.cfg.theme.glass_blur
+            rim_opacity: app.cfg.theme.glass_rim_opacity
+            shadow: app.cfg.theme.panel_shadow
         }
-        pm.fill_rounded_rect_native(r, 16.0, btn_bg)
-        pm.stroke_rounded_rect_native(r, 16.0, 1.0, pal.glass_border)
+        dms.ui.draw_panel_surface(mut pm, r, 16.0, pal, p_opts)
+        if hov {
+            let hov_bg = if is_danger { pal.error.with_alpha(0.28) } else { pal.primary_container.with_alpha(0.75) }
+            pm.fill_rounded_rect_native(r, 16.0, hov_bg)
+            pm.stroke_rounded_rect_native(r, 16.0, 1.0, if is_danger { pal.error.with_alpha(0.55) } else { pal.primary.with_alpha(0.45) })
+        }
         let ic: dms.ui.IconKind = match i {
             0 => .Power
             1 => .Restart
@@ -598,19 +625,36 @@ pub fn render_greeter_cached(
     if app.battery is .Some(bat) {
         rx -= 74.0
         let br = dms.ui.Rect.new(rx, top_y, 70.0, 32.0)
-        dms.ui.draw_glass_panel(mut pm, br, 16.0, pal)
+        let b_opts = dms.ui.PanelSurfaceOptions {
+            style: app.cfg.theme.panel_style
+            screen_x: br.x
+            screen_y: br.y
+            out_w: w
+            out_h: h
+            alpha: t
+            sample_existing: true
+            opacity: app.cfg.theme.glass_opacity
+            tint_mode: app.cfg.theme.glass_tint
+            blur: app.cfg.theme.glass_blur
+            rim_opacity: app.cfg.theme.glass_rim_opacity
+            shadow: app.cfg.theme.panel_shadow
+        }
+        dms.ui.draw_panel_surface(mut pm, br, 16.0, pal, b_opts)
         dms.ui.draw_icon(mut pm, .Battery, dms.ui.Rect.new(br.x + 10.0, br.center_y() - 7.5, 15.0, 15.0), if bat.charging { pal.success } else { pal.on_surface })
         pm.draw_text_ft("${bat.percent}%", dms.ui.Rect.new(br.x + 28.0, br.y, 36.0, br.h), 11.5, true, pal.on_surface, .Left)
     }
 
-    // 2. Hero Clock & Date (clamped cleanly for short outputs)
+    // 2. Hero Clock & Date (subtle shadow for contrast on any wallpaper, clamped cleanly for short outputs)
     let clock_y = std.f32.max(54.0, (h * 0.15) - (1.0 - t) * 18.0)
     let clock_sz = if h < 540.0 { 56.0f32 } else { 82.0f32 }
     let clock_h = if h < 540.0 { 66.0f32 } else { 96.0f32 }
+    let shadow_col = if pal.is_light { dms.core.Color.rgba(255, 255, 255, 95) } else { dms.core.Color.rgba(0, 0, 0, 115) }
+    pm.draw_text_ft(time_str, dms.ui.Rect.new(0.0, clock_y + 2.0, w, clock_h), clock_sz, true, shadow_col.mul_alpha(t), .Center)
     pm.draw_text_ft(time_str, dms.ui.Rect.new(0.0, clock_y, w, clock_h), clock_sz, true, pal.on_surface.mul_alpha(t), .Center)
-    pm.draw_text_ft(date_str, dms.ui.Rect.new(0.0, clock_y + clock_h, w, 28.0), 18.0, false, pal.on_surface_variant.mul_alpha(t * 0.9), .Center)
+    pm.draw_text_ft(date_str, dms.ui.Rect.new(0.0, clock_y + clock_h + 1.5, w, 28.0), 18.0, false, shadow_col.mul_alpha(t * 0.8), .Center)
+    pm.draw_text_ft(date_str, dms.ui.Rect.new(0.0, clock_y + clock_h, w, 28.0), 18.0, false, pal.on_surface_variant.mul_alpha(t * 0.92), .Center)
 
-    // 3. Centered Glass Login Card (responsive width clamped even on narrow <292px outputs!)
+    // 3. Centered Glass Login Card (responsive width + follows system panel_style & corner_radius!)
     let min_w = std.f32.min(260.0, std.f32.max(w - 16.0, 120.0))
     let card_w = std.f32.min(404.0, std.f32.max(w - 32.0, min_w))
     let card_h = 264.0f32
@@ -621,6 +665,7 @@ pub fn render_greeter_cached(
         card_w,
         card_h,
     )
+    let card_r = std.f32.clamp(app.cfg.theme.corner_radius + 10.0, 14.0, 28.0)
     let g_opts = dms.ui.PanelSurfaceOptions {
         style: app.cfg.theme.panel_style
         screen_x: card.x
@@ -629,8 +674,13 @@ pub fn render_greeter_cached(
         out_h: h
         alpha: t
         sample_existing: true
+        opacity: app.cfg.theme.glass_opacity
+        tint_mode: app.cfg.theme.glass_tint
+        blur: app.cfg.theme.glass_blur
+        rim_opacity: app.cfg.theme.glass_rim_opacity
+        shadow: app.cfg.theme.panel_shadow
     }
-    dms.ui.draw_panel_surface(mut pm, card, 26.0, pal, g_opts)
+    dms.ui.draw_panel_surface(mut pm, card, card_r, pal, g_opts)
 
     // 3a. User selector pill (inline <=23B str copy, zero Vec/Session cloning)
     let user_r = dms.ui.Rect.new(card.x + 22.0, card.y + 22.0, card.w - 44.0, 48.0)
@@ -657,9 +707,10 @@ pub fn render_greeter_cached(
     let sidx = if app.session_idx < app.sessions.len() { app.session_idx } else { 0 }
     let sname: str = if !app.sessions.is_empty() { app.sessions[sidx].name.clone() } else { "Niri (DMS-Blood)" }
     let sbadge: str = if !app.sessions.is_empty() { app.sessions[sidx].badge.clone() } else { "Blood Shell" }
-    pm.draw_text_ft(sname, dms.ui.Rect.new(sess_r.x + 40.0, sess_r.y, sess_r.w - 144.0, sess_r.h), 13.5, true, pal.on_surface, .Left)
     let badge_w = std.f32.max(dms.ui.measure_text_ft(sbadge, 10.5, true) + 16.0, 68.0)
     let badge_r = dms.ui.Rect.new(sess_r.right() - badge_w - 28.0, sess_r.center_y() - 11.0, badge_w, 22.0)
+    let sname_w = std.f32.max(badge_r.x - (sess_r.x + 40.0) - 8.0, 48.0)
+    pm.draw_text_ft(sname, dms.ui.Rect.new(sess_r.x + 40.0, sess_r.y, sname_w, sess_r.h), 13.5, true, pal.on_surface, .Left)
     pm.fill_rounded_rect_native(badge_r, 11.0, pal.primary_container)
     pm.draw_text_ft(sbadge, badge_r, 10.5, true, pal.on_primary_container, .Center)
     dms.ui.draw_icon(mut pm, .ChevronRight, dms.ui.Rect.new(sess_r.right() - 24.0, sess_r.center_y() - 7.0, 14.0, 14.0), pal.on_surface_variant)
@@ -702,8 +753,10 @@ pub fn render_greeter_cached(
     let fy = card.bottom() - 34.0
     dms.ui.draw_keycap_ft(mut pm, dms.ui.Rect.new(card.x + 26.0, fy, 28.0, 22.0), "F2", pal)
     pm.draw_text_ft("Session", dms.ui.Rect.new(card.x + 60.0, fy, 70.0, 22.0), 11.5, false, pal.on_surface_variant, .Left)
-    dms.ui.draw_keycap_ft(mut pm, dms.ui.Rect.new(card.x + 132.0, fy, 32.0, 22.0), "Tab", pal)
-    pm.draw_text_ft("User", dms.ui.Rect.new(card.x + 170.0, fy, 46.0, 22.0), 11.5, false, pal.on_surface_variant, .Left)
+    if card.w >= 340.0 {
+        dms.ui.draw_keycap_ft(mut pm, dms.ui.Rect.new(card.x + 132.0, fy, 32.0, 22.0), "Tab", pal)
+        pm.draw_text_ft("User", dms.ui.Rect.new(card.x + 170.0, fy, 46.0, 22.0), 11.5, false, pal.on_surface_variant, .Left)
+    }
     dms.ui.draw_keycap_ft(mut pm, dms.ui.Rect.new(card.right() - 106.0, fy, 24.0, 22.0), "↵", pal)
     pm.draw_text_ft("Sign In", dms.ui.Rect.new(card.right() - 76.0, fy, 54.0, 22.0), 11.5, false, pal.on_surface_variant, .Left)
 
@@ -721,10 +774,22 @@ pub fn render_greeter_cached(
             sess_r.w,
             menu_h,
         )
-        let mpal = pal.clone()
-        pal.mul_alpha_into(mt, mut mpal)
-        mpal.glass_surface = pal.surface_container_high.with_alpha(0.98 * mt)
-        dms.ui.draw_glass_panel_elevated(mut pm, menu_r, 18.0, mpal)
+        let menu_r_rad = std.f32.clamp(app.cfg.theme.corner_radius + 4.0, 12.0, 22.0)
+        let m_opts = dms.ui.PanelSurfaceOptions {
+            style: app.cfg.theme.panel_style
+            screen_x: menu_r.x
+            screen_y: menu_r.y
+            out_w: w
+            out_h: h
+            alpha: mt
+            sample_existing: true
+            opacity: app.cfg.theme.glass_opacity
+            tint_mode: app.cfg.theme.glass_tint
+            blur: app.cfg.theme.glass_blur
+            rim_opacity: app.cfg.theme.glass_rim_opacity
+            shadow: app.cfg.theme.panel_shadow
+        }
+        dms.ui.draw_panel_surface(mut pm, menu_r, menu_r_rad, pal, m_opts)
 
         for v in 0..vis_count {
             let idx = start_idx + v
@@ -739,8 +804,12 @@ pub fn render_greeter_cached(
                 pm.fill_rounded_rect_native(r, 12.0, pal.glass_row_hover.mul_alpha(mt))
             }
             let fg = if active { pal.on_primary_container.mul_alpha(mt) } else { pal.on_surface.mul_alpha(mt) }
-            pm.draw_text_ft(sess.name, dms.ui.Rect.new(r.x + 14.0, r.y, r.w - 108.0, r.h), 13.5, active, fg, .Left)
-            pm.draw_text_ft(sess.badge, dms.ui.Rect.new(r.right() - 94.0, r.y, 82.0, r.h), 11.0, false, pal.on_surface_variant.mul_alpha(mt), .Right)
+            let show_badge = menu_r.w >= 260.0
+            let name_w = if show_badge { std.f32.max(r.w - 108.0, 48.0) } else { std.f32.max(r.w - 28.0, 48.0) }
+            pm.draw_text_ft(sess.name, dms.ui.Rect.new(r.x + 14.0, r.y, name_w, r.h), 13.5, active, fg, .Left)
+            if show_badge {
+                pm.draw_text_ft(sess.badge, dms.ui.Rect.new(r.right() - 94.0, r.y, 82.0, r.h), 11.0, false, pal.on_surface_variant.mul_alpha(mt), .Right)
+            }
             hits.push(move sid, r)
         }
     }

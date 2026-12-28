@@ -94,6 +94,51 @@ pub fn PanelStyle.from_str(s: str) -> Option<PanelStyle> {
 }
 
 @derive(Copy, Eq, Show)
+pub enum NetworkStatsStyle {
+    Standard
+    Omarchy
+}
+
+pub fn NetworkStatsStyle.as_str(s: NetworkStatsStyle) -> str {
+    match s {
+        .Standard => "standard"
+        .Omarchy => "omarchy"
+    }
+}
+
+pub fn NetworkStatsStyle.from_str(s: str) -> Option<NetworkStatsStyle> {
+    match s {
+        "standard" | "default" | "cards" => .Some(.Standard)
+        "omarchy" | "compact" | "table" => .Some(.Omarchy)
+        _ => .None
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum BarIconColor {
+    Auto
+    White
+    Black
+}
+
+pub fn BarIconColor.as_str(c: BarIconColor) -> str {
+    match c {
+        .Auto => "auto"
+        .White => "white"
+        .Black => "black"
+    }
+}
+
+pub fn BarIconColor.from_str(s: str) -> Option<BarIconColor> {
+    match s {
+        "auto" | "default" => .Some(.Auto)
+        "white" | "light" => .Some(.White)
+        "black" | "dark" => .Some(.Black)
+        _ => .None
+    }
+}
+
+@derive(Copy, Eq, Show)
 pub enum BarStyle {
     Pill
     Flat
@@ -246,12 +291,69 @@ pub fn WallpaperFit.from_str(s: str) -> Option<WallpaperFit> {
     }
 }
 
+@derive(Copy, Eq, Show)
+pub enum GlassTintMode {
+    Neutral
+    Subtle
+    Accent
+}
+
+pub fn GlassTintMode.as_str(g: GlassTintMode) -> str {
+    match g {
+        .Neutral => "neutral"
+        .Subtle => "subtle"
+        .Accent => "accent"
+    }
+}
+
+pub fn GlassTintMode.from_str(s: str) -> Option<GlassTintMode> {
+    match s {
+        "neutral" => .Some(.Neutral)
+        "subtle" => .Some(.Subtle)
+        "accent" => .Some(.Accent)
+        _ => .None
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum GlassBlur {
+    Soft
+    Standard
+    Strong
+}
+
+pub fn GlassBlur.as_str(b: GlassBlur) -> str {
+    match b {
+        .Soft => "soft"
+        .Standard => "standard"
+        .Strong => "strong"
+    }
+}
+
+pub fn GlassBlur.from_str(s: str) -> Option<GlassBlur> {
+    match s {
+        "soft" => .Some(.Soft)
+        "standard" => .Some(.Standard)
+        "strong" => .Some(.Strong)
+        _ => .None
+    }
+}
+
+pub fn GlassBlur.level(b: GlassBlur) -> i32 {
+    match b {
+        .Soft => 0
+        .Standard => 1
+        .Strong => 2
+    }
+}
+
 @derive(Eq, Show)
 pub struct ThemeConfig {
     pub mode: ThemeMode = .Stock
     pub stock_name: str = "purple"
     pub custom_seed_hex: str = "#d0bcff"
     pub light_mode: bool = false
+    pub sync_app_colors: bool = false
     pub wallpaper_path: Option<str> = .None
     pub render_wallpaper: bool = true
     pub wallpaper_fit: WallpaperFit = .Cover
@@ -259,6 +361,11 @@ pub struct ThemeConfig {
     pub corner_radius: f32 = 14.0
     pub glass_opacity: f32 = 0.88
     pub panel_style: PanelStyle = .Frosted
+    pub glass_tint: GlassTintMode = .Neutral
+    pub glass_blur: GlassBlur = .Standard
+    pub glass_rim_opacity: f32 = 0.55
+    pub panel_shadow: bool = true
+    pub network_stats_style: NetworkStatsStyle = .Standard
     pub font_family: str = "Auto"
     pub font_mono: str = "Auto"
     pub font_scale: f32 = 1.0
@@ -302,6 +409,7 @@ pub fn AnimationConfig.apply_preset(mut config: AnimationConfig, preset: Animati
 @derive(Copy, Eq, Show)
 pub enum WorkspaceLabelMode {
     Numbers
+    Roman
     Name
     None
 }
@@ -309,6 +417,7 @@ pub enum WorkspaceLabelMode {
 pub fn WorkspaceLabelMode.as_str(m: WorkspaceLabelMode) -> str {
     match m {
         .Numbers => "numbers"
+        .Roman => "roman"
         .Name => "name"
         .None => "none"
     }
@@ -317,8 +426,60 @@ pub fn WorkspaceLabelMode.as_str(m: WorkspaceLabelMode) -> str {
 pub fn WorkspaceLabelMode.from_str(s: str) -> Option<WorkspaceLabelMode> {
     match s {
         "numbers" => .Some(.Numbers)
+        "roman" => .Some(.Roman)
         "name" => .Some(.Name)
         "none" => .Some(.None)
+        _ => .None
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum WorkspaceActiveStyle {
+    Filled
+    Soft
+    Outline
+    Underline
+}
+
+pub fn WorkspaceActiveStyle.as_str(s: WorkspaceActiveStyle) -> str {
+    match s {
+        .Filled => "filled"
+        .Soft => "soft"
+        .Outline => "outline"
+        .Underline => "underline"
+    }
+}
+
+pub fn WorkspaceActiveStyle.from_str(s: str) -> Option<WorkspaceActiveStyle> {
+    match s {
+        "filled" => .Some(.Filled)
+        "soft" => .Some(.Soft)
+        "outline" => .Some(.Outline)
+        "underline" => .Some(.Underline)
+        _ => .None
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum WorkspaceShape {
+    Pill
+    Rounded
+    Square
+}
+
+pub fn WorkspaceShape.as_str(s: WorkspaceShape) -> str {
+    match s {
+        .Pill => "pill"
+        .Rounded => "rounded"
+        .Square => "square"
+    }
+}
+
+pub fn WorkspaceShape.from_str(s: str) -> Option<WorkspaceShape> {
+    match s {
+        "pill" => .Some(.Pill)
+        "rounded" => .Some(.Rounded)
+        "square" => .Some(.Square)
         _ => .None
     }
 }
@@ -333,6 +494,9 @@ pub struct BarConfig {
     pub show_workspaces: bool = true
     pub workspace_style: WorkspaceIndicatorStyle = .Pills
     pub workspace_label_mode: WorkspaceLabelMode = .Numbers
+    pub workspace_active_style: WorkspaceActiveStyle = .Filled
+    pub workspace_shape: WorkspaceShape = .Pill
+    pub workspace_container: bool = false
     pub workspace_hide_empty: bool = false
     pub workspace_show_icons: bool = false
     pub workspace_show_count: bool = false
@@ -358,6 +522,7 @@ pub struct BarConfig {
     pub show_power: bool = true
     pub show_labels: bool = true
     pub bare_items: bool = false
+    pub icon_color: BarIconColor = .Auto
     pub clock_mono: bool = false
     pub show_theme_toggle: bool = false
     pub use_12h_clock: bool = false
@@ -629,6 +794,7 @@ priv fn clamp_u64(val: u64, lo: u64, hi: u64) -> u64 {
 pub fn DmsConfig.sanitize(mut config: DmsConfig) {
     config.theme.corner_radius = clamp_finite(config.theme.corner_radius, 0.0, 28.0, 14.0)
     config.theme.glass_opacity = clamp_finite(config.theme.glass_opacity, 0.45, 1.0, 0.88)
+    config.theme.glass_rim_opacity = clamp_finite(config.theme.glass_rim_opacity, 0.0, 1.0, 0.55)
     config.theme.font_scale = clamp_finite(config.theme.font_scale, 0.75, 2.0, 1.0)
     config.theme.scale_override = match config.theme.scale_override {
         .Some(s) => {
@@ -728,6 +894,7 @@ pub fn DmsConfig.to_toml(config: DmsConfig) -> str {
     push_kv_str(mut out, "stock_name", config.theme.stock_name)
     push_kv_str(mut out, "custom_seed_hex", config.theme.custom_seed_hex)
     push_kv_bool(mut out, "light_mode", config.theme.light_mode)
+    push_kv_bool(mut out, "sync_app_colors", config.theme.sync_app_colors)
     if config.theme.wallpaper_path is .Some(wp) {
         push_kv_str(mut out, "wallpaper_path", wp)
     }
@@ -739,6 +906,11 @@ pub fn DmsConfig.to_toml(config: DmsConfig) -> str {
     push_kv_f32(mut out, "corner_radius", config.theme.corner_radius)
     push_kv_f32(mut out, "glass_opacity", config.theme.glass_opacity)
     push_kv_str(mut out, "panel_style", config.theme.panel_style.as_str())
+    push_kv_str(mut out, "glass_tint", config.theme.glass_tint.as_str())
+    push_kv_str(mut out, "glass_blur", config.theme.glass_blur.as_str())
+    push_kv_f32(mut out, "glass_rim_opacity", config.theme.glass_rim_opacity)
+    push_kv_bool(mut out, "panel_shadow", config.theme.panel_shadow)
+    push_kv_str(mut out, "network_stats_style", config.theme.network_stats_style.as_str())
     push_kv_str(mut out, "font_family", config.theme.font_family)
     push_kv_str(mut out, "font_mono", config.theme.font_mono)
     push_kv_f32(mut out, "font_scale", config.theme.font_scale)
@@ -762,6 +934,9 @@ pub fn DmsConfig.to_toml(config: DmsConfig) -> str {
     push_kv_bool(mut out, "show_workspaces", config.bar.show_workspaces)
     push_kv_str(mut out, "workspace_style", config.bar.workspace_style.as_str())
     push_kv_str(mut out, "workspace_label_mode", config.bar.workspace_label_mode.as_str())
+    push_kv_str(mut out, "workspace_active_style", config.bar.workspace_active_style.as_str())
+    push_kv_str(mut out, "workspace_shape", config.bar.workspace_shape.as_str())
+    push_kv_bool(mut out, "workspace_container", config.bar.workspace_container)
     push_kv_bool(mut out, "workspace_hide_empty", config.bar.workspace_hide_empty)
     push_kv_bool(mut out, "workspace_show_icons", config.bar.workspace_show_icons)
     push_kv_bool(mut out, "workspace_show_count", config.bar.workspace_show_count)
@@ -787,6 +962,7 @@ pub fn DmsConfig.to_toml(config: DmsConfig) -> str {
     push_kv_bool(mut out, "show_power", config.bar.show_power)
     push_kv_bool(mut out, "show_labels", config.bar.show_labels)
     push_kv_bool(mut out, "bare_items", config.bar.bare_items)
+    push_kv_str(mut out, "icon_color", config.bar.icon_color.as_str())
     push_kv_bool(mut out, "clock_mono", config.bar.clock_mono)
     push_kv_bool(mut out, "show_theme_toggle", config.bar.show_theme_toggle)
     push_kv_bool(mut out, "use_12h_clock", config.bar.use_12h_clock)
@@ -930,6 +1106,7 @@ pub fn DmsConfig.from_toml_with_base(text: str, move base: DmsConfig) -> DmsConf
         if t.get("stock_name") is .Some(v) { cfg.theme.stock_name = expect_str(v, "theme.stock_name")? }
         if t.get("custom_seed_hex") is .Some(v) { cfg.theme.custom_seed_hex = expect_str(v, "theme.custom_seed_hex")? }
         if t.get("light_mode") is .Some(v) { cfg.theme.light_mode = expect_bool(v, "theme.light_mode")? }
+        if t.get("sync_app_colors") is .Some(v) { cfg.theme.sync_app_colors = expect_bool(v, "theme.sync_app_colors")? }
         if t.get("wallpaper_path") is .Some(v) {
             let wp = expect_str(v, "theme.wallpaper_path")?
             cfg.theme.wallpaper_path = if wp.is_empty() { .None } else { .Some(move wp) }
@@ -951,6 +1128,29 @@ pub fn DmsConfig.from_toml_with_base(text: str, move base: DmsConfig) -> DmsConf
                 fail ConfigParseError { line: 0, message: "theme.panel_style: unknown value '${s}'" }
             }
             cfg.theme.panel_style = ps
+        }
+        if t.get("glass_tint") is .Some(v) {
+            let s = expect_str(v, "theme.glass_tint")?
+            let .Some(gt) = GlassTintMode.from_str(s) else {
+                fail ConfigParseError { line: 0, message: "theme.glass_tint: unknown value '${s}'" }
+            }
+            cfg.theme.glass_tint = gt
+        }
+        if t.get("glass_blur") is .Some(v) {
+            let s = expect_str(v, "theme.glass_blur")?
+            let .Some(gb) = GlassBlur.from_str(s) else {
+                fail ConfigParseError { line: 0, message: "theme.glass_blur: unknown value '${s}'" }
+            }
+            cfg.theme.glass_blur = gb
+        }
+        if t.get("glass_rim_opacity") is .Some(v) { cfg.theme.glass_rim_opacity = expect_f32(v, "theme.glass_rim_opacity")? }
+        if t.get("panel_shadow") is .Some(v) { cfg.theme.panel_shadow = expect_bool(v, "theme.panel_shadow")? }
+        if t.get("network_stats_style") is .Some(v) {
+            let s = expect_str(v, "theme.network_stats_style")?
+            let .Some(ns) = NetworkStatsStyle.from_str(s) else {
+                fail ConfigParseError { line: 0, message: "theme.network_stats_style: unknown value '${s}'" }
+            }
+            cfg.theme.network_stats_style = ns
         }
         if t.get("font_family") is .Some(v) { cfg.theme.font_family = expect_str(v, "theme.font_family")? }
         if t.get("font_mono") is .Some(v) { cfg.theme.font_mono = expect_str(v, "theme.font_mono")? }
@@ -1011,6 +1211,21 @@ pub fn DmsConfig.from_toml_with_base(text: str, move base: DmsConfig) -> DmsConf
             }
             cfg.bar.workspace_label_mode = lm
         }
+        if b.get("workspace_active_style") is .Some(v) {
+            let s = expect_str(v, "bar.workspace_active_style")?
+            let .Some(as_) = WorkspaceActiveStyle.from_str(s) else {
+                fail ConfigParseError { line: 0, message: "bar.workspace_active_style: unknown value '${s}'" }
+            }
+            cfg.bar.workspace_active_style = as_
+        }
+        if b.get("workspace_shape") is .Some(v) {
+            let s = expect_str(v, "bar.workspace_shape")?
+            let .Some(sh_) = WorkspaceShape.from_str(s) else {
+                fail ConfigParseError { line: 0, message: "bar.workspace_shape: unknown value '${s}'" }
+            }
+            cfg.bar.workspace_shape = sh_
+        }
+        if b.get("workspace_container") is .Some(v) { cfg.bar.workspace_container = expect_bool(v, "bar.workspace_container")? }
         if b.get("workspace_hide_empty") is .Some(v) { cfg.bar.workspace_hide_empty = expect_bool(v, "bar.workspace_hide_empty")? }
         if b.get("workspace_show_icons") is .Some(v) { cfg.bar.workspace_show_icons = expect_bool(v, "bar.workspace_show_icons")? }
         if b.get("workspace_show_count") is .Some(v) { cfg.bar.workspace_show_count = expect_bool(v, "bar.workspace_show_count")? }
@@ -1042,6 +1257,13 @@ pub fn DmsConfig.from_toml_with_base(text: str, move base: DmsConfig) -> DmsConf
         if b.get("show_power") is .Some(v) { cfg.bar.show_power = expect_bool(v, "bar.show_power")? }
         if b.get("show_labels") is .Some(v) { cfg.bar.show_labels = expect_bool(v, "bar.show_labels")? }
         if b.get("bare_items") is .Some(v) { cfg.bar.bare_items = expect_bool(v, "bar.bare_items")? }
+        if b.get("icon_color") is .Some(v) {
+            let raw = expect_str(v, "bar.icon_color")?
+            let .Some(ic) = BarIconColor.from_str(raw) else {
+                fail ConfigParseError { line: 0, message: "bar.icon_color: unknown value '${raw}'" }
+            }
+            cfg.bar.icon_color = ic
+        }
         if b.get("clock_mono") is .Some(v) { cfg.bar.clock_mono = expect_bool(v, "bar.clock_mono")? }
         if b.get("show_theme_toggle") is .Some(v) { cfg.bar.show_theme_toggle = expect_bool(v, "bar.show_theme_toggle")? }
         let clock_flags_changed = false
@@ -1194,6 +1416,18 @@ pub struct GreeterSyncState {
     pub light_mode: bool = false
     pub panel_style: str = "frosted"
     pub scale_override: Option<f32> = .None
+    pub glass_opacity: Option<f32> = .None
+    pub glass_tint: Option<str> = .None
+    pub glass_blur: Option<str> = .None
+    pub glass_rim_opacity: Option<f32> = .None
+    pub panel_shadow: Option<bool> = .None
+    pub corner_radius: Option<f32> = .None
+    pub wallpaper_fit: Option<str> = .None
+    pub render_wallpaper: Option<bool> = .None
+    pub font_family: Option<str> = .None
+    pub font_mono: Option<str> = .None
+    pub font_scale: Option<f32> = .None
+    pub use_12h_clock: Option<bool> = .None
 }
 
 pub fn GreeterSyncState.from_config(config: DmsConfig) -> GreeterSyncState {
@@ -1205,6 +1439,18 @@ pub fn GreeterSyncState.from_config(config: DmsConfig) -> GreeterSyncState {
         light_mode: config.theme.light_mode
         panel_style: config.theme.panel_style.as_str()
         scale_override: config.theme.scale_override
+        glass_opacity: .Some(config.theme.glass_opacity)
+        glass_tint: .Some(config.theme.glass_tint.as_str())
+        glass_blur: .Some(config.theme.glass_blur.as_str())
+        glass_rim_opacity: .Some(config.theme.glass_rim_opacity)
+        panel_shadow: .Some(config.theme.panel_shadow)
+        corner_radius: .Some(config.theme.corner_radius)
+        wallpaper_fit: .Some(config.theme.wallpaper_fit.as_str())
+        render_wallpaper: .Some(config.theme.render_wallpaper)
+        font_family: .Some(config.theme.font_family.clone())
+        font_mono: .Some(config.theme.font_mono.clone())
+        font_scale: .Some(config.theme.font_scale)
+        use_12h_clock: .Some(config.bar.use_12h_clock)
     }
 }
 
@@ -1249,6 +1495,47 @@ priv fn load_sync_toml(path: str) -> Option<GreeterSyncState> needs { std.sys.Fs
     }
     if doc.get("scale_override") is .Some(val) {
         if val is .Float { v } { state.scale_override = .Some(v.to_f32()) }
+        else if val is .Int { v } { state.scale_override = .Some(v.to_f32()) }
+    }
+    if doc.get("glass_opacity") is .Some(val) {
+        if val is .Float { v } { state.glass_opacity = .Some(v.to_f32()) }
+        else if val is .Int { v } { state.glass_opacity = .Some(v.to_f32()) }
+    }
+    if doc.get("glass_tint") is .Some(val) {
+        if val is .Str { v } { state.glass_tint = .Some(v.clone()) }
+    }
+    if doc.get("glass_blur") is .Some(val) {
+        if val is .Str { v } { state.glass_blur = .Some(v.clone()) }
+    }
+    if doc.get("glass_rim_opacity") is .Some(val) {
+        if val is .Float { v } { state.glass_rim_opacity = .Some(v.to_f32()) }
+        else if val is .Int { v } { state.glass_rim_opacity = .Some(v.to_f32()) }
+    }
+    if doc.get("panel_shadow") is .Some(val) {
+        if val is .Bool { v } { state.panel_shadow = .Some(v) }
+    }
+    if doc.get("corner_radius") is .Some(val) {
+        if val is .Float { v } { state.corner_radius = .Some(v.to_f32()) }
+        else if val is .Int { v } { state.corner_radius = .Some(v.to_f32()) }
+    }
+    if doc.get("wallpaper_fit") is .Some(val) {
+        if val is .Str { v } { state.wallpaper_fit = .Some(v.clone()) }
+    }
+    if doc.get("render_wallpaper") is .Some(val) {
+        if val is .Bool { v } { state.render_wallpaper = .Some(v) }
+    }
+    if doc.get("font_family") is .Some(val) {
+        if val is .Str { v } { state.font_family = .Some(v.clone()) }
+    }
+    if doc.get("font_mono") is .Some(val) {
+        if val is .Str { v } { state.font_mono = .Some(v.clone()) }
+    }
+    if doc.get("font_scale") is .Some(val) {
+        if val is .Float { v } { state.font_scale = .Some(v.to_f32()) }
+        else if val is .Int { v } { state.font_scale = .Some(v.to_f32()) }
+    }
+    if doc.get("use_12h_clock") is .Some(val) {
+        if val is .Bool { v } { state.use_12h_clock = .Some(v) }
     }
     .Some(move state)
 }

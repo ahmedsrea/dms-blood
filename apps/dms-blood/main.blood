@@ -483,6 +483,8 @@ priv fn apply_probe_results(mut sh: DmsShell) -> ActionDirty needs { std.sys.Fs,
     let nm_act = dms.services.read_probe_field(5, 512)
     let nm_wifi = dms.services.read_probe_field(6, 16384)
     let clip = dms.services.read_probe_field(7, 1024)
+    let net_ipv4 = dms.services.read_probe_field(8, 64)
+    let net_ping = dms.services.read_probe_field(9, 64)
     dms.services.consume_system_probe()
 
     if !sink_out.is_empty() {
@@ -565,7 +567,37 @@ priv fn apply_probe_results(mut sh: DmsShell) -> ActionDirty needs { std.sys.Fs,
             d.pop = true
         }
     }
+    if net_ipv4 != sh.net.ipv4 {
+        sh.net.ipv4 = move net_ipv4
+        d.pop = true
+    }
     if wifi_scanned {
+        if sh.net.ipv4.is_empty() {
+        sh.net.ping_ms = -1
+        sh.net.packet_loss_pct = -1
+    } else if !net_ping.is_empty() {
+            let colon = try { net_ping.find(":")? } catch { NotFound => net_ping.len() }
+            if colon < net_ping.len() {
+                let ms_v: view str = net_ping[0..colon]
+                let ms_t = ms_v.trim()
+                if !ms_t.is_empty() {
+                    if (try std.num.parse_u32(ms_t)).ok() is .Some(ms_val) {
+                        sh.net.ping_ms = ms_val.to_i32()
+                    }
+                } else {
+                    sh.net.ping_ms = -1
+                }
+                let ls_v: view str = net_ping[colon + 1..]
+                let ls_t = ls_v.trim()
+                if !ls_t.is_empty() {
+                    if (try std.num.parse_u32(ls_t)).ok() is .Some(ls_val) {
+                        sh.net.packet_loss_pct = ls_val.to_i32()
+                    }
+                } else {
+                    sh.net.packet_loss_pct = -1
+                }
+            }
+        }
         let list = dms.services.parse_nmcli_wifi_list(nm_wifi)
         let active_ssid: str = ""
         let active_sig: u8 = 0
@@ -876,8 +908,9 @@ priv fn run_live_wayland_shell(
     let last_thumb_seq: u32 = dms.ui.thumb_ready_seq()
     let last_synced_light_mode = sh.cfg.theme.light_mode
     let last_synced_primary = sh.palette.primary
+    let last_synced_app_colors = sh.cfg.theme.sync_app_colors
     if !sh.preview_mode {
-        dms.services.sync_system_color_scheme(sh.palette, last_synced_light_mode)
+        dms.services.sync_system_color_scheme(sh.palette, dms.services.SystemColorSyncOptions { light_mode: last_synced_light_mode, sync_app_colors: last_synced_app_colors })
         dms.services.boost_self_cgroup_priority()
     }
     dms.ui.perf_log("startup: use_layer=${use_layer} out=${out_w}x${out_h} out_scale=${out_scale} panel_style=${sh.cfg.theme.panel_style}")
@@ -904,7 +937,9 @@ priv fn run_live_wayland_shell(
 
     while !sh.quit_requested {
         let now_ns = std.perf.now_ns()
-        let dt_raw = (now_ns - last_ns).to_f64() / 1_000_000_000.0
+        let elapsed_ns: u64 = if now_ns >= last_ns { now_ns - last_ns } else { 0u64 }
+        let dt_raw = elapsed_ns.to_f64() / 1_000_000_000.0
+        let elapsed_ms: u64 = elapsed_ns / 1_000_000u64
         last_ns = now_ns
         let dt_sec = std.f32.clamp(dt_raw.to_f32(), 0.001, 0.05)
 
@@ -1102,10 +1137,15 @@ priv fn run_live_wayland_shell(
             last_net_status_seq = sh.net_status_seq
             net_status_deadline_ns = if sh.net.status_msg is .Some(_) { now_ns + 5_000_000_000u64 } else { 0u64 }
         }
-        if !sh.preview_mode && (sh.cfg.theme.light_mode != last_synced_light_mode || sh.palette.primary != last_synced_primary) {
+        if !sh.preview_mode
+            && (sh.cfg.theme.light_mode != last_synced_light_mode
+                || sh.cfg.theme.sync_app_colors != last_synced_app_colors
+                || (sh.cfg.theme.sync_app_colors && sh.palette.primary != last_synced_primary))
+        {
             last_synced_light_mode = sh.cfg.theme.light_mode
             last_synced_primary = sh.palette.primary
-            dms.services.sync_system_color_scheme(sh.palette, last_synced_light_mode)
+            last_synced_app_colors = sh.cfg.theme.sync_app_colors
+            dms.services.sync_system_color_scheme(sh.palette, dms.services.SystemColorSyncOptions { light_mode: last_synced_light_mode, sync_app_colors: last_synced_app_colors })
         }
         if act_d.bar { dirty_main = true }
         if act_d.pop { dirty_pop = true }
@@ -1150,7 +1190,7 @@ priv fn run_live_wayland_shell(
             dms.ui.trim_heap_memory()
         }
 
-        let tick = sh.tick(dt_sec)
+        let tick = sh.tick_with_elapsed(dt_sec, elapsed_ms)
         if tick.any_animating() {
             last_active_ns = now_ns
             if use_layer {
@@ -1192,14 +1232,14 @@ priv fn run_live_wayland_shell(
                 if pop_slot >= 0 {
                     dms.wayland.NativeWl.close_slot(pop_slot)
                     pop_slot = -1
-                    pop_pm.resize(0, 0)
-                    pop_cache_pm.resize(0, 0)
                     pop_cache_valid = false
                     pop_hits.clear()
                     pop_w = 0
                     pop_h = 0
-                    dms.wayland.NativeWl.trim_all_idle_shm()
-                    dms.ui.trim_heap_memory()
+                    if sh.active_popout == .None {
+                        pop_pm.resize(0, 0)
+                        pop_cache_pm.resize(0, 0)
+                    }
                 }
                 if backdrop_slot >= 0 {
                     dms.wayland.NativeWl.close_slot(backdrop_slot)
@@ -1213,15 +1253,18 @@ priv fn run_live_wayland_shell(
                         sh.uptime_text = dms.services.read_uptime_short()
                         sh.battery = dms.services.read_battery()
                     }
-                    if (pop_kind is .ControlCenter || pop_kind is .AudioPanel || pop_kind is .NetworkPanel || pop_kind is .Clipboard || pop_kind is .Launcher) && !probe_active {
+                    if pop_kind is .NetworkPanel {
                         let _ = dms.services.sample_network_traffic(mut sh.net, now_ns)
+                    }
+                    if (pop_kind is .ControlCenter || pop_kind is .AudioPanel || pop_kind is .NetworkPanel || pop_kind is .Clipboard || pop_kind is .Launcher) && !probe_active {
                         probe_active = dms.services.start_system_probe_async(dms.services.ProbeRequest {
                             wifi_scan: pop_kind is .NetworkPanel
                             clipboard: (pop_kind is .Clipboard || pop_kind is .Launcher)
                         })
                     }
                     // Open 4-byte transparent click-outside dismissal shield on Layer.Top (always below Overlay pop_slot!)
-                    if !(pop_kind is .PolkitDialog) {
+                    // Skip for PolkitDialog and Settings (Settings opens as a regular xdg-shell toplevel window).
+                    if !(pop_kind is .PolkitDialog || pop_kind is .Settings) {
                         backdrop_slot = dms.wayland.NativeWl.open_layer(
                             "dms-click-shield",
                             dms.wayland.layer_code(.Top),
@@ -1245,13 +1288,12 @@ priv fn run_live_wayland_shell(
                     let sh_h = ph
                     let anchor = match pop_kind {
                         .ControlCenter | .AudioPanel | .NetworkPanel | .BatteryPanel | .Notifications | .Clipboard | .TrayMenu => dms.wayland.Anchor { top: true, right: true }
-                        .WallpaperPicker => dms.wayland.Anchor { top: true, left: true }
                         .Calendar | .Launcher => dms.wayland.Anchor { top: true }
                         _ => dms.wayland.Anchor {}
                     }
                     let bar_excl = sh.cfg.bar.effective_surface_height().to_i32()
                     let m_top: i32 = match pop_kind {
-                        .ControlCenter | .AudioPanel | .NetworkPanel | .BatteryPanel | .Notifications | .Calendar | .Clipboard | .WallpaperPicker | .TrayMenu => bar_excl + 6
+                        .ControlCenter | .AudioPanel | .NetworkPanel | .BatteryPanel | .Notifications | .Calendar | .Clipboard | .TrayMenu => bar_excl + 6
                         .Launcher => sh.cfg.launcher.top_offset
                         _ => 0
                     }
@@ -1266,26 +1308,44 @@ priv fn run_live_wayland_shell(
                         .TrayMenu => tray_m_right
                         _ => 0
                     }
-                    let m_left: i32 = match pop_kind {
-                        .WallpaperPicker => 12
-                        _ => 0
+                    let m_left: i32 = 0
+                    pop_slot = if pop_kind is .Settings {
+                        dms.wayland.NativeWl.open_xdg_app("DMS Settings", "dms-blood-settings", sw, sh_h, 0)
+                    } else {
+                        dms.wayland.NativeWl.open_layer(
+                            "dms-panel",
+                            dms.wayland.layer_code(.Overlay),
+                            dms.wayland.anchor_bits(anchor),
+                            sw,
+                            sh_h,
+                            -1,
+                            dms.wayland.keyboard_code(.Exclusive),
+                            m_top, m_right, 0, m_left,
+                        )
                     }
-                    pop_slot = dms.wayland.NativeWl.open_layer(
-                        "dms-panel",
-                        dms.wayland.layer_code(.Overlay),
-                        dms.wayland.anchor_bits(anchor),
-                        sw,
-                        sh_h,
-                        -1,
-                        dms.wayland.keyboard_code(.Exclusive),
-                        m_top, m_right, 0, m_left,
-                    )
                     if pop_slot >= 0 {
                         pop_w = sw
                         pop_h = sh_h
-                        dms.wayland.NativeWl.set_input_region(pop_slot, 0, 0, pw.to_i32(), ph.to_i32())
-                        dirty_pop = true
-                        pop_cache_valid = false
+                        if !(pop_kind is .Settings) {
+                            dms.wayland.NativeWl.set_input_region(pop_slot, 0, 0, pw.to_i32(), ph.to_i32())
+                            // Pre-render pop_cache_pm immediately while waiting for compositor .Configure
+                            // so frame 1 commits with zero rasterization hitch the instant .Configure arrives!
+                            let pre_dpr = slot_dpr(pop_slot, sh.cfg)
+                            let pre_inner = dms.ui.Rect.new(0.0, 0.0, pw.to_f32(), ph.to_f32())
+                            let saved_sp = sh.popout_spring.value
+                            sh.popout_spring.value = 1.0
+                            pop_cache_pm.resize_scaled(sw, sh_h, pre_dpr)
+                            pop_hits.clear()
+                            pop_cache_pm.clear_native(dms.core.COLOR_TRANSPARENT)
+                            render_popout_into_rect(mut pop_cache_pm, mut pop_hits, mut sh, pre_inner, now)
+                            sh.popout_spring.value = saved_sp
+                            pop_cache_valid = true
+                            dirty_pop = false
+                            dirty_pop_anim = true
+                        } else {
+                            dirty_pop = true
+                            pop_cache_valid = false
+                        }
                         last_active_ns = now_ns
                     }
                 }
@@ -1543,7 +1603,7 @@ priv fn run_live_wayland_shell(
                 if dirty_pop {
                     pop_cache_valid = false
                 }
-                if tick.any_animating() {
+                if tick.any_animating() && !(pop_kind is .Settings) {
                     if !pop_cache_valid {
                         let saved_sp = sh.popout_spring.value
                         sh.popout_spring.value = 1.0
@@ -1665,7 +1725,8 @@ priv fn run_live_wayland_shell(
                 let lhits = dms.ui.HitMap.new()
                 render_lock_screen_cached(mut lock_pm, mut bg, mut lhits, sh, now)
                 lock_hits_map.insert(lock_slot, move lhits)
-                if dms.wayland.NativeWl.commit_pixels_scaled(lock_slot, lock_pm.pixels.view_of(), lock_pm.phys_w, lock_pm.phys_h, lock_pm.width, lock_pm.height, 0) == 0 {
+                let wf_l: i32 = if tick.lock { 1 } else { 0 }
+                if dms.wayland.NativeWl.commit_pixels_scaled(lock_slot, lock_pm.pixels.view_of(), lock_pm.phys_w, lock_pm.phys_h, lock_pm.width, lock_pm.height, wf_l) == 0 {
                     dirty_lock = false
                 }
             }
@@ -1688,11 +1749,11 @@ priv fn run_live_wayland_shell(
             sh.invalidate_launcher_cache()
         }
 
-        // Delayed idle memory reclaim (2s grace period avoids alloc churn during hover/typing/scroll!)
+        // Delayed idle memory reclaim (30s grace keeps popout buffers warm across clicks while still reclaiming at idle!)
         let anim_now = tick.any_animating() || wp_trans_active
         let has_alloc = main_pm.width > 0 || pop_pm.width > 0 || pop_cache_pm.width > 0 || osd_pm.width > 0
             || toast_pm.width > 0 || tip_pm.width > 0 || (!sh.locked && lock_pm.width > 0)
-        if !anim_now && has_alloc && now_ns >= last_active_ns + 2_000_000_000u64 {
+        if !anim_now && has_alloc && now_ns >= last_active_ns + 30_000_000_000u64 {
             main_pm.resize(0, 0)
             pop_pm.resize(0, 0)
             pop_cache_pm.resize(0, 0)
@@ -1703,6 +1764,7 @@ priv fn run_live_wayland_shell(
             if !sh.locked { lock_pm.resize(0, 0) }
             dms.wayland.NativeWl.trim_all_idle_shm()
             dms.ui.trim_heap_memory()
+            has_alloc = false
         }
 
         // Compute exact minimum wake timeout across ALL active deadlines -> 0.00% idle CPU & ZERO polling!
@@ -1711,7 +1773,9 @@ priv fn run_live_wayland_shell(
         if anim_now {
             timeout = 16
         } else {
-            if sh.pam_gen > 0 || ((sh.active_popout is .WallpaperPicker || sh.active_popout is .Settings || sh.active_popout is .Clipboard || sh.active_popout is .Launcher) && dms.ui.thumbs_pending()) {
+            if sh.pam_gen > 0 {
+                if 12 < timeout { timeout = 12 }
+            } else if (sh.active_popout is .WallpaperPicker || sh.active_popout is .Settings || sh.active_popout is .Clipboard || sh.active_popout is .Launcher) && dms.ui.thumbs_pending() {
                 if 25 < timeout { timeout = 25 }
             }
             if !pending_ipc.is_empty() || pending_paste_ns > 0 {
@@ -1740,8 +1804,8 @@ priv fn run_live_wayland_shell(
             } else { 50 }
             if sys_rem < timeout { timeout = if sys_rem < 50 { 50 } else { sys_rem } }
             if has_alloc {
-                let grace_rem = if last_active_ns + 2_000_000_000u64 > now_ns {
-                    ((last_active_ns + 2_000_000_000u64 - now_ns) / 1_000_000u64).to_i32()
+                let grace_rem = if last_active_ns + 30_000_000_000u64 > now_ns {
+                    ((last_active_ns + 30_000_000_000u64 - now_ns) / 1_000_000u64).to_i32()
                 } else { 10 }
                 if grace_rem < timeout { timeout = if grace_rem < 10 { 10 } else { grace_rem } }
             }
@@ -1760,6 +1824,12 @@ priv fn run_live_wayland_shell(
         if ready < 0 {
             break
         }
+        // Account for poll sleep time on already-active OSD/toast timers BEFORE handling new IPC/key events,
+        // so a freshly triggered brightness/volume OSD after long idle gets its full configured timeout.
+        let wake_ns = std.perf.now_ns()
+        let sleep_ms: u64 = if wake_ns >= last_ns { (wake_ns - last_ns) / 1_000_000u64 } else { 0u64 }
+        sh.advance_timers(sleep_ms)
+        last_ns = wake_ns
         if (ready & 16) != 0 && tray_fd >= 0 {
             dms.services.SysNative.tray_drain_eventfd()
         }
@@ -1883,7 +1953,7 @@ priv fn run_live_wayland_shell(
                         } else if slot == pop_slot {
                             pop_w = width
                             pop_h = height
-                            if width > pop_pad * 2 && height > pop_pad * 2 {
+                            if !(pop_kind is .Settings) && width > pop_pad * 2 && height > pop_pad * 2 {
                                 dms.wayland.NativeWl.set_input_region(pop_slot, pop_pad.to_i32(), pop_pad.to_i32(), (width - pop_pad * 2).to_i32(), (height - pop_pad * 2).to_i32())
                             }
                             dirty_pop = true
@@ -1922,6 +1992,8 @@ priv fn run_live_wayland_shell(
                     } else if slot == main_slot {
                         if sh.handle_pointer_motion(main_hits, x, y) { dirty_main = true }
                     }
+                    let on_noninteractive = use_layer && (slot == backdrop_slot || slot == osd_slot || slot == tip_slot)
+                    dms.wayland.NativeWl.set_cursor_shape(if !on_noninteractive && sh.hovered is .Some(_) { 4 } else { 1 })
                 }
                 .PointerLeave { slot } => {
                     if sh.handle_pointer_leave() {
@@ -1988,6 +2060,7 @@ priv fn run_live_wayland_shell(
                         } else {
                             sh.handle_pointer_release()
                         }
+                        dms.wayland.NativeWl.set_cursor_shape(if sh.hovered is .Some(_) { 4 } else { 1 })
                     }
                 }
                 .PointerScroll { slot, delta, axis } => {
@@ -2033,9 +2106,16 @@ priv fn run_live_wayland_shell(
                         sh.confirm_session_lock()
                         dirty_lock = true
                     } else {
+                        if sh.pam_gen > 0 {
+                            dms.services.cancel_pam_verify_async(sh.pam_gen)
+                        }
                         sh.locked = false
                         sh.lock_pending = false
+                        sh.lock_unlocking = false
                         sh.lock_verifying = false
+                        sh.lock_password = ""
+                        sh.lock_spring.snap(0.0)
+                        sh.lock_shake.snap(0.0)
                         sh.pam_gen = 0
                         sh.pam_owner = .None
                         lock_slot = -1

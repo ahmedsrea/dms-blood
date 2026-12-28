@@ -86,6 +86,32 @@ pub struct PanelSurfaceOptions {
     pub out_h: f32 = 720.0
     pub alpha: f32 = 1.0
     pub sample_existing: bool = true
+    pub opacity: f32 = 0.88
+    pub tint_mode: dms.core.GlassTintMode = .Neutral
+    pub blur: dms.core.GlassBlur = .Standard
+    pub rim_opacity: f32 = 0.55
+    pub shadow: bool = true
+}
+
+priv fn glass_base_tint(palette: dms.core.ThemePalette, mode: dms.core.GlassTintMode) -> dms.core.Color {
+    let neutral = if palette.is_light {
+        dms.core.Color.rgb(252, 252, 254)
+    } else {
+        dms.core.Color.rgb(20, 21, 24)
+    }
+    match mode {
+        .Neutral => neutral
+        .Subtle => neutral.lerp(if palette.is_light { palette.surface_container_low } else { palette.surface_container_low }, 0.35).lerp(palette.primary, if palette.is_light { 0.04 } else { 0.05 })
+        .Accent => neutral.lerp(palette.primary_container, if palette.is_light { 0.24 } else { 0.22 })
+    }
+}
+
+priv fn glass_tint_strength(mode: dms.core.GlassTintMode) -> f32 {
+    match mode {
+        .Neutral => 0.0
+        .Subtle => 0.35
+        .Accent => 1.0
+    }
 }
 
 /// Draw a panel surface respecting `PanelStyle` (`Solid`, `Frosted`, or true optical `LiquidGlass`).
@@ -102,41 +128,77 @@ pub fn draw_panel_surface(
     if a <= 0.01 {
         return
     }
-    let shadow_alpha: f32 = (if palette.is_light { 0.16 } else { 0.40 }) * a
+    let shadow_alpha: f32 = if options.shadow { (if palette.is_light { 0.16 } else { 0.40 }) * a } else { 0.0 }
+    let gop = std.f32.clamp(options.opacity, 0.45, 1.0)
+    let rop = std.f32.clamp(options.rim_opacity, 0.0, 1.0)
+    let base_tint = glass_base_tint(palette, options.tint_mode)
+    let tint_str = glass_tint_strength(options.tint_mode)
+    let blur_lvl = options.blur.level()
+    let neutral_rim = if palette.is_light {
+        dms.core.Color.rgba(15, 23, 42, std.f32.round(rop * 56.0).to_u8())
+    } else {
+        dms.core.Color.rgba(255, 255, 255, std.f32.round(rop * 78.0).to_u8())
+    }
     match options.style {
         .Solid => {
-            pm.draw_soft_shadow_native(rect, radius, 20.0, 7.0, shadow_alpha)
+            if options.sample_existing && options.shadow {
+                pm.draw_soft_shadow_native(rect, radius, 20.0, 7.0, shadow_alpha)
+            }
             let solid_bg = palette.surface_container.with_alpha(a)
             pm.fill_rounded_rect_native(rect, radius, solid_bg)
-            pm.stroke_rounded_rect_native(rect, radius, 1.0, palette.outline_variant.mul_alpha(0.65 * a))
+            if rop > 0.01 {
+                pm.stroke_rounded_rect_native(rect, radius, 1.0, palette.outline_variant.mul_alpha(rop * 1.15 * a))
+            }
         }
         .Frosted => {
             if options.sample_existing {
-                pm.draw_soft_shadow_native(rect, radius, 22.0, 8.0, shadow_alpha)
-                pm.fill_rounded_rect_native(rect, radius, palette.glass_surface)
-                pm.stroke_rounded_rect_native(rect, radius, 1.0, palette.glass_border)
-            } else {
-                // Live Wayland GPU-blurred frosted glass (translucent milk/obsidian surface + crisp 1px rim)
-                let frost_a: f32 = (if palette.is_light { 0.72 } else { 0.68 }) * a
-                let frost_bg = if palette.is_light {
-                    palette.surface_container_lowest.with_alpha(frost_a)
-                } else {
-                    palette.surface_container_low.with_alpha(frost_a)
+                if options.shadow {
+                    pm.draw_soft_shadow_native(rect, radius, 22.0, 8.0, shadow_alpha)
                 }
+                let gs = base_tint.with_alpha(gop)
+                let gb = if options.tint_mode is .Neutral { neutral_rim } else { palette.glass_border }
+                let tint_rgba: u32 = (gs.r.to_u32() << 24) | (gs.g.to_u32() << 16) | (gs.b.to_u32() << 8) | gs.a.to_u32()
+                let border_rgba: u32 = (gb.r.to_u32() << 24) | (gb.g.to_u32() << 16) | (gb.b.to_u32() << 8) | gb.a.to_u32()
+                let total = pm.pixels.len()
+                let s = pm.dpr
+                let ok = FontNative.render_frosted_glass(
+                    mut pm.pixels.slice_mut(0, total),
+                    pm.phys_w,
+                    pm.phys_h,
+                    rect.x * s,
+                    rect.y * s,
+                    rect.w * s,
+                    rect.h * s,
+                    radius * s,
+                    tint_rgba,
+                    border_rgba,
+                    if palette.is_light { 1 } else { 0 },
+                    a,
+                    rop,
+                    blur_lvl,
+                )
+                if ok == 0 {
+                    pm.fill_rounded_rect_native(rect, radius, gs.mul_alpha(a))
+                    if rop > 0.01 {
+                        pm.stroke_rounded_rect_native(rect, radius, 1.0, gb.mul_alpha(a))
+                    }
+                }
+            } else {
+                // Live Wayland frosted glass: architectural neutral/tinted surface honoring user opacity & rim
+                let frost_a: f32 = std.f32.clamp(gop * (if palette.is_light { 0.86 } else { 0.82 }), 0.34, 0.96) * a
+                let frost_bg = base_tint.with_alpha(frost_a)
                 pm.fill_rounded_rect_native(rect, radius, frost_bg)
-                pm.stroke_rounded_rect_native(rect, radius, 1.2, palette.outline_variant.mul_alpha(0.55 * a))
+                if rop > 0.01 {
+                    let rim_col = if options.tint_mode is .Neutral { neutral_rim.mul_alpha(a) } else { palette.outline_variant.mul_alpha(rop * a) }
+                    pm.stroke_rounded_rect_native(rect, radius, 1.15, rim_col)
+                }
             }
         }
         .LiquidGlass => {
-            if options.sample_existing {
+            if options.sample_existing && options.shadow {
                 pm.draw_soft_shadow_native(rect, radius, 26.0, 9.0, shadow_alpha * 1.12)
             }
-            let tint = if palette.is_light {
-                palette.surface_container_lowest
-            } else {
-                palette.surface_container_low
-            }
-            let tint_rgba: u32 = (tint.r.to_u32() << 24) | (tint.g.to_u32() << 16) | (tint.b.to_u32() << 8) | 255u32
+            let tint_rgba: u32 = (base_tint.r.to_u32() << 24) | (base_tint.g.to_u32() << 16) | (base_tint.b.to_u32() << 8) | 255u32
             let acc = palette.primary
             let acc_rgba: u32 = (acc.r.to_u32() << 24) | (acc.g.to_u32() << 16) | (acc.b.to_u32() << 8) | 255u32
             let total = pm.pixels.len()
@@ -159,10 +221,16 @@ pub fn draw_panel_surface(
                 if palette.is_light { 1 } else { 0 },
                 a,
                 if options.sample_existing { 1 } else { 0 },
+                gop,
+                tint_str,
+                rop,
+                blur_lvl,
             )
             if ok == 0 {
-                pm.fill_rounded_rect(rect, radius, palette.glass_surface)
-                pm.stroke_rounded_rect(rect, radius, 1.0, palette.glass_border)
+                pm.fill_rounded_rect(rect, radius, base_tint.with_alpha(gop * a))
+                if rop > 0.01 {
+                    pm.stroke_rounded_rect(rect, radius, 1.0, neutral_rim.mul_alpha(a))
+                }
             }
         }
     }

@@ -886,9 +886,111 @@ pub fn boost_self_cgroup_priority() needs { std.sys.Fs, SysNative } {
     }
 }
 
-/// Sync Light / Dark mode and Material 3 palette to GTK3, GTK4, libadwaita, xdg-desktop-portal,
-/// Flea / KDE (`~/.config/kdeglobals`), Electron, browsers, and Qt (`QT_QPA_PLATFORMTHEME=gtk3`).
-pub fn sync_system_color_scheme(pal: dms.core.ThemePalette, light_mode: bool) needs { std.sys.Fs, std.sys.Env, SysNative } {
+priv fn remove_gtk_palette_css(dir: str) -> bool needs { std.sys.Fs } {
+    let gtk_css_path = std.path.join(dir, "gtk.css")
+    let existing = (try std.sys.Fs.read_text(gtk_css_path)).ok() ?? ""
+    let ok1 = if existing.contains("dms-blood.css") {
+        let had_trailing_nl = existing.ends_with("\n")
+        let cleaned = ""
+        let first = true
+        for raw_line in existing.split("\n") {
+            if raw_line.contains("dms-blood.css") {
+                continue
+            }
+            if first {
+                cleaned = raw_line.clone()
+                first = false
+            } else {
+                cleaned = "${cleaned}\n${raw_line}"
+            }
+        }
+        if had_trailing_nl && !cleaned.is_empty() && !cleaned.ends_with("\n") {
+            cleaned = "${cleaned}\n"
+        }
+        write_file_atomic(gtk_css_path, cleaned)
+    } else {
+        true
+    }
+    let dms_css_path = std.path.join(dir, "dms-blood.css")
+    let dms_existing = (try std.sys.Fs.read_text(dms_css_path)).ok() ?? ""
+    let ok2 = if !dms_existing.is_empty() && dms_existing.contains("@define-color") {
+        write_file_atomic(dms_css_path, "/* dms-blood app color sync disabled */\n")
+    } else {
+        true
+    }
+    ok1 && ok2
+}
+
+priv fn remove_kdeglobals_palette(home: str) -> bool needs { std.sys.Fs } {
+    let kde_path = std.path.join(home, ".config/kdeglobals")
+    let existing = (try std.sys.Fs.read_text(kde_path)).ok() ?? ""
+    if !existing.contains("dms-blood-light") && !existing.contains("dms-blood-dark") {
+        return true
+    }
+    let out = ""
+    let cur_section = ""
+    let first = true
+    for raw_line in existing.split("\n") {
+        let trimmed = raw_line.trim()
+        if trimmed.starts_with("[") && trimmed.ends_with("]") {
+            cur_section = trimmed.clone()
+            if cur_section == "[Colors:Window]"
+                || cur_section == "[Colors:View]"
+                || cur_section == "[Colors:Button]"
+                || cur_section == "[Colors:Selection]"
+                || cur_section == "[Colors:Tooltip]"
+            {
+                continue
+            }
+            if first {
+                out = raw_line.clone()
+                first = false
+            } else {
+                out = "${out}\n${raw_line}"
+            }
+            continue
+        }
+        if cur_section == "[Colors:Window]"
+            || cur_section == "[Colors:View]"
+            || cur_section == "[Colors:Button]"
+            || cur_section == "[Colors:Selection]"
+            || cur_section == "[Colors:Tooltip]"
+        {
+            continue
+        }
+        if cur_section == "[General]"
+            && (trimmed == "ColorScheme=dms-blood-light"
+                || trimmed == "ColorScheme=dms-blood-dark"
+                || trimmed == "Name=dms-blood-light"
+                || trimmed == "Name=dms-blood-dark")
+        {
+            continue
+        }
+        if first {
+            out = raw_line.clone()
+            first = false
+        } else {
+            out = "${out}\n${raw_line}"
+        }
+    }
+    if existing.ends_with("\n") && !out.is_empty() && !out.ends_with("\n") {
+        out = "${out}\n"
+    }
+    write_file_atomic(kde_path, out)
+}
+
+@derive(Copy, Eq, Show)
+pub struct SystemColorSyncOptions {
+    pub light_mode: bool = false
+    pub sync_app_colors: bool = false
+}
+
+/// Sync Light / Dark mode to GTK3, GTK4, libadwaita, xdg-desktop-portal, Electron, and browsers.
+/// Only writes custom GTK/KDE palette overrides when `options.sync_app_colors` is explicitly enabled;
+/// otherwise strips any prior DMS CSS/KDE palette overrides so system apps keep native Light/Dark colors.
+pub fn sync_system_color_scheme(pal: dms.core.ThemePalette, options: SystemColorSyncOptions) needs { std.sys.Fs, std.sys.Env, SysNative } {
+    let light_mode = options.light_mode
+    let sync_app_colors = options.sync_app_colors
     let scheme = if light_mode { "prefer-light" } else { "prefer-dark" }
     let gtk_theme = if light_mode { "adw-gtk3" } else { "adw-gtk3-dark" }
     let _ = spawn_detached("gsettings", ["set", "org.gnome.desktop.interface", "color-scheme", scheme])
@@ -899,8 +1001,14 @@ pub fn sync_system_color_scheme(pal: dms.core.ThemePalette, light_mode: bool) ne
         let gtk4_dir = std.path.join(home, ".config/gtk-4.0")
         let _ = update_gtk_settings_ini(std.path.join(gtk3_dir, "settings.ini"), light_mode)
         let _ = update_gtk_settings_ini(std.path.join(gtk4_dir, "settings.ini"), light_mode)
-        let _ = write_gtk_palette_css(gtk3_dir, pal)
-        let _ = write_gtk_palette_css(gtk4_dir, pal)
-        let _ = write_kdeglobals_palette(home, pal, light_mode)
+        if sync_app_colors {
+            let _ = write_gtk_palette_css(gtk3_dir, pal)
+            let _ = write_gtk_palette_css(gtk4_dir, pal)
+            let _ = write_kdeglobals_palette(home, pal, light_mode)
+        } else {
+            let _ = remove_gtk_palette_css(gtk3_dir)
+            let _ = remove_gtk_palette_css(gtk4_dir)
+            let _ = remove_kdeglobals_palette(home)
+        }
     }
 }

@@ -51,6 +51,7 @@ pub enum SettingsTab {
     Launcher
     Motion
     Network
+    About
 }
 
 @derive(Copy, Eq, Show)
@@ -243,7 +244,7 @@ pub fn DmsShell.new(move cfg: dms.core.DmsConfig, preview_mode: bool) -> DmsShel
         popout_spring: dms.anim.Spring.new(0.0, spring_params)
         osd_spring: dms.anim.Spring.new(0.0, dms.anim.SPRING_SNAPPY)
         toast_spring: dms.anim.Spring.new(0.0, dms.anim.SPRING_SNAPPY)
-        lock_spring: dms.anim.Spring.new(0.0, dms.anim.SPRING_SNAPPY)
+        lock_spring: dms.anim.Spring.new(0.0, dms.anim.SPRING_POPOUT_CLOSE)
         lock_shake: dms.anim.Spring.new(0.0, shake_params)
         preview_mode
         surfaces: dms.wayland.SurfacePool.new()
@@ -437,7 +438,7 @@ pub fn popout_dimensions(sh: DmsShell, p: ActivePopout) -> (u32, u32) {
         .Clipboard => (560, 440)
         .ControlCenter => (384, 412)
         .AudioPanel => (368, 336)
-        .NetworkPanel => (420, 556)
+        .NetworkPanel => if sh.cfg.theme.network_stats_style is .Omarchy && sh.wifi_pw_target.is_none() { (420, 492) } else { (420, 556) }
         .BatteryPanel => (348, 340)
         .Notifications => (384, 420)
         .Calendar => (340, 368)
@@ -526,8 +527,14 @@ pub fn DmsShell.open_popout(mut sh: DmsShell, target: ActivePopout) {
     sh.pending_confirm = .None
     sh.tray_kb_active = false
     sh.popout_spring.params = dms.anim.SpringParams.from_config(sh.cfg.animations)
-    sh.popout_spring.snap(0.0)
-    sh.popout_spring.set_target(1.0, sh.cfg.animations.enabled)
+    if target is .Settings && !sh.preview_mode {
+        // Settings runs as a regular xdg-shell window; render at full opacity on frame 1 and let Niri animate it.
+        sh.popout_spring.snap(1.0)
+    } else {
+        sh.popout_spring.snap(0.18)
+        sh.popout_spring.velocity = 4.5
+        sh.popout_spring.set_target(1.0, sh.cfg.animations.enabled)
+    }
     if target is .NetworkPanel {
         sh.emit(.RequestWifiScan)
     }
@@ -761,7 +768,7 @@ pub fn DmsShell.lock_now(mut sh: DmsShell) {
         sh.locked = true
         sh.lock_pending = false
         sh.lock_unlocking = false
-        sh.lock_spring.snap(0.0)
+        sh.lock_spring.snap(if sh.cfg.animations.enabled { 0.20 } else { 1.0 })
         sh.lock_spring.set_target(1.0, sh.cfg.animations.enabled)
     } else {
         sh.lock_pending = true
@@ -772,15 +779,21 @@ pub fn DmsShell.lock_now(mut sh: DmsShell) {
 
 /// Confirm compositor has established `ext-session-lock-v1` lock surfaces.
 pub fn DmsShell.confirm_session_lock(mut sh: DmsShell) {
+    sh.close_popout()
     sh.lock_pending = false
     sh.locked = true
     sh.lock_unlocking = false
     sh.lock_verifying = false
     sh.lock_password = ""
     sh.lock_error = .None
+    sh.polkit = .None
+    sh.osd_payload = .None
+    sh.osd_remaining_ms = 0
+    sh.osd_spring.snap(0.0)
+    sh.lock_shake.snap(0.0)
     sh.hovered = .None
     sh.dragging_slider = .None
-    sh.lock_spring.snap(0.0)
+    sh.lock_spring.snap(if sh.cfg.animations.enabled { 0.20 } else { 1.0 })
     sh.lock_spring.set_target(1.0, sh.cfg.animations.enabled)
 }
 
@@ -802,8 +815,9 @@ pub fn DmsShell.unlock_ok(mut sh: DmsShell) {
     sh.lock_error = .None
     sh.hovered = .None
     if sh.cfg.animations.enabled && sh.locked {
-        // Smooth Noctalia-style spring dissolve & glide-up before releasing ext-session-lock-v1!
+        // Ultra-snappy (~75ms) spring glide-up confirmation before releasing ext-session-lock-v1!
         sh.lock_unlocking = true
+        sh.lock_spring.snap(1.0)
         sh.lock_spring.set_target(0.0, true)
     } else {
         sh.locked = false
@@ -1134,10 +1148,37 @@ pub fn DmsShell.handle_ipc(mut sh: DmsShell, move req: dms.core.IpcRequest, rss_
     }
 }
 
+/// Advance only active OSD/toast wall-clock countdowns (used right after poll wakeup before handling new events).
+pub fn DmsShell.advance_timers(mut sh: DmsShell, elapsed_ms: u64) {
+    if elapsed_ms == 0 { return }
+    if sh.osd_remaining_ms > 0 {
+        if elapsed_ms >= sh.osd_remaining_ms {
+            sh.osd_remaining_ms = 0
+            sh.osd_spring.set_target(0.0, sh.cfg.animations.enabled)
+        } else {
+            sh.osd_remaining_ms -= elapsed_ms
+        }
+    }
+    if sh.toast_remaining_ms > 0 {
+        if elapsed_ms >= sh.toast_remaining_ms {
+            sh.toast_remaining_ms = 0
+            sh.toast_spring.set_target(0.0, sh.cfg.animations.enabled)
+        } else {
+            sh.toast_remaining_ms -= elapsed_ms
+        }
+    }
+}
+
 /// Step all demand-driven springs and lazy surface lifecycle. Drops to 0 FPS once settled.
 pub fn DmsShell.tick(mut sh: DmsShell, dt_sec: f32) -> dms.wayland.TickResult {
+    let dt_ms = std.f32.round(std.f32.clamp(dt_sec, 0.0, 10.0) * 1000.0).to_u64()
+    sh.tick_with_elapsed(dt_sec, dt_ms)
+}
+
+/// Step springs using clamped `dt_sec` while advancing OSD/toast timers using real wall `elapsed_ms`.
+pub fn DmsShell.tick_with_elapsed(mut sh: DmsShell, dt_sec: f32, elapsed_ms: u64) -> dms.wayland.TickResult {
     let res = dms.wayland.TickResult {}
-    let dt_ms = std.f32.round(std.f32.clamp(dt_sec, 0.0, 0.1) * 1000.0).to_u64()
+    let dt_ms = elapsed_ms
 
     if sh.popout_spring.step(dt_sec) {
         match sh.active_popout {
@@ -1165,7 +1206,7 @@ pub fn DmsShell.tick(mut sh: DmsShell, dt_sec: f32) -> dms.wayland.TickResult {
     if sh.lock_spring.step(dt_sec) {
         res.lock = true
     }
-    if sh.lock_unlocking && sh.lock_spring.value <= 0.03 {
+    if sh.lock_unlocking && sh.lock_spring.value <= 0.15 {
         sh.locked = false
         sh.lock_unlocking = false
         sh.lock_spring.snap(0.0)
@@ -1320,7 +1361,7 @@ pub fn DmsShell.activate_selected(mut sh: DmsShell) -> bool {
 }
 
 priv fn submit_lock_password(mut sh: DmsShell) -> bool {
-    if sh.lock_verifying {
+    if sh.lock_verifying || sh.lock_unlocking {
         return false
     }
     if sh.lock_password.is_empty() {
@@ -1854,6 +1895,15 @@ priv fn update_slider_from_x(mut sh: DmsShell, slider_id: str, rect: dms.ui.Rect
             sh.cfg.theme.corner_radius = next
             sh.emit(.PersistConfig)
             sh.emit(.ReconfigureBar)
+            sh.emit(.SyncWallpaper { path: sh.cfg.theme.wallpaper_path.clone() })
+            return true
+        }
+    } else if slider_id == "settings:rim_slider" {
+        let next = std.f32.clamp(ratio, 0.0, 1.0)
+        if std.f32.abs(next - sh.cfg.theme.glass_rim_opacity) >= 0.01 {
+            sh.cfg.theme.glass_rim_opacity = next
+            sh.emit(.PersistConfig)
+            sh.emit(.SyncWallpaper { path: sh.cfg.theme.wallpaper_path.clone() })
             return true
         }
     }
@@ -1983,8 +2033,13 @@ pub fn DmsShell.handle_scroll(mut sh: DmsShell, delta: i32) -> bool {
         return false
     }
     if sh.active_popout is .NetworkPanel {
-        if sh.net.wifi_list.len() > 4 {
-            let max_s = sh.net.wifi_list.len() - 4
+        let vis_rows: u64 = if sh.cfg.theme.network_stats_style is .Omarchy {
+            if sh.wifi_pw_target.is_some() { 3u64 } else { 4u64 }
+        } else {
+            if sh.wifi_pw_target.is_some() { 1u64 } else { 3u64 }
+        }
+        if sh.net.wifi_list.len() > vis_rows {
+            let max_s = sh.net.wifi_list.len() - vis_rows
             if delta > 0 && sh.list_scroll < max_s { sh.list_scroll += 1; return true }
             if delta < 0 && sh.list_scroll > 0 { sh.list_scroll -= 1; return true }
         }
@@ -2049,7 +2104,7 @@ pub fn DmsShell.handle_click(mut sh: DmsShell, hits: dms.ui.HitMap, x: f32, y: f
     if id == "cc:vol_slider" || id == "audio:mic_slider" || id == "cc:bright_slider"
         || id == "settings:bar_opacity_slider" || id == "settings:bar_height_slider"
         || id == "settings:bar_margin_slider" || id == "settings:glass_opacity_slider"
-        || id == "settings:radius_slider" || id == "settings:launcher_width_slider"
+        || id == "settings:radius_slider" || id == "settings:rim_slider" || id == "settings:launcher_width_slider"
         || id == "settings:launcher_offset_slider" || id == "settings:ws_width_slider"
         || id == "settings:ws_spacing_slider"
     {
@@ -2099,6 +2154,49 @@ pub fn DmsShell.handle_click(mut sh: DmsShell, hits: dms.ui.HitMap, x: f32, y: f
             return true
         }
     }
+    if id.starts_with("settings:glass_tint:") {
+        let name: view str = id[20..]
+        if dms.core.GlassTintMode.from_str(name) is .Some(gt) {
+            sh.cfg.theme.glass_tint = gt
+            sh.emit(.PersistConfig)
+            sh.emit(.SyncWallpaper { path: sh.cfg.theme.wallpaper_path.clone() })
+            return true
+        }
+    }
+    if id.starts_with("settings:glass_blur:") {
+        let name: view str = id[20..]
+        if dms.core.GlassBlur.from_str(name) is .Some(gb) {
+            sh.cfg.theme.glass_blur = gb
+            sh.emit(.PersistConfig)
+            sh.emit(.SyncWallpaper { path: sh.cfg.theme.wallpaper_path.clone() })
+            return true
+        }
+    }
+    if id == "settings:panel_shadow" {
+        sh.cfg.theme.panel_shadow = !sh.cfg.theme.panel_shadow
+        sh.emit(.PersistConfig)
+        sh.emit(.SyncWallpaper { path: sh.cfg.theme.wallpaper_path.clone() })
+        return true
+    }
+
+    // Settings Wi-Fi stats look (`settings:net_style:<name>`)
+    if id.starts_with("settings:net_style:") {
+        let name: view str = id[19..]
+        if dms.core.NetworkStatsStyle.from_str(name) is .Some(ns) {
+            sh.cfg.theme.network_stats_style = ns
+            sh.emit(.PersistConfig)
+            return true
+        }
+    }
+
+    // Omarchy DNS "Custom" toggle (cycles Quad9 <-> AdGuard instead of resetting to DHCP)
+    if id == "net:dns_custom" {
+        let next_preset = if sh.net.dns_preset == "quad9" { "adguard" } else { "quad9" }
+        sh.net.dns_preset = next_preset.clone()
+        sh.set_net_status(.Some("Applying DNS preset: ${next_preset}..."))
+        sh.emit(.ApplyDnsPreset { preset: move next_preset })
+        return true
+    }
 
     // Settings bar styles (`settings:bar_style:<name>`)
     if id.starts_with("settings:bar_style:") {
@@ -2112,16 +2210,6 @@ pub fn DmsShell.handle_click(mut sh: DmsShell, hits: dms.ui.HitMap, x: f32, y: f
             }
             sh.emit(.PersistConfig)
             sh.emit(.ReconfigureBar)
-            return true
-        }
-    }
-
-    // Settings workspace styles (`settings:ws_style:<name>`)
-    if id.starts_with("settings:ws_style:") {
-        let name: view str = id[18..]
-        if dms.core.WorkspaceIndicatorStyle.from_str(name) is .Some(ws) {
-            sh.cfg.bar.workspace_style = ws
-            sh.emit(.PersistConfig)
             return true
         }
     }
@@ -2186,17 +2274,51 @@ pub fn DmsShell.handle_click(mut sh: DmsShell, hits: dms.ui.HitMap, x: f32, y: f
         return true
     }
 
+    // Settings bar icon color (`settings:bar_icon_color:<mode>`)
+    if id.starts_with("settings:bar_icon_color:") {
+        let mode: view str = id[24..]
+        if dms.core.BarIconColor.from_str(mode) is .Some(ic) {
+            sh.cfg.bar.icon_color = ic
+            sh.emit(.PersistConfig)
+            return true
+        }
+        return false
+    }
+
     // Settings workspace label mode (`settings:ws_label:<mode>`)
     if id.starts_with("settings:ws_label:") {
         let lm: view str = id[18..]
         match lm {
             "numbers" => sh.cfg.bar.workspace_label_mode = .Numbers
+            "roman" => sh.cfg.bar.workspace_label_mode = .Roman
             "name" => sh.cfg.bar.workspace_label_mode = .Name
             "none" => sh.cfg.bar.workspace_label_mode = .None
             _ => return false
         }
         sh.emit(.PersistConfig)
         return true
+    }
+
+    // Settings workspace active highlight style (`settings:ws_active:<style>`)
+    if id.starts_with("settings:ws_active:") {
+        let act: view str = id[19..]
+        if dms.core.WorkspaceActiveStyle.from_str(act) is .Some(st) {
+            sh.cfg.bar.workspace_active_style = st
+            sh.emit(.PersistConfig)
+            return true
+        }
+        return false
+    }
+
+    // Settings workspace corner shape (`settings:ws_shape:<shape>`)
+    if id.starts_with("settings:ws_shape:") {
+        let shp: view str = id[18..]
+        if dms.core.WorkspaceShape.from_str(shp) is .Some(st) {
+            sh.cfg.bar.workspace_shape = st
+            sh.emit(.PersistConfig)
+            return true
+        }
+        return false
     }
 
     // Live StatusNotifierItem tray app click (`bar:tray_app:<idx>`) — passes real bar coordinates so popups align below the icon!
@@ -2560,6 +2682,7 @@ pub fn DmsShell.handle_click(mut sh: DmsShell, hits: dms.ui.HitMap, x: f32, y: f
         "settings:tab:launcher" => { sh.settings_tab = .Launcher; true }
         "settings:tab:motion" => { sh.settings_tab = .Motion; true }
         "settings:tab:network" => { sh.settings_tab = .Network; true }
+        "settings:tab:about" | "settings:foot_about" => { sh.settings_tab = .About; true }
         "settings:open_network_panel" => {
             sh.open_popout(.NetworkPanel)
             true
@@ -2594,6 +2717,16 @@ pub fn DmsShell.handle_click(mut sh: DmsShell, hits: dms.ui.HitMap, x: f32, y: f
         }
         "settings:toggle_ws_wrap" => {
             sh.cfg.niri.scroll_workspaces_wrap = !sh.cfg.niri.scroll_workspaces_wrap
+            sh.emit(.PersistConfig)
+            true
+        }
+        "settings:toggle_ws_container" => {
+            sh.cfg.bar.workspace_container = !sh.cfg.bar.workspace_container
+            sh.emit(.PersistConfig)
+            true
+        }
+        "settings:toggle_sync_app_colors" => {
+            sh.cfg.theme.sync_app_colors = !sh.cfg.theme.sync_app_colors
             sh.emit(.PersistConfig)
             true
         }

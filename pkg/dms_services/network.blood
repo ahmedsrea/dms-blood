@@ -20,6 +20,9 @@ pub struct NetworkTelemetry {
     pub iface: str = ""
     pub active_con_name: str = ""
     pub ipv4: str = ""
+    pub gateway: str = ""
+    pub ping_ms: i32 = -1
+    pub packet_loss_pct: i32 = -1
     pub ssid: str = ""
     pub signal: u8 = 0
     pub connected: bool = false
@@ -226,6 +229,16 @@ pub fn sample_network_traffic(mut net: NetworkTelemetry, now_ns: u64) -> bool ne
         net.last_sample_ns = now_ns
     }
 
+    // Refresh default gateway instantaneously from `/proc/net/route` (<20µs, zero subprocess!)
+    let route_raw = (try std.sys.Fs.read_text("/proc/net/route")).ok() ?? ""
+    if !route_raw.is_empty() {
+        let gw = parse_proc_net_route_gateway(route_raw, net.iface)
+        if gw != net.gateway {
+            net.gateway = move gw
+            changed = true
+        }
+    }
+
     // Refresh DNS servers instantaneously from `/etc/resolv.conf`
     let resolv = (try std.sys.Fs.read_text("/etc/resolv.conf")).ok() ?? ""
     if !resolv.is_empty() {
@@ -368,6 +381,115 @@ pub fn parse_nmcli_wifi_list(raw: str) -> Vec<WifiEntry> {
         }
     }
     list
+}
+
+priv fn parse_hex_nibble(b: u8) -> i32 {
+    if b >= '0' && b <= '9' {
+        (b - '0').to_i32()
+    } else if b >= 'A' && b <= 'F' {
+        (b - 'A').to_i32() + 10
+    } else if b >= 'a' && b <= 'f' {
+        (b - 'a').to_i32() + 10
+    } else {
+        -1
+    }
+}
+
+priv fn parse_hex_u32_8(s: str) -> Option<u32> {
+    if s.len() != 8 { return .None }
+    let acc: u32 = 0
+    for i in 0..8u64 {
+        let nib = parse_hex_nibble(s.byte(i))
+        if nib < 0 { return .None }
+        acc = (acc << 4) | nib.to_u32()
+    }
+    .Some(acc)
+}
+
+/// Pure parser for Linux `/proc/net/route` extracting the default IPv4 gateway (dotted quad).
+pub fn parse_proc_net_route_gateway(raw: str, preferred: str) -> str {
+    let fallback_default: str = ""
+    let fallback_any_gw: str = ""
+    let line_idx: u64 = 0
+    for line in raw.lines() {
+        if line_idx == 0 {
+            line_idx += 1
+            continue
+        }
+        line_idx += 1
+        let iface: str = ""
+        let dest: str = ""
+        let gw_hex: str = ""
+        let col_idx: u64 = 0
+        let pos: u64 = 0
+        let llen = line.len()
+        while pos < llen && col_idx < 3 {
+            while pos < llen && (line.byte(pos) == ' ' || line.byte(pos) == '\t') {
+                pos += 1
+            }
+            let start = pos
+            while pos < llen && line.byte(pos) != ' ' && line.byte(pos) != '\t' && line.byte(pos) != '\r' {
+                pos += 1
+            }
+            if pos > start {
+                let tv: view str = line[start..pos]
+                if col_idx == 0 { iface = tv.to_owned() }
+                else if col_idx == 1 { dest = tv.to_owned() }
+                else if col_idx == 2 { gw_hex = tv.to_owned() }
+                col_idx += 1
+            }
+        }
+        if col_idx < 3 || gw_hex == "00000000" { continue }
+        if parse_hex_u32_8(gw_hex) is .Some(v) && v != 0 {
+            let b0 = v & 255u32
+            let b1 = (v >> 8) & 255u32
+            let b2 = (v >> 16) & 255u32
+            let b3 = (v >> 24) & 255u32
+            let ip = "${b0}.${b1}.${b2}.${b3}"
+            if dest == "00000000" {
+                if !preferred.is_empty() && iface == preferred {
+                    return ip
+                }
+                if fallback_default.is_empty() {
+                    fallback_default = move ip
+                }
+            } else if fallback_any_gw.is_empty() {
+                fallback_any_gw = move ip
+            }
+        }
+    }
+    if !fallback_default.is_empty() { fallback_default } else { fallback_any_gw }
+}
+
+/// Format byte total in Omarchy monospace style (`334.36 GB`, `4.80 GB`, `14.9 MB`, `1.7 KB`, `0 B`).
+pub fn fmt_bytes_omarchy(bytes: u64) -> str {
+    if bytes >= 1_073_741_824u64 {
+        let hundredths = (bytes * 100u64) / 1_073_741_824u64
+        let whole = hundredths / 100u64
+        let frac = hundredths % 100u64
+        if frac < 10u64 { "${whole}.0${frac} GB" } else { "${whole}.${frac} GB" }
+    } else if bytes >= 1_048_576u64 {
+        let tenths = (bytes * 10u64) / 1_048_576u64
+        "${tenths / 10}.${tenths % 10} MB"
+    } else if bytes >= 1024u64 {
+        let tenths = (bytes * 10u64) / 1024u64
+        "${tenths / 10}.${tenths % 10} KB"
+    } else {
+        "${bytes} B"
+    }
+}
+
+/// Format live byte/s rate in Omarchy monospace style (`1.7 KB/s`, `14.9 KB/s`, `2.4 MB/s`, `0 B/s`).
+pub fn fmt_rate_omarchy(bps: u64) -> str {
+    if bps >= 1_048_576u64 {
+        let tenths = (bps * 10u64) / 1_048_576u64
+        "${tenths / 10}.${tenths % 10} MB/s"
+    } else if bps >= 1024u64 {
+        let tenths = (bps * 10u64) / 1024u64
+        "${tenths / 10}.${tenths % 10} KB/s"
+    } else {
+        "${bps} B/s"
+    }
 }
 
 /// Format byte count or byte/s rate cleanly in Omarchy compact monospace style (`1.4M`, `420K`, `88B`).

@@ -86,6 +86,7 @@ pub extern service NativeWl {
     fn poll_multi5(timeout_ms: i32, extra_fd0: i32, extra_fd1: i32, extra_fd2: i32, extra_fd3: i32, extra_fd4: i32) -> i32 = "dms_wl_poll_multi5";
     fn pop_event(mut out_fields: [i32]) -> i32 = "dms_wl_pop_event";
     fn send_ctrl_v() -> i32 = "dms_wl_send_ctrl_v";
+    fn set_cursor_shape(shape: i32) = "dms_wl_set_cursor_shape";
     fn disconnect() = "dms_wl_disconnect";
 }
 

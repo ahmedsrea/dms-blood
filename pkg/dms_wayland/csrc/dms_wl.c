@@ -99,6 +99,8 @@ typedef struct {
     struct wp_viewporter *viewporter;
     struct wp_fractional_scale_manager_v1 *frac_mgr;
     struct zwp_virtual_keyboard_manager_v1 *vk_mgr;
+    struct wp_cursor_shape_manager_v1 *cursor_mgr;
+    struct wp_cursor_shape_device_v1 *cursor_dev;
     struct ext_session_lock_v1 *session_lock;
     int session_locked;
     struct wl_seat *seat;
@@ -128,6 +130,8 @@ typedef struct {
     int keyboard_slot;
     int32_t pointer_x;
     int32_t pointer_y;
+    uint32_t pointer_enter_serial;
+    int32_t cursor_shape;
     int axis_value120_seen;
 
     WlQueuedEvent events[EVENT_CAP];
@@ -136,7 +140,50 @@ typedef struct {
     int connected;
 } WlCtx;
 
+/* Minimal cursor-shape-v1 client bindings (matches wayland-scanner output; zero extra shared-library deps). */
+struct wp_cursor_shape_manager_v1;
+struct wp_cursor_shape_device_v1;
+
+static const struct wl_interface wp_cursor_shape_device_v1_iface;
+static const struct wl_interface *cursor_shape_types[] = {
+    NULL,
+    NULL,
+    &wp_cursor_shape_device_v1_iface,
+    &wl_pointer_interface,
+    &wp_cursor_shape_device_v1_iface,
+    NULL,
+};
+static const struct wl_message cursor_shape_mgr_requests[] = {
+    { "destroy", "", cursor_shape_types + 0 },
+    { "get_pointer", "no", cursor_shape_types + 2 },
+    { "get_tablet_tool_v2", "no", cursor_shape_types + 4 },
+};
+static const struct wl_interface wp_cursor_shape_manager_v1_iface = {
+    "wp_cursor_shape_manager_v1", 1,
+    3, cursor_shape_mgr_requests,
+    0, NULL,
+};
+static const struct wl_message cursor_shape_dev_requests[] = {
+    { "destroy", "", cursor_shape_types + 0 },
+    { "set_shape", "uu", cursor_shape_types + 0 },
+};
+static const struct wl_interface wp_cursor_shape_device_v1_iface = {
+    "wp_cursor_shape_device_v1", 1,
+    2, cursor_shape_dev_requests,
+    0, NULL,
+};
+
 static WlCtx g_wl = {0};
+
+static void ensure_cursor_shape_dev(void) {
+    if (g_wl.cursor_mgr && g_wl.pointer && !g_wl.cursor_dev) {
+        g_wl.cursor_dev = (struct wp_cursor_shape_device_v1 *)wl_proxy_marshal_flags(
+            (struct wl_proxy *)g_wl.cursor_mgr, 1,
+            &wp_cursor_shape_device_v1_iface,
+            wl_proxy_get_version((struct wl_proxy *)g_wl.cursor_mgr),
+            0, NULL, g_wl.pointer);
+    }
+}
 
 static int create_lock_surface_for_output(int out_idx);
 void dms_wl_close_slot(int32_t slot);
@@ -263,7 +310,9 @@ static void wm_base_ping(void *data, struct xdg_wm_base *base, uint32_t serial) 
 static const struct xdg_wm_base_listener wm_base_listener = { .ping = wm_base_ping };
 
 static void pointer_enter(void *d, struct wl_pointer *p, uint32_t ser, struct wl_surface *s, wl_fixed_t sx, wl_fixed_t sy) {
-    (void)d; (void)p; (void)ser;
+    (void)d; (void)p;
+    g_wl.pointer_enter_serial = ser;
+    g_wl.cursor_shape = 0;
     g_wl.pointer_slot = find_slot_by_surf(s);
     g_wl.pointer_x = wl_fixed_to_int(sx);
     g_wl.pointer_y = wl_fixed_to_int(sy);
@@ -273,6 +322,7 @@ static void pointer_leave(void *d, struct wl_pointer *p, uint32_t ser, struct wl
     (void)d; (void)p; (void)ser; (void)s;
     int prev = g_wl.pointer_slot;
     g_wl.pointer_slot = -1;
+    g_wl.cursor_shape = 0;
     if (prev >= 0) push_ev(8, prev, 0, 0, 0, 0, 0);
 }
 static void pointer_motion(void *d, struct wl_pointer *p, uint32_t time, wl_fixed_t sx, wl_fixed_t sy) {
@@ -425,6 +475,17 @@ static void seat_caps(void *d, struct wl_seat *seat, uint32_t caps) {
     if ((caps & WL_SEAT_CAPABILITY_POINTER) && !g_wl.pointer) {
         g_wl.pointer = wl_seat_get_pointer(seat);
         wl_pointer_add_listener(g_wl.pointer, &pointer_listener, NULL);
+        ensure_cursor_shape_dev();
+    } else if (!(caps & WL_SEAT_CAPABILITY_POINTER) && g_wl.pointer) {
+        if (g_wl.cursor_dev) {
+            wl_proxy_marshal_flags((struct wl_proxy *)g_wl.cursor_dev, 0, NULL,
+                wl_proxy_get_version((struct wl_proxy *)g_wl.cursor_dev), WL_MARSHAL_FLAG_DESTROY);
+            g_wl.cursor_dev = NULL;
+        }
+        wl_pointer_destroy(g_wl.pointer);
+        g_wl.pointer = NULL;
+        g_wl.pointer_slot = -1;
+        g_wl.cursor_shape = 0;
     }
     if ((caps & WL_SEAT_CAPABILITY_KEYBOARD) && !g_wl.keyboard) {
         g_wl.keyboard = wl_seat_get_keyboard(seat);
@@ -455,6 +516,9 @@ static void reg_global(void *d, struct wl_registry *reg, uint32_t id, const char
         g_wl.frac_mgr = wl_registry_bind(reg, id, &wp_fractional_scale_manager_v1_interface, 1);
     } else if (strcmp(iface, zwp_virtual_keyboard_manager_v1_interface.name) == 0) {
         g_wl.vk_mgr = wl_registry_bind(reg, id, &zwp_virtual_keyboard_manager_v1_interface, 1);
+    } else if (strcmp(iface, wp_cursor_shape_manager_v1_iface.name) == 0 && !g_wl.cursor_mgr) {
+        g_wl.cursor_mgr = wl_registry_bind(reg, id, &wp_cursor_shape_manager_v1_iface, 1);
+        ensure_cursor_shape_dev();
     } else if (strcmp(iface, wl_seat_interface.name) == 0 && !g_wl.seat) {
         uint32_t sver = ver < 8 ? ver : 8;
         g_wl.seat = wl_registry_bind(reg, id, &wl_seat_interface, sver);
@@ -637,8 +701,8 @@ int32_t dms_wl_open_xdg_app(
     xdg_toplevel_add_listener(s->xdg_top, &xdg_top_listener, (void *)(intptr_t)slot);
 
     char tbuf[128];
-    size_t n = title_len < sizeof(tbuf) - 1 ? title_len : sizeof(tbuf) - 1;
-    memcpy(tbuf, title, n);
+    size_t n = (title && title_len > 0) ? (title_len < sizeof(tbuf) - 1 ? title_len : sizeof(tbuf) - 1) : 0;
+    if (n > 0) memcpy(tbuf, title, n);
     tbuf[n] = '\0';
     xdg_toplevel_set_title(s->xdg_top, tbuf);
 
@@ -651,6 +715,9 @@ int32_t dms_wl_open_xdg_app(
         strcpy(abuf, "dms-blood");
     }
     xdg_toplevel_set_app_id(s->xdg_top, abuf);
+    if (strcmp(abuf, "dms-blood-settings") == 0) {
+        xdg_toplevel_set_min_size(s->xdg_top, 760, 560);
+    }
     if (fullscreen) xdg_toplevel_set_fullscreen(s->xdg_top, NULL);
 
     wl_surface_commit(s->wl_surf);
@@ -1180,7 +1247,7 @@ void dms_wl_trim_all_idle_shm(void) {
 void dms_wl_close_slot(int32_t slot) {
     if (!g_wl.connected || slot < 0 || slot >= MAX_SLOTS || !g_wl.slots[slot].active) return;
     WlSlot *s = &g_wl.slots[slot];
-    if (g_wl.pointer_slot == slot) g_wl.pointer_slot = -1;
+    if (g_wl.pointer_slot == slot) { g_wl.pointer_slot = -1; g_wl.cursor_shape = 0; }
     if (g_wl.keyboard_slot == slot) {
         g_wl.keyboard_slot = -1;
         g_wl.repeat_active = 0;
@@ -1434,6 +1501,22 @@ int32_t dms_wl_send_ctrl_v(void) {
     return 1;
 }
 
+/* Set cursor shape via cursor-shape-v1: 1=default, 4=pointer (hand), 9=text. */
+void dms_wl_set_cursor_shape(int32_t shape) {
+    if (!g_wl.connected || !g_wl.display || g_wl.pointer_slot < 0) return;
+    if (shape != 1 && shape != 4 && shape != 9) shape = 1;
+    if (g_wl.cursor_shape == shape) return;
+    ensure_cursor_shape_dev();
+    if (!g_wl.cursor_dev) return;
+    wl_proxy_marshal_flags(
+        (struct wl_proxy *)g_wl.cursor_dev, 1,
+        NULL,
+        wl_proxy_get_version((struct wl_proxy *)g_wl.cursor_dev),
+        0, g_wl.pointer_enter_serial, (uint32_t)shape);
+    g_wl.cursor_shape = shape;
+    wl_display_flush(g_wl.display);
+}
+
 void dms_wl_disconnect(void) {
     if (!g_wl.connected) return;
     destroy_session_lock_obj();
@@ -1448,6 +1531,14 @@ void dms_wl_disconnect(void) {
     if (g_wl.xkb_state) xkb_state_unref(g_wl.xkb_state);
     if (g_wl.xkb_keymap) xkb_keymap_unref(g_wl.xkb_keymap);
     if (g_wl.xkb_ctx) xkb_context_unref(g_wl.xkb_ctx);
+    if (g_wl.cursor_dev) {
+        wl_proxy_marshal_flags((struct wl_proxy *)g_wl.cursor_dev, 0, NULL,
+            wl_proxy_get_version((struct wl_proxy *)g_wl.cursor_dev), WL_MARSHAL_FLAG_DESTROY);
+    }
+    if (g_wl.cursor_mgr) {
+        wl_proxy_marshal_flags((struct wl_proxy *)g_wl.cursor_mgr, 0, NULL,
+            wl_proxy_get_version((struct wl_proxy *)g_wl.cursor_mgr), WL_MARSHAL_FLAG_DESTROY);
+    }
     if (g_wl.pointer) wl_pointer_destroy(g_wl.pointer);
     if (g_wl.keyboard) wl_keyboard_destroy(g_wl.keyboard);
     if (g_wl.seat) wl_seat_destroy(g_wl.seat);

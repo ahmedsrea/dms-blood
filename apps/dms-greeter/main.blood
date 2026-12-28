@@ -345,6 +345,7 @@ priv fn run_live_greeter(mut app: GreeterApp, fullscreen: bool) -> u8 needs {
                             }
                         }
                     }
+                    dms.wayland.NativeWl.set_cursor_shape(if app.hovered is .Some(_) { 4 } else { 1 })
                 }
                 .PointerLeave { slot: ev_slot } => {
                     if (ev_slot == slot || sec_hits_map.contains(ev_slot)) && app.hovered is .Some(_) {
@@ -366,6 +367,7 @@ priv fn run_live_greeter(mut app: GreeterApp, fullscreen: bool) -> u8 needs {
                             dirty = true
                             if !sec_slots.is_empty() { dirty_sec = true }
                         }
+                        dms.wayland.NativeWl.set_cursor_shape(if app.hovered is .Some(_) { 4 } else { 1 })
                     }
                 }
                 .PointerScroll { slot: ev_slot, delta, axis } => {
@@ -454,8 +456,9 @@ priv fn run_greeter_main() -> u8 needs {
     }
 
     let cfg = dms.core.DmsConfig.load_or_create()
-    // Apply synced shell wallpaper & theme state when available!
-    if dms.core.GreeterSyncState.load() is .Some(sync) {
+    // In production greeter (or if user config failed to load), apply synced shell wallpaper, material, and theme state.
+    // In --preview mode, keep the user's live ~/.config/dms-blood/config.toml directly so previews match Settings immediately.
+    if (!preview || cfg.load_failed) && dms.core.GreeterSyncState.load() is .Some(sync) {
         cfg.theme.wallpaper_path = move sync.wallpaper_path
         if dms.core.ThemeMode.from_str(sync.theme_mode) is .Some(m) { cfg.theme.mode = m }
         cfg.theme.stock_name = move sync.stock_name
@@ -463,6 +466,24 @@ priv fn run_greeter_main() -> u8 needs {
         cfg.theme.light_mode = sync.light_mode
         if dms.core.PanelStyle.from_str(sync.panel_style) is .Some(ps) { cfg.theme.panel_style = ps }
         cfg.theme.scale_override = sync.scale_override
+        if sync.glass_opacity is .Some(go) { cfg.theme.glass_opacity = std.f32.clamp(go, 0.45, 1.0) }
+        if sync.glass_tint is .Some(gt) {
+            if dms.core.GlassTintMode.from_str(gt) is .Some(m) { cfg.theme.glass_tint = m }
+        }
+        if sync.glass_blur is .Some(gb) {
+            if dms.core.GlassBlur.from_str(gb) is .Some(b) { cfg.theme.glass_blur = b }
+        }
+        if sync.glass_rim_opacity is .Some(ro) { cfg.theme.glass_rim_opacity = std.f32.clamp(ro, 0.0, 1.0) }
+        if sync.panel_shadow is .Some(ps) { cfg.theme.panel_shadow = ps }
+        if sync.corner_radius is .Some(cr) { cfg.theme.corner_radius = std.f32.clamp(cr, 0.0, 28.0) }
+        if sync.wallpaper_fit is .Some(wf) {
+            if dms.core.WallpaperFit.from_str(wf) is .Some(fit) { cfg.theme.wallpaper_fit = fit }
+        }
+        if sync.render_wallpaper is .Some(rw) { cfg.theme.render_wallpaper = rw }
+        if sync.font_family is .Some(ff) && !ff.is_empty() { cfg.theme.font_family = move ff }
+        if sync.font_mono is .Some(fm) && !fm.is_empty() { cfg.theme.font_mono = move fm }
+        if sync.font_scale is .Some(fs) { cfg.theme.font_scale = std.f32.clamp(fs, 0.75, 1.6) }
+        if sync.use_12h_clock is .Some(c12) { cfg.bar.use_12h_clock = c12 }
     }
 
     let users = discover_users()
